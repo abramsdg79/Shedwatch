@@ -35,9 +35,23 @@ pub fn embed_for(e: &Event) -> Value {
 #[derive(Clone)]
 pub struct DiscordHandle {
     tx: Option<mpsc::Sender<Event>>,
+    worker: Option<std::sync::Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>>,
 }
 
 impl DiscordHandle {
+    /// Drops this handle's sender and waits up to `timeout` for the worker to
+    /// send what is queued. Only effective when this is the last handle.
+    pub async fn close(self, timeout: Duration) {
+        let Self { tx, worker } = self;
+        drop(tx);
+        let handle = worker.and_then(|w| w.lock().ok().and_then(|mut g| g.take()));
+        if let Some(h) = handle {
+            if tokio::time::timeout(timeout, h).await.is_err() {
+                tracing::warn!("discord: queued notifications not sent within {timeout:?}; giving up");
+            }
+        }
+    }
+
     /// Non-blocking; drops the event (with a warning) if there is no webhook or the queue is full.
     pub fn notify(&self, e: Event) {
         match &self.tx {
@@ -71,19 +85,22 @@ impl DiscordNotifier {
         backoff: Vec<Duration>,
     ) -> DiscordHandle {
         let Some(url) = webhook_url else {
-            return DiscordHandle { tx: None };
+            return DiscordHandle { tx: None, worker: None };
         };
         let (tx, mut rx) = mpsc::channel::<Event>(100);
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(10))
             .build()
             .expect("reqwest client");
-        tokio::spawn(async move {
+        let worker = tokio::spawn(async move {
             while let Some(e) = rx.recv().await {
                 send_with_retry(&client, &url, &embed_for(&e), &backoff).await;
             }
         });
-        DiscordHandle { tx: Some(tx) }
+        DiscordHandle {
+            tx: Some(tx),
+            worker: Some(std::sync::Arc::new(std::sync::Mutex::new(Some(worker)))),
+        }
     }
 }
 

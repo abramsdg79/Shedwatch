@@ -33,11 +33,23 @@ async fn simulator_end_to_end() {
     let hist = get_json(addr, &format!("/api/history?from=0&to={to}")).await;
     assert!(!hist.as_array().unwrap().is_empty(), "{hist}");
 
+    let db = dir.path().join("test.db");
+    let max_ts = |to: i64| {
+        sunsynk_monitor::store::Store::open(&db)
+            .unwrap()
+            .history(0, to, 1000)
+            .unwrap()
+            .iter()
+            .map(|s| s.ts)
+            .max()
+    };
+    let before = max_ts(to + 3600).expect("rows before shutdown");
+
     tokio::time::timeout(Duration::from_secs(10), running.shutdown())
         .await
         .expect("shutdown completes");
 
-    // The flushed final window is persisted: DB still readable after shutdown.
-    let store = sunsynk_monitor::store::Store::open(&dir.path().join("test.db")).unwrap();
-    assert!(!store.history(0, to + 10, 1000).unwrap().is_empty());
+    // The final partial window is flushed on shutdown: a newer sample exists.
+    let after = max_ts(to + 3600).unwrap();
+    assert!(after > before, "flush stored a newer window: {before} -> {after}");
 }

@@ -2,10 +2,12 @@
 
 use std::future::Future;
 use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::Context;
-use tokio::sync::{broadcast, oneshot, watch};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
 use crate::aggregate::{Aggregator, Sample};
@@ -22,8 +24,14 @@ use crate::web::{AppState, router};
 /// Long-lived SSE connections never finish on their own, so this bounds them.
 const HTTP_DRAIN: Duration = Duration::from_secs(5);
 
+/// How long the Discord worker may take to flush queued events at shutdown.
+const DISCORD_FLUSH: Duration = Duration::from_secs(3);
+
 pub struct RunningApp {
     addr: SocketAddr,
+    stopping: Arc<AtomicBool>,
+    poller_abort: tokio::task::AbortHandle,
+    failures: mpsc::UnboundedReceiver<String>,
     stop: watch::Sender<bool>,
     http_stop: oneshot::Sender<()>,
     http: JoinHandle<()>,
@@ -37,17 +45,31 @@ impl RunningApp {
         self.addr
     }
 
+    /// Resolves with a description when a core task (poller, aggregator or
+    /// alerts) ends or panics while the app is not shutting down.
+    async fn failed(&mut self) -> String {
+        match self.failures.recv().await {
+            Some(msg) => msg,
+            None => std::future::pending().await,
+        }
+    }
+
     /// Stops everything: poller aborted, HTTP drained (bounded), aggregator
-    /// flushed and stored, alert task finished.
+    /// flushed and stored, alert task finished. Task panics are logged.
     pub async fn shutdown(self) {
-        self.poller.abort();
+        self.stopping.store(true, Ordering::SeqCst);
+        self.poller_abort.abort();
         let _ = self.http_stop.send(());
         let mut http = self.http;
         if tokio::time::timeout(HTTP_DRAIN, &mut http).await.is_err() {
-            tracing::warn!("http: open connections did not close in {HTTP_DRAIN:?}; dropping them");
+            tracing::warn!(
+                "http: graceful drain exceeded {HTTP_DRAIN:?} (open SSE connections?); stopping the server anyway"
+            );
             http.abort();
         }
         let _ = self.stop.send(true);
+        // The supervisors log any panic of the task they watch.
+        let _ = self.poller.await;
         let _ = self.aggregator.await;
         let _ = self.alerts.await;
         tracing::info!("shutdown complete");
@@ -68,6 +90,27 @@ fn log_config(cfg: &Config) {
         "discord: {}",
         if cfg.discord.webhook_url.is_some() { "configured" } else { "disabled" }
     );
+}
+
+/// Watches a core task. If it ends or panics while the app is not stopping,
+/// logs an error and reports it on `fail`. Panics are always logged.
+fn supervise(
+    name: &'static str,
+    task: JoinHandle<()>,
+    stopping: Arc<AtomicBool>,
+    fail: mpsc::UnboundedSender<String>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let msg = match task.await {
+            Ok(()) if stopping.load(Ordering::SeqCst) => return,
+            Ok(()) => format!("{name} task exited unexpectedly"),
+            Err(e) if e.is_cancelled() && stopping.load(Ordering::SeqCst) => return,
+            Err(e) if e.is_panic() => format!("{name} task panicked: {e}"),
+            Err(e) => format!("{name} task failed: {e}"),
+        };
+        tracing::error!("{msg}");
+        let _ = fail.send(msg);
+    })
 }
 
 async fn store_sample(store: &Store, sample: Sample) {
@@ -129,23 +172,29 @@ async fn alert_task(
             _ = stop.changed() => break,
         };
         match tick {
-            Ok(t) => {
-                for event in engine.on_tick(&t) {
-                    let st = store.clone();
-                    let ev = event.clone();
-                    match tokio::task::spawn_blocking(move || st.insert_event(&ev)).await {
-                        Ok(Ok(_)) => {}
-                        Ok(Err(e)) => tracing::error!("store: insert event failed: {e:#}"),
-                        Err(e) => tracing::error!("store: insert event task failed: {e}"),
-                    }
-                    discord.notify(event);
-                }
-            }
+            Ok(t) => handle_tick(&mut engine, &t, &store, &discord).await,
             Err(broadcast::error::RecvError::Lagged(n)) => {
                 tracing::warn!("alerts lagged; skipped {n} ticks");
             }
             Err(broadcast::error::RecvError::Closed) => break,
         }
+    }
+    while let Ok(t) = rx.try_recv() {
+        handle_tick(&mut engine, &t, &store, &discord).await;
+    }
+    discord.close(DISCORD_FLUSH).await;
+}
+
+async fn handle_tick(engine: &mut AlertEngine, t: &Tick, store: &Store, discord: &DiscordHandle) {
+    for event in engine.on_tick(t) {
+        let st = store.clone();
+        let ev = event.clone();
+        match tokio::task::spawn_blocking(move || st.insert_event(&ev)).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => tracing::error!("store: insert event failed: {e:#}"),
+            Err(e) => tracing::error!("store: insert event task failed: {e}"),
+        }
+        discord.notify(event);
     }
 }
 
@@ -167,6 +216,10 @@ pub async fn start(cfg: Config) -> anyhow::Result<RunningApp> {
         .with_context(|| format!("binding {}", cfg.http.bind))?;
     let addr = listener.local_addr()?;
 
+    let stopping = Arc::new(AtomicBool::new(false));
+    let (fail_tx, failures) = mpsc::unbounded_channel();
+    let sup = |name, task| supervise(name, task, stopping.clone(), fail_tx.clone());
+
     let aggregator = tokio::spawn(aggregator_task(
         agg_rx,
         stop_rx.clone(),
@@ -186,6 +239,9 @@ pub async fn start(cfg: Config) -> anyhow::Result<RunningApp> {
         writer,
         now_ms,
     ));
+    let poller_abort = poller.abort_handle();
+    let (aggregator, alerts, poller) =
+        (sup("aggregator", aggregator), sup("alerts", alerts), sup("poller", poller));
 
     let app = router(AppState { hub_tx: hub.tx, latest: hub.latest, store });
     let (http_stop, http_stop_rx) = oneshot::channel::<()>();
@@ -199,16 +255,63 @@ pub async fn start(cfg: Config) -> anyhow::Result<RunningApp> {
     });
     tracing::info!("listening on http://{addr}");
 
-    Ok(RunningApp { addr, stop, http_stop, http, poller, aggregator, alerts })
+    Ok(RunningApp { addr, stopping, poller_abort, failures, stop, http_stop, http, poller, aggregator, alerts })
 }
 
-/// Runs until `shutdown` completes, then stops cleanly.
+/// Runs until `shutdown` completes, then stops cleanly. If a core task dies
+/// first, the rest is shut down and an error is returned (so the process exits
+/// non-zero and the service manager restarts it).
 pub async fn run(cfg: Config, shutdown: impl Future<Output = ()>) -> anyhow::Result<()> {
-    let app = start(cfg).await?;
-    shutdown.await;
-    tracing::info!("shutdown requested");
+    run_app(start(cfg).await?, shutdown).await
+}
+
+async fn run_app(mut app: RunningApp, shutdown: impl Future<Output = ()>) -> anyhow::Result<()> {
+    let outcome = tokio::select! {
+        _ = shutdown => {
+            tracing::info!("shutdown requested");
+            Ok(())
+        }
+        msg = app.failed() => Err(anyhow::anyhow!(msg)),
+    };
     app.shutdown().await;
-    Ok(())
+    outcome
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sim_cfg(dir: &std::path::Path) -> Config {
+        let mut cfg = Config::default();
+        cfg.serial.port = "simulate".into();
+        cfg.poll.interval_ms = 50;
+        cfg.storage.path = dir.join("t.db");
+        cfg.http.bind = "127.0.0.1:0".into();
+        cfg
+    }
+
+    #[tokio::test]
+    async fn run_errors_when_core_task_dies() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = start(sim_cfg(dir.path())).await.unwrap();
+        // Simulates the poller dying while the app is running.
+        app.poller_abort.abort();
+        let r = tokio::time::timeout(
+            Duration::from_secs(10),
+            run_app(app, std::future::pending()),
+        )
+        .await
+        .expect("run_app returns");
+        let err = r.expect_err("early task exit is an error");
+        assert!(err.to_string().contains("poller"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn run_ok_on_requested_shutdown() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = start(sim_cfg(dir.path())).await.unwrap();
+        run_app(app, std::future::ready(())).await.unwrap();
+    }
 }
 
 /// Resolves on Ctrl-C or SIGTERM.
