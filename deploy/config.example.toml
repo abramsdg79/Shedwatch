@@ -1,5 +1,5 @@
 [serial]
-port = "/dev/ttyUSB0"
+port = "/dev/sunsynk"
 baud = 9600
 slave_id = 1
 timeout_ms = 500

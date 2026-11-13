@@ -1,0 +1,26 @@
+[Unit]
+Description=Sunsynk inverter monitor
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=sunsynk
+SupplementaryGroups=dialout
+StateDirectory=sunsynk-monitor
+ExecStart=/usr/local/bin/sunsynk-monitor --config /etc/sunsynk-monitor/config.toml run
+Restart=always
+RestartSec=5
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+DevicePolicy=closed
+DeviceAllow=/dev/sunsynk rw
+DeviceAllow=char-ttyUSB rw
+
+[Install]
+WantedBy=multi-user.target

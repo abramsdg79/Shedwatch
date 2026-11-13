@@ -1,0 +1,2 @@
+# Moxa UPort 1150 (110a:1150). The USB serial string is empty, so match vendor/product only.
+SUBSYSTEM=="tty", ATTRS{idVendor}=="110a", ATTRS{idProduct}=="1150", SYMLINK+="sunsynk", GROUP="dialout", MODE="0660"
