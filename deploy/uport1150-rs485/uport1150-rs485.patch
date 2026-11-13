@@ -1,0 +1,10 @@
+--- a/drivers/usb/serial/ti_usb_3410_5052.c	2026-11-13 17:34:59.999478754 +0200
++++ b/drivers/usb/serial/ti_usb_3410_5052.c	2026-11-13 17:35:37.296650651 +0200
+@@ -539,6 +539,7 @@
+ 		switch (pid) {
+ 		case MXU1_1130_PRODUCT_ID:
+ 		case MXU1_1131_PRODUCT_ID:
++		case MXU1_1150_PRODUCT_ID:	/* LOCAL PATCH (uport1150-rs485): force RS-485 2W */
+ 			tdev->td_rs485_only = true;
+ 			break;
+ 		}
