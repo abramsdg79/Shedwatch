@@ -16,3 +16,19 @@ export function ago(ms: number): string {
   if (h < 24) return `${h}h ago`
   return `${Math.floor(h / 24)}d ago`
 }
+
+/** Tick labels for a power axis: W below 1 kW, kW (up to 2 decimals) above. */
+export function axisPower(splits: number[]): string[] {
+  return splits.map((v) => {
+    if (v === 0) return '0'
+    const sign = v < 0 ? '−' : ''
+    const a = Math.abs(v)
+    return a < 1000 ? `${sign}${Math.round(a)} W` : `${sign}${+(a / 1000).toFixed(2)} kW`
+  })
+}
+
+/** Grid power with its direction (positive is import). */
+export function gridPower(w: number): string {
+  if (Math.abs(w) < 20) return power(w)
+  return `${power(w)} ${w > 0 ? 'import' : 'export'}`
+}

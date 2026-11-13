@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { ago, kwh, power } from './format'
+import { ago, axisPower, gridPower, kwh, power } from './format'
 
 describe('format', () => {
   it('power', () => {
@@ -11,5 +11,15 @@ describe('format', () => {
   it('ago', () => {
     expect(ago(4000)).toBe('4s ago')
     expect(ago(125000)).toBe('2m ago')
+  })
+  it('axisPower uses kW from 1000 W', () => {
+    expect(axisPower([0, 500, 1000])).toEqual(['0', '500 W', '1 kW'])
+    expect(axisPower([-2000, 0, 2500])).toEqual(['−2 kW', '0', '2.5 kW'])
+    expect(axisPower([0, 200, 400])).toEqual(['0', '200 W', '400 W'])
+  })
+  it('gridPower names the direction', () => {
+    expect(gridPower(1200)).toBe('1.20 kW import')
+    expect(gridPower(-300)).toBe('300 W export')
+    expect(gridPower(5)).toBe('5 W')
   })
 })

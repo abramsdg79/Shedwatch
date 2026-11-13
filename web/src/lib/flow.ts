@@ -30,23 +30,28 @@ export function isStale(lastTickAt: number | null, now: number, readingOk: boole
   return lastTickAt === null || !readingOk || now - lastTickAt > STALE_MS
 }
 
-/** Grid outage intervals [startMs, endMs] within [fromMs, toMs]. */
+/**
+ * Grid outage intervals [startMs, endMs] within [fromMs, toMs]. A restore with
+ * no loss before it means the outage began before the range, so it starts at
+ * fromMs, but only when it is the first grid event; later unmatched restores
+ * are duplicates and add nothing.
+ */
 export function outagePeriods(events: Event[], fromMs: number, toMs: number): [number, number][] {
   const sorted = events
     .filter((e) => e.kind === 'grid_lost' || e.kind === 'grid_restored')
     .sort((a, b) => a.ts_ms - b.ts_ms)
   const out: [number, number][] = []
   let start: number | null = null
-  for (const e of sorted) {
+  sorted.forEach((e, i) => {
     if (e.kind === 'grid_lost') {
       if (start === null) start = e.ts_ms
     } else if (start !== null) {
       out.push([start, e.ts_ms])
       start = null
-    } else {
+    } else if (i === 0) {
       out.push([fromMs, e.ts_ms])
     }
-  }
+  })
   if (start !== null) out.push([start, toMs])
   return out
 }

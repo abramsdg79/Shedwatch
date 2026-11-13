@@ -1,12 +1,16 @@
 <script lang="ts">
   import { untrack } from 'svelte'
+  import EventLog from './components/EventLog.svelte'
   import PowerFlow from './components/PowerFlow.svelte'
   import StatusBar from './components/StatusBar.svelte'
+  import Timeline from './components/Timeline.svelte'
   import TodayTiles from './components/TodayTiles.svelte'
   import { api } from './lib/api'
+  import { coalesce } from './lib/coalesce'
   import { isStale } from './lib/flow'
   import { live } from './lib/live.svelte'
   import { downSince, updatedText } from './lib/outage'
+  import { isLive, rangeBounds, rangeLabel, type Range } from './lib/range'
   import type { Event } from './lib/types'
 
   let now = $state(Date.now())
@@ -38,6 +42,38 @@
     )
   })
   const since = $derived(gridConnected === false ? downSince(events, firstSeenDown, lastSeenUp) : null)
+
+  // Events for the range shown in the timeline (outage bands + event log).
+  let range = $state.raw<Range>({ key: 'today' })
+  let rangeEvents = $state.raw<Event[]>([])
+  let rangeEventsFailed = $state(false)
+  const refreshRangeEvents = coalesce(async () => {
+    const r = range
+    const b = rangeBounds(r, Date.now())
+    try {
+      // a little past now, so events logged as we fetch are not cut off
+      const e = await api.events(b.fromMs, isLive(r.key) ? b.toMs + 60_000 : b.toMs)
+      if (r === range) [rangeEvents, rangeEventsFailed] = [e, false]
+    } catch (err) {
+      console.warn('could not load events', err)
+      if (r === range) rangeEventsFailed = true
+    }
+  })
+  $effect(() => {
+    void range
+    untrack(refreshRangeEvents)
+  })
+  $effect(() => {
+    const id = setInterval(refreshRangeEvents, 30_000)
+    return () => clearInterval(id)
+  })
+  // A grid change is logged after the debounce (5 s by default), so look again shortly after too.
+  $effect(() => {
+    if (gridConnected === null) return
+    untrack(refreshRangeEvents)
+    const id = setTimeout(refreshRangeEvents, 7_000)
+    return () => clearTimeout(id)
+  })
 </script>
 
 <div class="wrap">
@@ -53,6 +89,10 @@
     <PowerFlow {reading} {stale} />
     <TodayTiles {reading} {now} />
   </main>
+  <div class="lower">
+    <Timeline bind:range events={rangeEvents} {reading} />
+    <EventLog events={rangeEvents} label={rangeLabel(range, now)} failed={rangeEventsFailed} {now} />
+  </div>
 </div>
 
 <style>
@@ -65,11 +105,22 @@
     display: grid;
     gap: 20px;
   }
+  .lower {
+    display: grid;
+    gap: 20px;
+    margin-top: 20px;
+  }
   @media (min-width: 900px) {
     .wrap { padding: 28px 28px 64px; }
+    .lower { margin-top: 24px; gap: 24px; }
     .top {
       grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr);
       gap: 24px;
+    }
+  }
+  @media (min-width: 1100px) {
+    .lower {
+      grid-template-columns: minmax(0, 1fr) 340px;
     }
   }
 </style>

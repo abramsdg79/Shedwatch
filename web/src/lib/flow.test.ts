@@ -32,4 +32,18 @@ describe('outagePeriods', () => {
   it('open-ended loss', () => expect(outagePeriods([ev('grid_lost', 100)], 0, 1000)).toEqual([[100, 1000]]))
   it('restore only', () => expect(outagePeriods([ev('grid_restored', 200)], 50, 1000)).toEqual([[50, 200]]))
   it('ignores other kinds', () => expect(outagePeriods([ev('soc_below', 100)], 0, 1000)).toEqual([]))
+  it('multiple loss/restore pairs', () =>
+    expect(
+      outagePeriods([ev('grid_lost', 100), ev('grid_restored', 200), ev('grid_lost', 400), ev('grid_restored', 600), ev('grid_lost', 900)], 0, 1000),
+    ).toEqual([[100, 200], [400, 600], [900, 1000]]))
+  it('sorts unsorted input', () =>
+    expect(
+      outagePeriods([ev('grid_restored', 600), ev('grid_lost', 400), ev('grid_restored', 200), ev('grid_lost', 100)], 0, 1000),
+    ).toEqual([[100, 200], [400, 600]]))
+  it('a second restore after a closed pair adds no band', () =>
+    expect(outagePeriods([ev('grid_lost', 100), ev('grid_restored', 200), ev('grid_restored', 300)], 0, 1000)).toEqual([[100, 200]]))
+  it('consecutive restores at the start make one band from the range start', () =>
+    expect(outagePeriods([ev('grid_restored', 200), ev('grid_restored', 300)], 50, 1000)).toEqual([[50, 200]]))
+  it('a repeated loss keeps the first start', () =>
+    expect(outagePeriods([ev('grid_lost', 100), ev('grid_lost', 150), ev('grid_restored', 200)], 0, 1000)).toEqual([[100, 200]]))
 })
