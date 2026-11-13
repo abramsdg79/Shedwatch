@@ -8,3 +8,4 @@ pub mod reading;
 pub mod registers;
 pub mod source;
 pub mod store;
+pub mod web;
