@@ -1,3 +1,67 @@
-fn main() {
-    println!("sunsynk-monitor {}", env!("CARGO_PKG_VERSION"));
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use clap::{Parser, Subcommand};
+use sunsynk_monitor::config::Config;
+use sunsynk_monitor::registers::{BLOCK1, BLOCK2, decode};
+use sunsynk_monitor::source::Source;
+
+#[derive(Parser)]
+#[command(version, about = "Sunsynk inverter monitor")]
+struct Cli {
+    /// Path to the TOML config file.
+    #[arg(long, global = true, default_value = "/etc/sunsynk-monitor/config.toml")]
+    config: PathBuf,
+    #[command(subcommand)]
+    command: Option<Cmd>,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Run the monitor (default).
+    Run,
+    /// Read both register blocks once and print them with the decoded reading.
+    Probe,
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    let cli = Cli::parse();
+    let result = match cli.command.unwrap_or(Cmd::Run) {
+        Cmd::Run => Err(anyhow::anyhow!("run: not yet implemented")),
+        Cmd::Probe => probe(&cli.config).await,
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("error: {e:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn print_block(name: &str, start: u16, regs: &[u16]) {
+    println!("{name}:");
+    for (i, v) in regs.iter().enumerate() {
+        println!("  {:>4}  0x{v:04x}  {v}", start as usize + i);
+    }
+}
+
+async fn probe(path: &std::path::Path) -> anyhow::Result<()> {
+    let cfg = Config::load(path)?;
+    let mut src = Source::from_config(&cfg.serial)?;
+    let reading = match &mut src {
+        Source::Modbus(m) => {
+            let (b1, b2) = m.read_raw().await?;
+            print_block("block 1", BLOCK1.0, &b1);
+            print_block("block 2", BLOCK2.0, &b2);
+            let ts_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_millis() as i64;
+            decode(ts_ms, &b1, &b2)?
+        }
+        other => other.read().await?,
+    };
+    println!("{}", serde_json::to_string_pretty(&reading)?);
+    Ok(())
 }
