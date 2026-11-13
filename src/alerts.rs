@@ -19,34 +19,53 @@ pub fn format_duration(secs: i64) -> String {
     }
 }
 
-/// A grid state change seen but not yet confirmed.
-struct PendingGrid {
-    connected: bool,
+fn ev(ts_ms: i64, kind: EventKind, message: String, data: serde_json::Value) -> Event {
+    Event { id: None, ts_ms, kind, message, data }
+}
+
+/// A state change seen but not yet confirmed.
+struct Pending<T> {
+    value: T,
     first_seen_ms: i64,
 }
 
 /// Turns a stream of ticks into alert events. Pure state machine: no I/O.
 pub struct AlertEngine {
     cfg: AlertsConfig,
+    /// Sanitised copy of `cfg.soc_thresholds`.
+    thresholds: Vec<u8>,
+    hysteresis: u16,
     /// ts of the first tick seen; the comms clock before any good reading.
     start_ms: Option<i64>,
     last_good_ms: Option<i64>,
     // grid
     grid: Option<bool>,
-    grid_pending: Option<PendingGrid>,
+    grid_pending: Option<Pending<bool>>,
     outage_start_ms: Option<i64>,
-    // soc: one armed flag per configured threshold; None until initialised
+    // soc: one armed flag per threshold; None until initialised
     soc_armed: Option<Vec<bool>>,
-    // faults
+    // faults (confirmed code list; changes are debounced like the grid)
     faults: Option<Vec<String>>,
+    fault_pending: Option<Pending<Vec<String>>>,
     // comms
     comms_lost_since_ms: Option<i64>,
 }
 
 impl AlertEngine {
     pub fn new(cfg: AlertsConfig) -> Self {
+        let mut thresholds: Vec<u8> = Vec::new();
+        for &t in &cfg.soc_thresholds {
+            if t == 0 || t >= 100 {
+                tracing::warn!(threshold = t, "ignoring invalid SOC alert threshold (must be 1..=99)");
+            } else if !thresholds.contains(&t) {
+                thresholds.push(t);
+            }
+        }
+        let hysteresis = u16::from(cfg.soc_hysteresis).max(1);
         Self {
             cfg,
+            thresholds,
+            hysteresis,
             start_ms: None,
             last_good_ms: None,
             grid: None,
@@ -54,6 +73,7 @@ impl AlertEngine {
             outage_start_ms: None,
             soc_armed: None,
             faults: None,
+            fault_pending: None,
             comms_lost_since_ms: None,
         }
     }
@@ -65,6 +85,14 @@ impl AlertEngine {
 
         match &tick.reading {
             Some(r) => {
+                // A gap longer than the debounce window breaks "consecutive":
+                // pending changes must be re-observed from scratch.
+                if let Some(prev) = self.last_good_ms {
+                    if ts - prev > self.cfg.grid_debounce_s as i64 * 1000 {
+                        self.grid_pending = None;
+                        self.fault_pending = None;
+                    }
+                }
                 self.last_good_ms = Some(ts);
                 self.check_comms_restored(ts, &mut events);
                 self.check_grid(ts, r, &mut events);
@@ -81,6 +109,14 @@ impl AlertEngine {
         events
     }
 
+    /// A pending change must hold for `grid_debounce_s`, counted in ticks at
+    /// 1 s spacing: it fires on the Nth consecutive tick, i.e. once
+    /// `ts - first_seen >= debounce*1000 - 1000`.
+    fn debounce_elapsed(&self, ts: i64, first_seen_ms: i64) -> bool {
+        let needed_ms = (self.cfg.grid_debounce_s as i64 * 1000 - 1000).max(0);
+        ts - first_seen_ms >= needed_ms
+    }
+
     fn check_grid(&mut self, ts: i64, r: &Reading, out: &mut Vec<Event>) {
         let Some(confirmed) = self.grid else {
             self.grid = Some(r.grid_connected);
@@ -93,43 +129,30 @@ impl AlertEngine {
             self.grid_pending = None;
             return;
         }
-        // A pending change must hold for `grid_debounce_s`, counted in ticks
-        // at 1 s spacing: it fires on the Nth consecutive tick, i.e. once
-        // `ts - first_seen >= debounce*1000 - 1000`. A pending change in the
-        // other direction restarts the clock.
-        let pending = match &mut self.grid_pending {
-            Some(p) if p.connected == r.grid_connected => p,
-            slot => slot.insert(PendingGrid {
-                connected: r.grid_connected,
-                first_seen_ms: ts,
-            }),
+        // A pending change in the other direction restarts the clock.
+        let first_seen = match &self.grid_pending {
+            Some(p) if p.value == r.grid_connected => p.first_seen_ms,
+            _ => {
+                self.grid_pending = Some(Pending { value: r.grid_connected, first_seen_ms: ts });
+                ts
+            }
         };
-        let held_ms = ts - pending.first_seen_ms;
-        let needed_ms = (self.cfg.grid_debounce_s as i64 * 1000 - 1000).max(0);
-        if held_ms < needed_ms {
+        if !self.debounce_elapsed(ts, first_seen) {
             return;
         }
-        let first_seen = pending.first_seen_ms;
         self.grid_pending = None;
         self.grid = Some(r.grid_connected);
         if r.grid_connected {
             let outage_s = (first_seen - self.outage_start_ms.take().unwrap_or(first_seen)) / 1000;
-            out.push(Event {
-                id: None,
-                ts_ms: ts,
-                kind: EventKind::GridRestored,
-                message: format!("✅ Grid restored after {}", format_duration(outage_s)),
-                data: json!({ "outage_s": outage_s }),
-            });
+            out.push(ev(
+                ts,
+                EventKind::GridRestored,
+                format!("✅ Grid restored after {}", format_duration(outage_s)),
+                json!({ "outage_s": outage_s }),
+            ));
         } else {
             self.outage_start_ms = Some(first_seen);
-            out.push(Event {
-                id: None,
-                ts_ms: ts,
-                kind: EventKind::GridLost,
-                message: "⚡ Grid lost".to_string(),
-                data: json!({}),
-            });
+            out.push(ev(ts, EventKind::GridLost, "⚡ Grid lost".to_string(), json!({})));
         }
     }
 
@@ -137,29 +160,27 @@ impl AlertEngine {
         let soc = r.battery_soc;
         let Some(armed) = &mut self.soc_armed else {
             // Silent init: thresholds already at or below start disarmed.
-            self.soc_armed = Some(self.cfg.soc_thresholds.iter().map(|&t| soc > t).collect());
+            self.soc_armed = Some(self.thresholds.iter().map(|&t| soc > t).collect());
             return;
         };
-        for (&t, armed) in self.cfg.soc_thresholds.iter().zip(armed.iter_mut()) {
+        for (&t, armed) in self.thresholds.iter().zip(armed.iter_mut()) {
             if *armed && soc <= t {
                 *armed = false;
-                out.push(Event {
-                    id: None,
-                    ts_ms: ts,
-                    kind: EventKind::SocBelow,
-                    message: format!("🔋 Battery at {soc}% (below {t}%)"),
-                    data: json!({ "threshold": t, "soc": soc }),
-                });
-            } else if !*armed && soc as u16 >= t as u16 + self.cfg.soc_hysteresis as u16 {
+                out.push(ev(
+                    ts,
+                    EventKind::SocBelow,
+                    format!("🔋 Battery at {soc}% (below {t}%)"),
+                    json!({ "threshold": t, "soc": soc }),
+                ));
+            } else if !*armed && u16::from(soc) >= (u16::from(t) + self.hysteresis).min(100) {
                 *armed = true;
                 if self.cfg.soc_notify_recovery {
-                    out.push(Event {
-                        id: None,
-                        ts_ms: ts,
-                        kind: EventKind::SocAbove,
-                        message: format!("🔋 Battery back above {t}% ({soc}%)"),
-                        data: json!({ "threshold": t, "soc": soc }),
-                    });
+                    out.push(ev(
+                        ts,
+                        EventKind::SocAbove,
+                        format!("🔋 Battery back above {t}% ({soc}%)"),
+                        json!({ "threshold": t, "soc": soc }),
+                    ));
                 }
             }
         }
@@ -170,26 +191,41 @@ impl AlertEngine {
             return;
         }
         let all = r.fault_codes();
-        let Some(prev) = self.faults.replace(all.clone()) else {
+        let Some(confirmed) = self.faults.clone() else {
+            self.faults = Some(all);
             return;
         };
-        let new: Vec<String> = all.iter().filter(|c| !prev.contains(c)).cloned().collect();
+        if all == confirmed {
+            self.fault_pending = None;
+            return;
+        }
+        let first_seen = match &self.fault_pending {
+            Some(p) if p.value == all => p.first_seen_ms,
+            _ => {
+                self.fault_pending = Some(Pending { value: all.clone(), first_seen_ms: ts });
+                ts
+            }
+        };
+        if !self.debounce_elapsed(ts, first_seen) {
+            return;
+        }
+        self.fault_pending = None;
+        self.faults = Some(all.clone());
+        let new: Vec<String> = all.iter().filter(|c| !confirmed.contains(c)).cloned().collect();
         if !new.is_empty() {
-            out.push(Event {
-                id: None,
-                ts_ms: ts,
-                kind: EventKind::FaultSet,
-                message: format!("⚠️ Inverter fault: {}", new.join(", ")),
-                data: json!({ "codes": new, "all": all }),
-            });
-        } else if all.is_empty() && !prev.is_empty() {
-            out.push(Event {
-                id: None,
-                ts_ms: ts,
-                kind: EventKind::FaultCleared,
-                message: "✅ Inverter faults cleared".to_string(),
-                data: json!({ "codes": prev }),
-            });
+            out.push(ev(
+                ts,
+                EventKind::FaultSet,
+                format!("⚠️ Inverter fault: {}", new.join(", ")),
+                json!({ "codes": new, "all": all }),
+            ));
+        } else if all.is_empty() {
+            out.push(ev(
+                ts,
+                EventKind::FaultCleared,
+                "✅ Inverter faults cleared".to_string(),
+                json!({ "codes": confirmed }),
+            ));
         }
     }
 
@@ -201,28 +237,23 @@ impl AlertEngine {
         }
         let since_ms = tick.comms.failing_since_ms.unwrap_or(since);
         self.comms_lost_since_ms = Some(since_ms);
-        out.push(Event {
-            id: None,
-            ts_ms: ts,
-            kind: EventKind::CommsLost,
-            message: "📡 Lost contact with inverter".to_string(),
-            data: json!({ "since_ms": since_ms }),
-        });
+        out.push(ev(
+            ts,
+            EventKind::CommsLost,
+            "📡 Lost contact with inverter".to_string(),
+            json!({ "since_ms": since_ms }),
+        ));
     }
 
     fn check_comms_restored(&mut self, ts: i64, out: &mut Vec<Event>) {
         if let Some(since) = self.comms_lost_since_ms.take() {
             let outage_s = (ts - since) / 1000;
-            out.push(Event {
-                id: None,
-                ts_ms: ts,
-                kind: EventKind::CommsRestored,
-                message: format!(
-                    "📡 Contact with inverter restored after {}",
-                    format_duration(outage_s)
-                ),
-                data: json!({ "outage_s": outage_s }),
-            });
+            out.push(ev(
+                ts,
+                EventKind::CommsRestored,
+                format!("📡 Contact with inverter restored after {}", format_duration(outage_s)),
+                json!({ "outage_s": outage_s }),
+            ));
         }
     }
 }
@@ -368,24 +399,42 @@ mod tests {
         assert_eq!(evs[0].data["threshold"], 50);
     }
 
+    fn feed(e: &mut AlertEngine, secs: std::ops::Range<i64>, grid: bool, soc: u8, bits: u64) -> Vec<Event> {
+        secs.flat_map(|t| e.on_tick(&tick(t, grid, soc, bits))).collect()
+    }
+
     #[test]
     fn fault_set_and_cleared() {
         let mut e = engine();
-        assert!(e.on_tick(&tick(0, true, 80, 0)).is_empty());
-        let evs = e.on_tick(&tick(1, true, 80, 1 << 16));
+        assert!(feed(&mut e, 0..5, true, 80, 0).is_empty());
+        assert!(feed(&mut e, 5..9, true, 80, 1 << 16).is_empty());
+        let evs = feed(&mut e, 9..10, true, 80, 1 << 16);
         assert_eq!(kinds(&evs), vec![EventKind::FaultSet]);
         assert_eq!(evs[0].message, "⚠️ Inverter fault: F17");
-        assert!(e.on_tick(&tick(2, true, 80, 1 << 16)).is_empty());
-        let evs = e.on_tick(&tick(3, true, 80, 0));
+        assert!(feed(&mut e, 10..20, true, 80, 1 << 16).is_empty());
+        assert!(feed(&mut e, 20..24, true, 80, 0).is_empty());
+        let evs = feed(&mut e, 24..25, true, 80, 0);
         assert_eq!(kinds(&evs), vec![EventKind::FaultCleared]);
         assert_eq!(evs[0].message, "✅ Inverter faults cleared");
+        assert_eq!(evs[0].data["codes"], json!(["F17"]));
+    }
+
+    #[test]
+    fn flickering_fault_is_ignored() {
+        let mut e = engine();
+        e.on_tick(&tick(0, true, 80, 0));
+        let evs: Vec<Event> = (1..=20)
+            .flat_map(|t| e.on_tick(&tick(t, true, 80, if t % 2 == 0 { 0 } else { 1 << 16 })))
+            .collect();
+        assert!(evs.is_empty());
     }
 
     #[test]
     fn fault_set_lists_only_new_codes() {
         let mut e = engine();
-        e.on_tick(&tick(0, true, 80, 1 << 16));
-        let evs = e.on_tick(&tick(1, true, 80, (1 << 16) | (1 << 1)));
+        feed(&mut e, 0..5, true, 80, 1 << 16);
+        let evs = feed(&mut e, 5..10, true, 80, (1 << 16) | (1 << 1));
+        assert_eq!(evs.len(), 1);
         assert_eq!(evs[0].message, "⚠️ Inverter fault: F02");
         assert_eq!(evs[0].data["all"], json!(["F02", "F17"]));
     }
@@ -395,8 +444,8 @@ mod tests {
         let mut cfg = AlertsConfig::default();
         cfg.faults = false;
         let mut e = AlertEngine::new(cfg);
-        e.on_tick(&tick(0, true, 80, 0));
-        assert!(e.on_tick(&tick(1, true, 80, 1)).is_empty());
+        feed(&mut e, 0..2, true, 80, 0);
+        assert!(feed(&mut e, 2..20, true, 80, 1).is_empty());
     }
 
     #[test]
@@ -456,5 +505,114 @@ mod tests {
         assert_eq!(format_duration(720), "12m");
         assert_eq!(format_duration(8880), "2h 28m");
         assert_eq!(format_duration(97200), "1d 3h");
+    }
+
+    fn cfg_soc(thresholds: Vec<u8>, h: u8) -> AlertEngine {
+        let mut cfg = AlertsConfig::default();
+        cfg.soc_thresholds = thresholds;
+        cfg.soc_hysteresis = h;
+        AlertEngine::new(cfg)
+    }
+
+    #[test]
+    fn hysteresis_zero_does_not_spam() {
+        let mut e = cfg_soc(vec![50], 0);
+        feed(&mut e, 0..1, true, 60, 0);
+        let evs = feed(&mut e, 1..11, true, 50, 0);
+        assert_eq!(kinds(&evs), vec![EventKind::SocBelow]);
+    }
+
+    #[test]
+    fn threshold_near_100_rearms() {
+        let mut e = cfg_soc(vec![98], 5);
+        assert!(feed(&mut e, 0..1, true, 100, 0).is_empty());
+        assert_eq!(kinds(&feed(&mut e, 1..2, true, 98, 0)), vec![EventKind::SocBelow]);
+        assert_eq!(kinds(&feed(&mut e, 2..3, true, 100, 0)), vec![EventKind::SocAbove]);
+        assert_eq!(kinds(&feed(&mut e, 3..4, true, 97, 0)), vec![EventKind::SocBelow]);
+    }
+
+    #[test]
+    fn duplicate_thresholds_fire_once() {
+        let mut e = cfg_soc(vec![50, 50], 5);
+        feed(&mut e, 0..1, true, 60, 0);
+        assert_eq!(kinds(&feed(&mut e, 1..2, true, 40, 0)), vec![EventKind::SocBelow]);
+    }
+
+    #[test]
+    fn invalid_thresholds_dropped() {
+        let mut e = cfg_soc(vec![0, 100, 50], 5);
+        feed(&mut e, 0..1, true, 60, 0);
+        let evs = feed(&mut e, 1..2, true, 0, 0);
+        assert_eq!(kinds(&evs), vec![EventKind::SocBelow]);
+        assert_eq!(evs[0].data["threshold"], 50);
+    }
+
+    #[test]
+    fn gap_restarts_pending_grid_change() {
+        let mut e = engine();
+        e.on_tick(&tick(-1, true, 80, 0));
+        assert!(e.on_tick(&tick(0, false, 80, 0)).is_empty());
+        assert!(e.on_tick(&tick(1, false, 80, 0)).is_empty());
+        assert!(feed(&mut e, 3600..3604, false, 80, 0).is_empty());
+        let evs = feed(&mut e, 3604..3605, false, 80, 0);
+        assert_eq!(kinds(&evs), vec![EventKind::GridLost]);
+    }
+
+    #[test]
+    fn debounce_boundary_with_jitter() {
+        let mut e = engine();
+        e.on_tick(&tick(0, true, 80, 0));
+        let mk = |ms: i64| {
+            let mut t = tick(0, false, 80, 0);
+            t.ts_ms = T0 + ms;
+            t.reading.as_mut().unwrap().ts_ms = T0 + ms;
+            t
+        };
+        assert!(e.on_tick(&mk(1000)).is_empty());
+        assert!(e.on_tick(&mk(2000)).is_empty());
+        assert!(e.on_tick(&mk(3000)).is_empty());
+        assert!(e.on_tick(&mk(4000)).is_empty());
+        // 5th down tick at first_seen + 3999 ms: not yet
+        assert!(e.on_tick(&mk(4999)).is_empty());
+        assert_eq!(kinds(&e.on_tick(&mk(5000))), vec![EventKind::GridLost]);
+    }
+
+    #[test]
+    fn comms_lost_from_start_then_first_reading_state_is_silent() {
+        let mut e = engine();
+        let mut all = vec![];
+        for t in 0..=61 {
+            all.extend(e.on_tick(&fail(t)));
+        }
+        assert_eq!(kinds(&all), vec![EventKind::CommsLost]);
+        let evs = e.on_tick(&tick(62, false, 15, 1 << 16));
+        assert_eq!(kinds(&evs), vec![EventKind::CommsRestored]);
+        assert!(feed(&mut e, 63..80, false, 15, 1 << 16).is_empty());
+    }
+
+    #[test]
+    fn short_failure_from_start_then_reading_is_silent() {
+        let mut e = engine();
+        for t in 0..30 {
+            assert!(e.on_tick(&fail(t)).is_empty());
+        }
+        assert!(e.on_tick(&tick(30, false, 15, 1 << 16)).is_empty());
+    }
+
+    #[test]
+    fn comms_uses_failing_since_from_status() {
+        let mut e = engine();
+        e.on_tick(&tick(0, true, 80, 0));
+        let mut lost = vec![];
+        for t in 1..=61 {
+            let mut f = fail(t);
+            f.comms.failing_since_ms = Some(T0 + 1000);
+            lost.extend(e.on_tick(&f));
+        }
+        assert_eq!(lost.len(), 1);
+        assert_eq!(lost[0].data["since_ms"], T0 + 1000);
+        let evs = e.on_tick(&tick(121, true, 80, 0));
+        assert_eq!(evs[0].data["outage_s"], 120);
+        assert!(evs[0].message.ends_with("2m"), "{}", evs[0].message);
     }
 }
