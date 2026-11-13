@@ -19,21 +19,25 @@
   const gridConnected = $derived(reading ? reading.grid_connected : null)
   const stale = $derived(isStale(live.lastTickAt, now, reading !== null && (live.tick?.comms.ok ?? false)))
 
-  // Today's events (for the outage start), fetched on load and whenever the
-  // grid state changes. Until a grid_lost event exists, the first tick seen
-  // with the grid down marks the start.
+  // The last 24 h of events (for the outage start), fetched on load and
+  // whenever the grid state changes. Until a grid_lost event exists, the
+  // first tick seen with the grid down marks the start.
   let events = $state<Event[]>([])
   let firstSeenDown = $state<number | null>(null)
+  let lastSeenUp = $state<number | null>(null)
+  $effect(() => {
+    if (reading?.grid_connected) lastSeenUp = reading.ts_ms
+  })
   $effect(() => {
     if (gridConnected === null) return
     firstSeenDown = gridConnected ? null : untrack(() => live.tick?.reading?.ts_ms ?? null)
-    const midnight = new Date().setHours(0, 0, 0, 0)
-    api.events(midnight, Date.now() + 60_000).then(
+    const to = Date.now()
+    api.events(to - 86_400_000, to + 60_000).then(
       (e) => (events = e),
-      () => {},
+      (err) => console.warn('could not load events for the outage timer', err),
     )
   })
-  const since = $derived(gridConnected === false ? downSince(events, firstSeenDown) : null)
+  const since = $derived(gridConnected === false ? downSince(events, firstSeenDown, lastSeenUp) : null)
 </script>
 
 <div class="wrap">
@@ -47,7 +51,7 @@
   />
   <main class="top">
     <PowerFlow {reading} {stale} />
-    <TodayTiles {reading} />
+    <TodayTiles {reading} {now} />
   </main>
 </div>
 

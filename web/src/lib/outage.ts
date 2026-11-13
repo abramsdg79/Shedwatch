@@ -6,10 +6,17 @@ import type { Event, Tick } from './types'
  * Start of the current grid outage (server ms): the open `grid_lost` event or
  * the first tick seen with the grid down, whichever is earlier. The event is
  * only logged after a debounce, so a watching client usually sees the tick first.
+ * An open loss at or before `lastSeenUpMs` (a tick that showed the grid up)
+ * belongs to an earlier outage whose restore was never logged, so it is ignored.
  */
-export function downSince(events: Event[], firstSeenDownMs: number | null): number | null {
+export function downSince(
+  events: Event[],
+  firstSeenDownMs: number | null,
+  lastSeenUpMs: number | null = null,
+): number | null {
   const last = outagePeriods(events, 0, Infinity).at(-1)
-  const fromEvent = last && last[1] === Infinity ? last[0] : null
+  const open = last && last[1] === Infinity ? last[0] : null
+  const fromEvent = open !== null && (lastSeenUpMs === null || open > lastSeenUpMs) ? open : null
   const known = [fromEvent, firstSeenDownMs].filter((x): x is number => x !== null)
   return known.length ? Math.min(...known) : null
 }

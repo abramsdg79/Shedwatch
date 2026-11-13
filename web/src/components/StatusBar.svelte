@@ -12,6 +12,17 @@
     now: number
   }
   let { name, gridConnected, downSince, updated, stale, now }: Props = $props()
+
+  // Announced only when it changes, not every second.
+  const announce = $derived(
+    stale
+      ? 'Data stale'
+      : gridConnected === true
+        ? 'Grid connected'
+        : gridConnected === false
+          ? 'Grid down'
+          : 'Grid status unknown',
+  )
 </script>
 
 <header class="bar">
@@ -27,15 +38,16 @@
     {#if gridConnected === true}
       <span class="pill ok"><span class="dot"></span>Grid connected</span>
     {:else if gridConnected === false}
-      <span class="pill down" role="status">
+      <span class="pill down">
         <span class="dot"></span>Grid DOWN
-        {#if downSince !== null}<span class="mono timer">{hms(now - downSince)}</span>{/if}
+        {#if downSince !== null}<span class="sep" aria-hidden="true">·</span><span class="mono timer" aria-hidden="true">{hms(now - downSince)}</span>{/if}
       </span>
     {:else}
       <span class="pill unknown"><span class="dot"></span>Grid status unknown</span>
     {/if}
-    <span class="updated mono" class:stale aria-live="polite">{updated}</span>
+    <span class="updated mono" class:stale>{updated}</span>
   </div>
+  <span class="sr-only" role="status">{announce}</span>
 </header>
 
 <style>
@@ -104,16 +116,21 @@
     box-shadow: 0 0 0 0 rgb(239 68 68 / 0.6);
     animation: beacon 1.6s ease-out infinite;
   }
+  .sep {
+    margin: 0 -2px;
+    opacity: 0.7;
+  }
   .timer {
     color: var(--text);
     font-weight: 700;
-    padding-left: 2px;
   }
   .unknown {
     color: var(--muted);
     border-color: var(--line);
   }
   .updated {
+    /* fixed width so the pill does not shift as the counter grows */
+    min-width: 15ch;
     font-size: 0.75rem;
     color: var(--muted);
     transition: color 0.3s;

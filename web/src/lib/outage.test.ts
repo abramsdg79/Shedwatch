@@ -12,6 +12,10 @@ describe('downSince', () => {
   it('prefers the earlier of the two (event is logged after a debounce)', () =>
     expect(downSince([ev('grid_lost', 5100)], 100)).toBe(100))
   it('null when neither is known', () => expect(downSince([], null)).toBeNull())
+  it('ignores an unclosed loss older than a tick seen with the grid up', () =>
+    expect(downSince([ev('grid_lost', 100)], 900, 500)).toBe(900))
+  it('keeps a loss newer than the last tick seen up', () =>
+    expect(downSince([ev('grid_lost', 600)], 900, 500)).toBe(600))
 })
 
 describe('hms', () => {

@@ -2,7 +2,7 @@
   import { kwh } from '../lib/format'
   import type { Reading } from '../lib/types'
 
-  let { reading }: { reading: Reading | null } = $props()
+  let { reading, now }: { reading: Reading | null; now: number } = $props()
 
   const tiles = $derived([
     { label: 'Solar', colour: 'var(--pv)', v: reading?.day_pv_kwh },
@@ -13,7 +13,7 @@
     { label: 'Battery discharged', colour: 'var(--batt)', v: reading?.day_battery_discharge_kwh },
   ])
 
-  const today = new Date().toLocaleDateString(undefined, { weekday: 'long', day: 'numeric', month: 'long' })
+  const today = $derived(new Date(now).toLocaleDateString(undefined, { weekday: 'long', day: 'numeric', month: 'long' }))
 
   function parts(v: number | undefined): [string, string] {
     if (v === undefined) return ['–', 'kWh']

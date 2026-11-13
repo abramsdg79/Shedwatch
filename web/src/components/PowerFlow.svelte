@@ -2,6 +2,7 @@
   import { flows, type Flow } from '../lib/flow'
   import { power } from '../lib/format'
   import { DOT_PERIOD, advance, flowWidth } from '../lib/motion'
+  import { flowSummary } from '../lib/summary'
   import type { Reading } from '../lib/types'
   import NodeIcon from './NodeIcon.svelte'
 
@@ -69,7 +70,8 @@
   const [lN, lU] = $derived(split(f?.load.w))
 </script>
 
-<figure class="flow panel" class:stale>
+<figure class="flow panel" class:stale aria-label="Power flow">
+  <p class="sr-only">{flowSummary(reading)}</p>
   <svg viewBox="0 0 {W} {H}" aria-hidden="true">
     <defs>
       <radialGradient id="inv-glow">
@@ -131,7 +133,7 @@
     {/each}
   </svg>
 
-  <div class="label tl" style:--c="var(--pv)">
+  <div aria-hidden="true" class="label tl" style:--c="var(--pv)">
     <span class="name">Solar</span>
     <span class="value mono">{pvN}<small>{pvU}</small></span>
     <span class="detail">
@@ -140,7 +142,7 @@
     </span>
   </div>
 
-  <div class="label tr" style:--c={gridDown ? 'var(--bad)' : 'var(--grid)'}>
+  <div aria-hidden="true" class="label tr" style:--c={gridDown ? 'var(--bad)' : 'var(--grid)'}>
     <span class="name">Grid</span>
     {#if gridDown}
       <span class="value">Down</span>
@@ -157,7 +159,7 @@
     {/if}
   </div>
 
-  <div class="label bl" style:--c="var(--batt)">
+  <div aria-hidden="true" class="label bl" style:--c="var(--batt)">
     <span class="name">Battery</span>
     <span class="value mono">{bN}<small>{bU}</small></span>
     <span class="detail">
@@ -169,7 +171,7 @@
     </span>
   </div>
 
-  <div class="label br" style:--c="var(--load)">
+  <div aria-hidden="true" class="label br" style:--c="var(--load)">
     <span class="name">Home</span>
     <span class="value mono">{lN}<small>{lU}</small></span>
   </div>
