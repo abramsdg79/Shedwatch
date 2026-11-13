@@ -1,4 +1,5 @@
 pub mod aggregate;
+pub mod alerts;
 pub mod config;
 pub mod event;
 pub mod poller;
