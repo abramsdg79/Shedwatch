@@ -1,0 +1,327 @@
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use anyhow::{Context, anyhow};
+use rusqlite::{Connection, Row, params};
+
+use crate::aggregate::Sample;
+use crate::event::{Event, EventKind};
+
+const SAMPLE_SECS: i64 = 30;
+
+#[derive(Clone)]
+pub struct Store {
+    conn: Arc<Mutex<Connection>>,
+}
+
+const MIGRATION_1: &str = "
+CREATE TABLE samples (
+    ts INTEGER PRIMARY KEY,
+    n INTEGER NOT NULL,
+    pv1_w REAL NOT NULL, pv2_w REAL NOT NULL, pv_w REAL NOT NULL,
+    load_w REAL NOT NULL, grid_w REAL NOT NULL, battery_w REAL NOT NULL,
+    inverter_w REAL NOT NULL,
+    soc INTEGER NOT NULL,
+    battery_v REAL NOT NULL, battery_temp_c REAL NOT NULL,
+    grid_v REAL NOT NULL, grid_hz REAL NOT NULL,
+    grid_connected INTEGER NOT NULL,
+    inverter_state INTEGER NOT NULL,
+    dc_temp_c REAL NOT NULL, radiator_temp_c REAL NOT NULL,
+    fault_bits INTEGER NOT NULL,
+    day_pv_kwh REAL NOT NULL, day_load_kwh REAL NOT NULL,
+    day_grid_import_kwh REAL NOT NULL, day_grid_export_kwh REAL NOT NULL,
+    day_battery_charge_kwh REAL NOT NULL, day_battery_discharge_kwh REAL NOT NULL
+);
+CREATE TABLE events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts_ms INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    message TEXT NOT NULL,
+    data TEXT NOT NULL
+);
+CREATE INDEX events_ts_ms ON events(ts_ms);
+";
+
+const RAW_COLS: &str = "ts, n, pv1_w, pv2_w, pv_w, load_w, grid_w, battery_w, inverter_w, soc, \
+battery_v, battery_temp_c, grid_v, grid_hz, grid_connected, inverter_state, dc_temp_c, \
+radiator_temp_c, fault_bits, day_pv_kwh, day_load_kwh, day_grid_import_kwh, \
+day_grid_export_kwh, day_battery_charge_kwh, day_battery_discharge_kwh";
+
+// Same column order as RAW_COLS, aggregated per bucket.
+const BUCKET_COLS: &str = "MAX(ts), SUM(n), AVG(pv1_w), AVG(pv2_w), AVG(pv_w), AVG(load_w), \
+AVG(grid_w), AVG(battery_w), AVG(inverter_w), CAST(ROUND(AVG(soc)) AS INTEGER), AVG(battery_v), \
+AVG(battery_temp_c), AVG(grid_v), AVG(grid_hz), MIN(grid_connected), MAX(inverter_state), \
+AVG(dc_temp_c), AVG(radiator_temp_c), MAX(fault_bits), MAX(day_pv_kwh), MAX(day_load_kwh), \
+MAX(day_grid_import_kwh), MAX(day_grid_export_kwh), MAX(day_battery_charge_kwh), \
+MAX(day_battery_discharge_kwh)";
+
+fn sample_from_row(r: &Row) -> rusqlite::Result<Sample> {
+    let f = |i: usize| r.get::<_, f64>(i).map(|v| v as f32);
+    Ok(Sample {
+        ts: r.get(0)?,
+        n: r.get(1)?,
+        pv1_w: f(2)?,
+        pv2_w: f(3)?,
+        pv_w: f(4)?,
+        load_w: f(5)?,
+        grid_w: f(6)?,
+        battery_w: f(7)?,
+        inverter_w: f(8)?,
+        soc: r.get(9)?,
+        battery_v: f(10)?,
+        battery_temp_c: f(11)?,
+        grid_v: f(12)?,
+        grid_hz: f(13)?,
+        grid_connected: r.get::<_, i64>(14)? != 0,
+        inverter_state: r.get(15)?,
+        dc_temp_c: f(16)?,
+        radiator_temp_c: f(17)?,
+        fault_bits: r.get::<_, i64>(18)? as u64,
+        day_pv_kwh: f(19)?,
+        day_load_kwh: f(20)?,
+        day_grid_import_kwh: f(21)?,
+        day_grid_export_kwh: f(22)?,
+        day_battery_charge_kwh: f(23)?,
+        day_battery_discharge_kwh: f(24)?,
+    })
+}
+
+impl Store {
+    pub fn open(path: &Path) -> anyhow::Result<Store> {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("creating {}", parent.display()))?;
+        }
+        let conn = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        if version < 1 {
+            conn.execute_batch(&format!(
+                "BEGIN; {MIGRATION_1} PRAGMA user_version = 1; COMMIT;"
+            ))?;
+        }
+        Ok(Store {
+            conn: Arc::new(Mutex::new(conn)),
+        })
+    }
+
+    pub fn insert_sample(&self, s: &Sample) -> anyhow::Result<()> {
+        let conn = self.conn.lock().map_err(|_| anyhow!("store lock poisoned"))?;
+        conn.execute(
+            &format!(
+                "INSERT OR REPLACE INTO samples ({RAW_COLS}) VALUES \
+                 (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25)"
+            ),
+            params![
+                s.ts,
+                s.n,
+                s.pv1_w,
+                s.pv2_w,
+                s.pv_w,
+                s.load_w,
+                s.grid_w,
+                s.battery_w,
+                s.inverter_w,
+                s.soc,
+                s.battery_v,
+                s.battery_temp_c,
+                s.grid_v,
+                s.grid_hz,
+                s.grid_connected,
+                s.inverter_state,
+                s.dc_temp_c,
+                s.radiator_temp_c,
+                s.fault_bits as i64,
+                s.day_pv_kwh,
+                s.day_load_kwh,
+                s.day_grid_import_kwh,
+                s.day_grid_export_kwh,
+                s.day_battery_charge_kwh,
+                s.day_battery_discharge_kwh,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn insert_event(&self, e: &Event) -> anyhow::Result<i64> {
+        let kind = serde_json::to_value(e.kind)?
+            .as_str()
+            .ok_or_else(|| anyhow!("event kind did not serialize to a string"))?
+            .to_owned();
+        let data = serde_json::to_string(&e.data)?;
+        let conn = self.conn.lock().map_err(|_| anyhow!("store lock poisoned"))?;
+        conn.execute(
+            "INSERT INTO events (ts_ms, kind, message, data) VALUES (?1,?2,?3,?4)",
+            params![e.ts_ms, kind, e.message, data],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    pub fn history(&self, from: i64, to: i64, max_points: usize) -> anyhow::Result<Vec<Sample>> {
+        let conn = self.conn.lock().map_err(|_| anyhow!("store lock poisoned"))?;
+        let span = (to - from).max(0);
+        let max_points = max_points.max(1) as i64;
+        let raw_points = span / SAMPLE_SECS;
+        if raw_points <= max_points {
+            let mut stmt = conn.prepare(&format!(
+                "SELECT {RAW_COLS} FROM samples WHERE ts >= ?1 AND ts <= ?2 ORDER BY ts"
+            ))?;
+            let rows = stmt.query_map(params![from, to], sample_from_row)?;
+            return Ok(rows.collect::<rusqlite::Result<_>>()?);
+        }
+        let bucket = ((span + max_points - 1) / max_points + SAMPLE_SECS - 1) / SAMPLE_SECS
+            * SAMPLE_SECS;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {BUCKET_COLS} FROM samples WHERE ts >= ?1 AND ts <= ?2 \
+             GROUP BY (ts - ?1) / ?3 ORDER BY MAX(ts)"
+        ))?;
+        let rows = stmt.query_map(params![from, to, bucket], sample_from_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn events(&self, from_ms: i64, to_ms: i64) -> anyhow::Result<Vec<Event>> {
+        let conn = self.conn.lock().map_err(|_| anyhow!("store lock poisoned"))?;
+        let mut stmt = conn.prepare(
+            "SELECT id, ts_ms, kind, message, data FROM events \
+             WHERE ts_ms >= ?1 AND ts_ms <= ?2 ORDER BY ts_ms, id",
+        )?;
+        let rows = stmt.query_map(params![from_ms, to_ms], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, ts_ms, kind, message, data) = row?;
+            out.push(Event {
+                id: Some(id),
+                ts_ms,
+                kind: serde_json::from_value::<EventKind>(serde_json::Value::String(kind))?,
+                message,
+                data: serde_json::from_str(&data)?,
+            });
+        }
+        Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn sample(ts: i64) -> Sample {
+        Sample {
+            ts,
+            n: 6,
+            pv1_w: 100.5,
+            pv2_w: 200.25,
+            pv_w: 300.75,
+            load_w: 400.0,
+            grid_w: -50.5,
+            battery_w: 60.0,
+            inverter_w: 410.0,
+            soc: 55,
+            battery_v: 52.4,
+            battery_temp_c: 25.5,
+            grid_v: 230.1,
+            grid_hz: 50.01,
+            grid_connected: true,
+            inverter_state: 2,
+            dc_temp_c: 40.0,
+            radiator_temp_c: 35.0,
+            fault_bits: 1 << 63 | 5,
+            day_pv_kwh: 1.5,
+            day_load_kwh: 2.5,
+            day_grid_import_kwh: 0.5,
+            day_grid_export_kwh: 0.25,
+            day_battery_charge_kwh: 1.0,
+            day_battery_discharge_kwh: 0.75,
+        }
+    }
+
+    fn open_tmp() -> (tempfile::TempDir, Store) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("sub/db.sqlite")).unwrap();
+        (dir, store)
+    }
+
+    #[test]
+    fn roundtrip_sample() {
+        let (_d, store) = open_tmp();
+        let s = sample(30);
+        store.insert_sample(&s).unwrap();
+        assert_eq!(store.history(0, 60, 500).unwrap(), vec![s]);
+    }
+
+    #[test]
+    fn roundtrip_event() {
+        let (_d, store) = open_tmp();
+        let e = Event {
+            id: None,
+            ts_ms: 1234,
+            kind: EventKind::GridLost,
+            message: "grid lost".into(),
+            data: json!({"v": 0.5, "list": [1, 2]}),
+        };
+        let id = store.insert_event(&e).unwrap();
+        let got = store.events(0, 2000).unwrap();
+        assert_eq!(got, vec![Event { id: Some(id), ..e }]);
+        let conn = store.conn.lock().unwrap();
+        let kind: String = conn
+            .query_row("SELECT kind FROM events", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(kind, "grid_lost");
+    }
+
+    #[test]
+    fn duplicate_ts_replaces() {
+        let (_d, store) = open_tmp();
+        store.insert_sample(&Sample { soc: 10, ..sample(30) }).unwrap();
+        store.insert_sample(&Sample { soc: 20, ..sample(30) }).unwrap();
+        let rows = store.history(0, 60, 500).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].soc, 20);
+    }
+
+    #[test]
+    fn history_downsamples() {
+        let (_d, store) = open_tmp();
+        for i in 0..2880 {
+            store.insert_sample(&sample(i * 30)).unwrap();
+        }
+        let to = 2880 * 30;
+        let rows = store.history(0, to, 500).unwrap();
+        assert!(!rows.is_empty() && rows.len() <= 500, "{}", rows.len());
+        assert!(rows.iter().all(|s| s.ts >= 0 && s.ts <= to));
+        assert!(rows.windows(2).all(|w| w[0].ts < w[1].ts));
+        assert_eq!(rows.iter().map(|s| s.n).sum::<u32>(), 2880 * 6);
+        assert_eq!(store.history(0, to, 5000).unwrap().len(), 2880);
+    }
+
+    #[test]
+    fn history_bucket_keeps_outage() {
+        let (_d, store) = open_tmp();
+        for i in 0..2880 {
+            let mut s = sample(i * 30);
+            s.grid_connected = i != 1000;
+            store.insert_sample(&s).unwrap();
+        }
+        let rows = store.history(0, 2880 * 30, 500).unwrap();
+        assert_eq!(rows.iter().filter(|s| !s.grid_connected).count(), 1);
+    }
+
+    #[test]
+    fn reopen_is_idempotent() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db.sqlite");
+        let a = Store::open(&path).unwrap();
+        a.insert_sample(&sample(30)).unwrap();
+        let b = Store::open(&path).unwrap();
+        assert_eq!(b.history(0, 60, 500).unwrap().len(), 1);
+    }
+}
