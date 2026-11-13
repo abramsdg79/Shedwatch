@@ -9,6 +9,8 @@ use crate::config::SerialConfig;
 use crate::reading::Reading;
 use crate::registers::{BLOCK1, BLOCK2, decode};
 
+const RECONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+
 pub struct ModbusSource {
     cfg: SerialConfig,
     ctx: Context,
@@ -31,9 +33,16 @@ impl ModbusSource {
         Ok(rtu::attach_slave(stream, Slave(cfg.slave_id)))
     }
 
-    /// Re-open the serial port and re-attach the Modbus client.
-    pub fn reconnect(&mut self) -> anyhow::Result<()> {
-        self.ctx = Self::connect(&self.cfg)?;
+    /// Re-open the serial port and re-attach the Modbus client. The open is
+    /// blocking, so it runs on the blocking pool and is bounded by a timeout.
+    pub async fn reconnect(&mut self) -> anyhow::Result<()> {
+        let cfg = self.cfg.clone();
+        let open = tokio::task::spawn_blocking(move || Self::connect(&cfg));
+        let ctx = tokio::time::timeout(RECONNECT_TIMEOUT, open)
+            .await
+            .map_err(|_| anyhow!("timeout reopening serial port after {RECONNECT_TIMEOUT:?}"))?
+            .map_err(|e| anyhow!("reopen task failed: {e}"))??;
+        self.ctx = ctx;
         Ok(())
     }
 

@@ -4,7 +4,7 @@ pub mod sim;
 #[cfg(test)]
 use std::collections::VecDeque;
 #[cfg(test)]
-use std::sync::{Arc, atomic::AtomicUsize};
+use std::sync::{Arc, Mutex};
 
 use crate::config::SerialConfig;
 use crate::reading::Reading;
@@ -18,7 +18,9 @@ pub enum Source {
     #[cfg(test)]
     Scripted {
         queue: VecDeque<anyhow::Result<Reading>>,
-        reconnects: Arc<AtomicUsize>,
+        reconnect_results: VecDeque<anyhow::Result<()>>,
+        /// Time of every reconnect attempt.
+        reconnects: Arc<Mutex<Vec<tokio::time::Instant>>>,
     },
 }
 
@@ -44,11 +46,11 @@ impl Source {
 
     pub async fn reconnect(&mut self) -> anyhow::Result<()> {
         match self {
-            Source::Modbus(m) => m.reconnect(),
+            Source::Modbus(m) => m.reconnect().await,
             #[cfg(test)]
-            Source::Scripted { reconnects, .. } => {
-                reconnects.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                Ok(())
+            Source::Scripted { reconnect_results, reconnects, .. } => {
+                reconnects.lock().unwrap().push(tokio::time::Instant::now());
+                reconnect_results.pop_front().unwrap_or(Ok(()))
             }
             _ => Ok(()),
         }
