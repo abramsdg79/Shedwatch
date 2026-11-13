@@ -19,7 +19,6 @@ ProtectKernelTunables=yes
 ProtectControlGroups=yes
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 DevicePolicy=closed
-DeviceAllow=/dev/sunsynk rw
 DeviceAllow=char-ttyUSB rw
 
 [Install]

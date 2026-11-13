@@ -19,7 +19,7 @@ Install creates the `sunsynk` user (in `dialout`), copies the binary, systemd un
 Edit `/etc/sunsynk-monitor/config.toml` (example: `deploy/config.example.toml`). Set `slave_id`, `baud` and the alert thresholds as needed.
 
 ### Discord webhook
-Server Settings -> Integrations -> Webhooks -> New Webhook -> Copy Webhook URL. Put it in `[discord] webhook_url`, or set the `SUNSYNK_DISCORD_WEBHOOK` environment variable instead (for example with `systemctl edit sunsynk-monitor`). The URL is a secret, hence the 0640 config.
+Server Settings -> Integrations -> Webhooks -> New Webhook -> Copy Webhook URL. Uncomment and set `webhook_url` under `[discord]` (it is commented out in the example, so Discord is off until you do), or set the `SUNSYNK_DISCORD_WEBHOOK` environment variable instead (for example with `systemctl edit sunsynk-monitor`). The URL is a secret, hence the 0640 config.
 
 ## Run
 ```

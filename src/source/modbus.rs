@@ -13,12 +13,26 @@ const RECONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub struct ModbusSource {
     cfg: SerialConfig,
-    ctx: Context,
+    /// `None` while the serial port is not open (e.g. adapter unplugged at startup).
+    ctx: Option<Context>,
+    last_open_err: String,
 }
 
 impl ModbusSource {
     pub fn open(cfg: &SerialConfig) -> anyhow::Result<Self> {
-        Ok(Self { cfg: cfg.clone(), ctx: Self::connect(cfg)? })
+        Ok(Self { cfg: cfg.clone(), ctx: Some(Self::connect(cfg)?), last_open_err: String::new() })
+    }
+
+    /// Like `open`, but a failed open starts the source disconnected; reads fail
+    /// until `reconnect` succeeds.
+    pub fn open_lenient(cfg: &SerialConfig) -> Self {
+        match Self::connect(cfg) {
+            Ok(ctx) => Self { cfg: cfg.clone(), ctx: Some(ctx), last_open_err: String::new() },
+            Err(e) => {
+                tracing::warn!("serial port not open, will keep retrying: {e:#}");
+                Self { cfg: cfg.clone(), ctx: None, last_open_err: format!("{e:#}") }
+            }
+        }
     }
 
     fn connect(cfg: &SerialConfig) -> anyhow::Result<Context> {
@@ -38,18 +52,32 @@ impl ModbusSource {
     pub async fn reconnect(&mut self) -> anyhow::Result<()> {
         let cfg = self.cfg.clone();
         let open = tokio::task::spawn_blocking(move || Self::connect(&cfg));
-        let ctx = tokio::time::timeout(RECONNECT_TIMEOUT, open)
+        let res = tokio::time::timeout(RECONNECT_TIMEOUT, open)
             .await
             .map_err(|_| anyhow!("timeout reopening serial port after {RECONNECT_TIMEOUT:?}"))?
-            .map_err(|e| anyhow!("reopen task failed: {e}"))??;
-        self.ctx = ctx;
-        Ok(())
+            .map_err(|e| anyhow!("reopen task failed: {e}"))?;
+        match res {
+            Ok(ctx) => {
+                self.ctx = Some(ctx);
+                self.last_open_err.clear();
+                Ok(())
+            }
+            Err(e) => {
+                self.ctx = None;
+                self.last_open_err = format!("{e:#}");
+                Err(e)
+            }
+        }
     }
 
     async fn read_block(&mut self, (start, count): (u16, u16)) -> anyhow::Result<Vec<u16>> {
         let timeout = Duration::from_millis(self.cfg.timeout_ms);
+        let ctx = self
+            .ctx
+            .as_mut()
+            .ok_or_else(|| anyhow!("serial port not open: {}", self.last_open_err))?;
         // Only function 0x03 (read holding registers) is ever used.
-        tokio::time::timeout(timeout, self.ctx.read_holding_registers(start, count))
+        tokio::time::timeout(timeout, ctx.read_holding_registers(start, count))
             .await
             .map_err(|_| anyhow!("timeout reading registers {start}+{count} after {} ms", self.cfg.timeout_ms))?
             .map_err(|e| anyhow!("transport error reading registers {start}+{count}: {e}"))?

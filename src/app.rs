@@ -202,7 +202,7 @@ async fn handle_tick(engine: &mut AlertEngine, t: &Tick, store: &Store, discord:
 pub async fn start(cfg: Config) -> anyhow::Result<RunningApp> {
     log_config(&cfg);
     let store = Store::open(&cfg.storage.path).context("opening database")?;
-    let source = Source::from_config(&cfg.serial).context("building source")?;
+    let source = Source::from_config_lenient(&cfg.serial);
     let discord = DiscordNotifier::spawn(cfg.discord.webhook_url.clone());
     let (hub, writer) = Hub::new();
     let (stop, stop_rx) = watch::channel(false);

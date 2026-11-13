@@ -53,3 +53,26 @@ async fn simulator_end_to_end() {
     let after = max_ts(to + 3600).unwrap();
     assert!(after > before, "flush stored a newer window: {before} -> {after}");
 }
+
+#[tokio::test]
+async fn starts_with_missing_serial_port() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = Config::default();
+    cfg.serial.port = "/nonexistent/ttyUSB9".into();
+    cfg.poll.interval_ms = 100;
+    cfg.storage.path = dir.path().join("test.db");
+    cfg.http.bind = "127.0.0.1:0".into();
+
+    let running = app::start(cfg).await.expect("app starts without the serial port");
+    let addr = running.addr();
+    tokio::time::sleep(Duration::from_millis(600)).await;
+
+    let latest = get_json(addr, "/api/latest").await;
+    assert_eq!(latest["comms"]["ok"], false, "{latest}");
+    let err = latest["comms"]["last_error"].as_str().unwrap_or_default();
+    assert!(err.contains("serial port"), "{latest}");
+
+    tokio::time::timeout(Duration::from_secs(10), running.shutdown())
+        .await
+        .expect("shutdown completes");
+}

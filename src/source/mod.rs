@@ -25,11 +25,22 @@ pub enum Source {
 }
 
 impl Source {
+    /// Strict: fails if the serial port cannot be opened (used by `probe`).
     pub fn from_config(cfg: &SerialConfig) -> anyhow::Result<Source> {
         if cfg.port == "simulate" {
             Ok(Source::Sim(SimSource::new()))
         } else {
             Ok(Source::Modbus(ModbusSource::open(cfg)?))
+        }
+    }
+
+    /// Lenient: a missing serial port starts disconnected and the poller
+    /// keeps reconnecting (used by the service).
+    pub fn from_config_lenient(cfg: &SerialConfig) -> Source {
+        if cfg.port == "simulate" {
+            Source::Sim(SimSource::new())
+        } else {
+            Source::Modbus(ModbusSource::open_lenient(cfg))
         }
     }
 

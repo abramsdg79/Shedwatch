@@ -22,7 +22,7 @@ install:
 	install -m 0644 deploy/99-sunsynk.rules /etc/udev/rules.d/99-sunsynk.rules
 	install -d -m 0755 $(CONF_DIR)
 	test -e $(CONF_DIR)/config.toml || install -m 0640 -o root -g sunsynk deploy/config.example.toml $(CONF_DIR)/config.toml
-	udevadm control --reload-rules && udevadm trigger
+	udevadm control --reload-rules && udevadm trigger --subsystem-match=tty
 	systemctl daemon-reload
 	@echo "Installed. Edit $(CONF_DIR)/config.toml, then: systemctl enable --now sunsynk-monitor"
 
