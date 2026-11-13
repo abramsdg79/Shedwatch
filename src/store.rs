@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -8,6 +9,7 @@ use crate::aggregate::Sample;
 use crate::event::{Event, EventKind};
 
 const SAMPLE_SECS: i64 = 30;
+const SCHEMA_VERSION: i64 = 1;
 
 #[derive(Clone)]
 pub struct Store {
@@ -47,11 +49,11 @@ battery_v, battery_temp_c, grid_v, grid_hz, grid_connected, inverter_state, dc_t
 radiator_temp_c, fault_bits, day_pv_kwh, day_load_kwh, day_grid_import_kwh, \
 day_grid_export_kwh, day_battery_charge_kwh, day_battery_discharge_kwh";
 
-// Same column order as RAW_COLS, aggregated per bucket.
+// Same column order as RAW_COLS, aggregated per bucket (fault_bits is OR-folded in Rust).
 const BUCKET_COLS: &str = "MAX(ts), SUM(n), AVG(pv1_w), AVG(pv2_w), AVG(pv_w), AVG(load_w), \
 AVG(grid_w), AVG(battery_w), AVG(inverter_w), CAST(ROUND(AVG(soc)) AS INTEGER), AVG(battery_v), \
 AVG(battery_temp_c), AVG(grid_v), AVG(grid_hz), MIN(grid_connected), MAX(inverter_state), \
-AVG(dc_temp_c), AVG(radiator_temp_c), MAX(fault_bits), MAX(day_pv_kwh), MAX(day_load_kwh), \
+AVG(dc_temp_c), AVG(radiator_temp_c), 0, MAX(day_pv_kwh), MAX(day_load_kwh), \
 MAX(day_grid_import_kwh), MAX(day_grid_export_kwh), MAX(day_battery_charge_kwh), \
 MAX(day_battery_discharge_kwh)";
 
@@ -93,8 +95,15 @@ impl Store {
                 .with_context(|| format!("creating {}", parent.display()))?;
         }
         let conn = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
         let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        if version > SCHEMA_VERSION {
+            anyhow::bail!(
+                "database schema version {version} is newer than supported version {SCHEMA_VERSION}"
+            );
+        }
         if version < 1 {
             conn.execute_batch(&format!(
                 "BEGIN; {MIGRATION_1} PRAGMA user_version = 1; COMMIT;"
@@ -106,7 +115,10 @@ impl Store {
     }
 
     pub fn insert_sample(&self, s: &Sample) -> anyhow::Result<()> {
-        let conn = self.conn.lock().map_err(|_| anyhow!("store lock poisoned"))?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow!("store lock poisoned"))?;
         conn.execute(
             &format!(
                 "INSERT OR REPLACE INTO samples ({RAW_COLS}) VALUES \
@@ -149,7 +161,10 @@ impl Store {
             .ok_or_else(|| anyhow!("event kind did not serialize to a string"))?
             .to_owned();
         let data = serde_json::to_string(&e.data)?;
-        let conn = self.conn.lock().map_err(|_| anyhow!("store lock poisoned"))?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow!("store lock poisoned"))?;
         conn.execute(
             "INSERT INTO events (ts_ms, kind, message, data) VALUES (?1,?2,?3,?4)",
             params![e.ts_ms, kind, e.message, data],
@@ -158,29 +173,54 @@ impl Store {
     }
 
     pub fn history(&self, from: i64, to: i64, max_points: usize) -> anyhow::Result<Vec<Sample>> {
-        let conn = self.conn.lock().map_err(|_| anyhow!("store lock poisoned"))?;
-        let span = (to - from).max(0);
-        let max_points = max_points.max(1) as i64;
-        let raw_points = span / SAMPLE_SECS;
-        if raw_points <= max_points {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow!("store lock poisoned"))?;
+        let span = to.saturating_sub(from).max(0);
+        let max_points = i64::try_from(max_points).unwrap_or(i64::MAX).max(1);
+        // Range is inclusive, so a span holds up to span/30 + 1 aligned samples.
+        if (span / SAMPLE_SECS).saturating_add(1) <= max_points {
             let mut stmt = conn.prepare(&format!(
                 "SELECT {RAW_COLS} FROM samples WHERE ts >= ?1 AND ts <= ?2 ORDER BY ts"
             ))?;
             let rows = stmt.query_map(params![from, to], sample_from_row)?;
             return Ok(rows.collect::<rusqlite::Result<_>>()?);
         }
-        let bucket = ((span + max_points - 1) / max_points + SAMPLE_SECS - 1) / SAMPLE_SECS
-            * SAMPLE_SECS;
+        let points = span.saturating_add(1);
+        let bucket = (points / max_points + i64::from(points % max_points != 0)).max(1);
+        let bucket = (bucket + SAMPLE_SECS - 1) / SAMPLE_SECS * SAMPLE_SECS;
         let mut stmt = conn.prepare(&format!(
-            "SELECT {BUCKET_COLS} FROM samples WHERE ts >= ?1 AND ts <= ?2 \
+            "SELECT {BUCKET_COLS}, (MAX(ts) - ?1) / ?3 FROM samples WHERE ts >= ?1 AND ts <= ?2 \
              GROUP BY (ts - ?1) / ?3 ORDER BY MAX(ts)"
         ))?;
-        let rows = stmt.query_map(params![from, to, bucket], sample_from_row)?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        let mut rows: Vec<(i64, Sample)> = stmt
+            .query_map(params![from, to, bucket], |r| {
+                Ok((r.get::<_, i64>(25)?, sample_from_row(r)?))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        // SQLite has no bitwise-OR aggregate, so fold fault bits per bucket here.
+        let mut stmt = conn.prepare(
+            "SELECT (ts - ?1) / ?3, fault_bits FROM samples WHERE ts >= ?1 AND ts <= ?2",
+        )?;
+        let mut faults: HashMap<i64, u64> = HashMap::new();
+        for row in stmt.query_map(params![from, to, bucket], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)? as u64))
+        })? {
+            let (b, bits) = row?;
+            *faults.entry(b).or_insert(0) |= bits;
+        }
+        for (b, s) in &mut rows {
+            s.fault_bits = faults.get(b).copied().unwrap_or(0);
+        }
+        Ok(rows.into_iter().map(|(_, s)| s).collect())
     }
 
     pub fn events(&self, from_ms: i64, to_ms: i64) -> anyhow::Result<Vec<Event>> {
-        let conn = self.conn.lock().map_err(|_| anyhow!("store lock poisoned"))?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow!("store lock poisoned"))?;
         let mut stmt = conn.prepare(
             "SELECT id, ts_ms, kind, message, data FROM events \
              WHERE ts_ms >= ?1 AND ts_ms <= ?2 ORDER BY ts_ms, id",
@@ -281,8 +321,18 @@ mod tests {
     #[test]
     fn duplicate_ts_replaces() {
         let (_d, store) = open_tmp();
-        store.insert_sample(&Sample { soc: 10, ..sample(30) }).unwrap();
-        store.insert_sample(&Sample { soc: 20, ..sample(30) }).unwrap();
+        store
+            .insert_sample(&Sample {
+                soc: 10,
+                ..sample(30)
+            })
+            .unwrap();
+        store
+            .insert_sample(&Sample {
+                soc: 20,
+                ..sample(30)
+            })
+            .unwrap();
         let rows = store.history(0, 60, 500).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].soc, 20);
@@ -323,5 +373,54 @@ mod tests {
         a.insert_sample(&sample(30)).unwrap();
         let b = Store::open(&path).unwrap();
         assert_eq!(b.history(0, 60, 500).unwrap().len(), 1);
+    }
+
+    fn count(store: &Store, from: i64, to: i64, max: usize) -> usize {
+        store.history(from, to, max).unwrap().len()
+    }
+
+    #[test]
+    fn history_never_exceeds_max_points() {
+        let (_d, store) = open_tmp();
+        for i in 0..=2880 {
+            store.insert_sample(&sample(i * 30)).unwrap();
+        }
+        // exact-division bucket boundary, samples at both ends
+        assert!(count(&store, 0, 86400, 720) <= 720);
+        // raw-path boundary: span = 30 * max_points
+        assert!(count(&store, 0, 30 * 100, 100) <= 100);
+        assert!(count(&store, 0, 30 * 100 - 30, 100) <= 100);
+        // unaligned from/to
+        for max in [1, 7, 100, 500] {
+            assert!(count(&store, 7, 86393, max) <= max, "max {max}");
+        }
+    }
+
+    #[test]
+    fn bucket_fault_bits_is_bitwise_or() {
+        let (_d, store) = open_tmp();
+        for (i, bits) in [0x1u64, 0x2, 0, 1 << 63].into_iter().enumerate() {
+            store
+                .insert_sample(&Sample {
+                    fault_bits: bits,
+                    ..sample(i as i64 * 30)
+                })
+                .unwrap();
+        }
+        let rows = store.history(0, 90, 1).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].fault_bits, 0x8000_0000_0000_0003);
+    }
+
+    #[test]
+    fn newer_schema_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db.sqlite");
+        Store::open(&path).unwrap();
+        Connection::open(&path)
+            .unwrap()
+            .pragma_update(None, "user_version", 99)
+            .unwrap();
+        assert!(Store::open(&path).is_err());
     }
 }
