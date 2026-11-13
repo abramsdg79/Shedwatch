@@ -26,9 +26,15 @@ enum Cmd {
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .init();
     let cli = Cli::parse();
     let result = match cli.command.unwrap_or(Cmd::Run) {
-        Cmd::Run => Err(anyhow::anyhow!("run: not yet implemented")),
+        Cmd::Run => run(&cli.config).await,
         Cmd::Probe => probe(&cli.config).await,
     };
     match result {
@@ -38,6 +44,11 @@ async fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+async fn run(path: &std::path::Path) -> anyhow::Result<()> {
+    let cfg = Config::load(path)?;
+    sunsynk_monitor::app::run(cfg, sunsynk_monitor::app::shutdown_signal()).await
 }
 
 fn print_block(name: &str, start: u16, regs: &[u16]) {
@@ -55,9 +66,7 @@ async fn probe(path: &std::path::Path) -> anyhow::Result<()> {
             let (b1, b2) = m.read_raw().await?;
             print_block("block 1", BLOCK1.0, &b1);
             print_block("block 2", BLOCK2.0, &b2);
-            let ts_ms = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)?
-                .as_millis() as i64;
+            let ts_ms = sunsynk_monitor::clock::now_ms();
             decode(ts_ms, &b1, &b2)?
         }
         other => other.read().await?,

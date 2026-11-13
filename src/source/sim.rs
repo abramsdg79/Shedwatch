@@ -15,10 +15,7 @@ impl SimSource {
     }
 
     pub fn read(&self) -> Reading {
-        let ts_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as i64)
-            .unwrap_or(0);
+        let ts_ms = crate::clock::now_ms();
         Self::reading_at(self.start.elapsed().as_secs_f64(), ts_ms)
     }
 

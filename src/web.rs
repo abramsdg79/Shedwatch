@@ -1,5 +1,5 @@
 use std::convert::Infallible;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use axum::extract::{Query, State};
 use axum::http::{StatusCode, Uri, header};
@@ -14,6 +14,7 @@ use tokio::sync::{broadcast, watch};
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::BroadcastStream;
 
+use crate::clock::now_ms;
 use crate::poller::Tick;
 use crate::store::Store;
 
@@ -37,13 +38,6 @@ pub fn router(state: AppState) -> Router {
         .route("/api/{*rest}", get(|| async { api_error(StatusCode::NOT_FOUND, "not found") }))
         .fallback(static_file)
         .with_state(state)
-}
-
-fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
 }
 
 fn api_error(status: StatusCode, msg: &str) -> Response {

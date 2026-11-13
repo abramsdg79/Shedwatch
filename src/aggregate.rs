@@ -138,6 +138,12 @@ impl Aggregator {
             }
         }
     }
+
+    /// Closes and returns the open window, if any (used on shutdown so the
+    /// last partial window is not lost).
+    pub fn flush(&mut self) -> Option<Sample> {
+        self.open.take().map(Window::finish)
+    }
 }
 
 #[cfg(test)]
@@ -182,6 +188,18 @@ mod tests {
         assert_eq!(s.ts, 30);
         assert_eq!(s.n, 1);
         assert!(a.push(&reading(96, 1000, 50)).is_none());
+    }
+
+    #[test]
+    fn flush_returns_open_window_once() {
+        let mut a = Aggregator::new(30);
+        assert!(a.flush().is_none());
+        a.push(&reading(3, 1000, 50));
+        a.push(&reading(4, 2000, 50));
+        let s = a.flush().expect("open window");
+        assert_eq!((s.ts, s.n, s.load_w), (30, 2, 1500.0));
+        assert!(a.flush().is_none());
+        assert!(a.push(&reading(5, 1000, 50)).is_none());
     }
 
     #[test]

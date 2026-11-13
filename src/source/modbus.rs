@@ -65,10 +65,7 @@ impl ModbusSource {
 
     pub async fn read(&mut self) -> anyhow::Result<Reading> {
         let (b1, b2) = self.read_raw().await?;
-        let ts_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as i64)
-            .unwrap_or(0);
+        let ts_ms = crate::clock::now_ms();
         Ok(decode(ts_ms, &b1, &b2)?)
     }
 }
