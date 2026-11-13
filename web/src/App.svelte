@@ -25,8 +25,19 @@
 
   // The last 24 h of events (for the outage start), fetched on load and
   // whenever the grid state changes. Until a grid_lost event exists, the
-  // first tick seen with the grid down marks the start.
+  // first tick seen with the grid down marks the start. This is its own
+  // fetch, not the timeline's: the timeline range may be Today (from
+  // midnight, missing an outage that began last night) or a custom range
+  // in the past.
   let events = $state<Event[]>([])
+  const refreshOutageEvents = coalesce(async () => {
+    const to = Date.now()
+    try {
+      events = await api.events(to - 86_400_000, to + 60_000)
+    } catch (err) {
+      console.warn('could not load events for the outage timer', err)
+    }
+  })
   let firstSeenDown = $state<number | null>(null)
   let lastSeenUp = $state<number | null>(null)
   $effect(() => {
@@ -35,28 +46,27 @@
   $effect(() => {
     if (gridConnected === null) return
     firstSeenDown = gridConnected ? null : untrack(() => live.tick?.reading?.ts_ms ?? null)
-    const to = Date.now()
-    api.events(to - 86_400_000, to + 60_000).then(
-      (e) => (events = e),
-      (err) => console.warn('could not load events for the outage timer', err),
-    )
+    untrack(refreshOutageEvents)
   })
   const since = $derived(gridConnected === false ? downSince(events, firstSeenDown, lastSeenUp) : null)
 
   // Events for the range shown in the timeline (outage bands + event log).
+  // Results are tagged with their range, so after a range change the old
+  // range's bands and events are not shown under the new label.
   let range = $state.raw<Range>({ key: 'today' })
-  let rangeEvents = $state.raw<Event[]>([])
-  let rangeEventsFailed = $state(false)
+  let fetched = $state.raw<{ range: Range; events: Event[]; failed: boolean } | null>(null)
+  const current = $derived(fetched?.range === range ? fetched : null)
+  const rangeEvents = $derived(current?.events ?? [])
   const refreshRangeEvents = coalesce(async () => {
     const r = range
     const b = rangeBounds(r, Date.now())
     try {
       // a little past now, so events logged as we fetch are not cut off
       const e = await api.events(b.fromMs, isLive(r.key) ? b.toMs + 60_000 : b.toMs)
-      if (r === range) [rangeEvents, rangeEventsFailed] = [e, false]
+      if (r === range) fetched = { range: r, events: e, failed: false }
     } catch (err) {
       console.warn('could not load events', err)
-      if (r === range) rangeEventsFailed = true
+      if (r === range) fetched = { range: r, events: fetched?.range === r ? fetched.events : [], failed: true }
     }
   })
   $effect(() => {
@@ -91,7 +101,13 @@
   </main>
   <div class="lower">
     <Timeline bind:range events={rangeEvents} {reading} />
-    <EventLog events={rangeEvents} label={rangeLabel(range, now)} failed={rangeEventsFailed} {now} />
+    <EventLog
+      events={rangeEvents}
+      label={rangeLabel(range, now)}
+      loading={current === null}
+      failed={current?.failed ?? false}
+      {now}
+    />
   </div>
 </div>
 

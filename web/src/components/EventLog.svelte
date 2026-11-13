@@ -6,10 +6,12 @@
     events: Event[]
     /** heading text for the range, e.g. "Last 7 days" */
     label: string
+    /** nothing fetched yet for this range */
+    loading: boolean
     failed: boolean
     now: number
   }
-  let { events, label, failed, now }: Props = $props()
+  let { events, label, loading, failed, now }: Props = $props()
 
   // Day groups only change with the events (and at midnight), not every second.
   const day = $derived(new Date(now).toDateString())
@@ -22,7 +24,9 @@
 <section class="log panel" aria-labelledby="log-h">
   <h2 id="log-h">Events <span>{label}</span></h2>
 
-  {#if failed && !events.length}
+  {#if loading}
+    <p class="empty">Loading…</p>
+  {:else if failed && !events.length}
     <p class="empty bad">Could not load events.</p>
   {:else if !events.length}
     <p class="empty">Nothing logged in this range.</p>

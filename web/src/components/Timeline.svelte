@@ -6,6 +6,7 @@
   import { outagePeriods } from '../lib/flow'
   import { axisPower, gridPower, power } from '../lib/format'
   import { isLive, rangeBounds, rangeLabel, toLocalInput, validateCustom, type Range, type RangeKey } from '../lib/range'
+  import { nextStep } from '../lib/reload'
   import { appendReading, fromSamples, stepFor, type Series } from '../lib/series'
   import type { Event, Reading } from '../lib/types'
 
@@ -97,8 +98,13 @@
     version++
   }
 
+  // Failed background refetches (rollover / live cap), for the retry backoff.
+  let failures = 0
+  let lastFailureAt: number | null = null
+
   let token = 0
-  async function load() {
+  /** `background`: a refetch of the same range driven by live data, not by the user. */
+  async function load(background = false) {
     const my = ++token
     const r = range
     const b = rangeBounds(r, Date.now())
@@ -109,12 +115,18 @@
       series = fromSamples(samples, stepFor((b.toMs - b.fromMs) / 1000))
       loadedFrom = b.fromMs
       failed = false
+      failures = 0
+      lastFailureAt = null
       computePeriods()
       render()
     } catch (err) {
       if (my !== token) return
       console.warn('could not load history', err)
-      failed = true
+      // A background refetch keeps showing the data it has and retries later.
+      if (background) {
+        failures++
+        lastFailureAt = Date.now()
+      } else failed = true
     } finally {
       if (my === token) loading = false
     }
@@ -125,6 +137,8 @@
     void range
     untrack(() => {
       zoom = null
+      failures = 0
+      lastFailureAt = null
       load()
     })
   })
@@ -148,13 +162,24 @@
   })
 
   function flush() {
-    if (!dirty || !series) return
+    if (!series) return
+    const now = Date.now()
     // Today moves to a new day at midnight; a long-open page also needs the
     // 1 s points folded back into server-side downsampled history.
-    if (rangeBounds(range, Date.now()).fromMs !== loadedFrom && range.key === 'today') return void load()
-    if (series.t.length > LIVE_CAP) return void load()
-    computePeriods()
-    render()
+    const step = nextStep({
+      loading,
+      dirty,
+      failures,
+      lastFailureAt,
+      now,
+      rollover: range.key === 'today' && rangeBounds(range, now).fromMs !== loadedFrom,
+      overCap: series.t.length > LIVE_CAP,
+    })
+    if (step === 'reload') void load(true)
+    else if (step === 'render') {
+      computePeriods()
+      render()
+    }
   }
 
   function resetZoom() {
@@ -417,7 +442,7 @@
     {#if loading && !series}
       <div class="overlay">Loading…</div>
     {:else if failed}
-      <div class="overlay bad">Could not load history. <button type="button" class="link" onclick={load}>Retry</button></div>
+      <div class="overlay bad">Could not load history. <button type="button" class="link" onclick={() => load()}>Retry</button></div>
     {:else if empty}
       <div class="overlay">No data in this range</div>
     {/if}
