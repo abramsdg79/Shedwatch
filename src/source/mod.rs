@@ -3,6 +3,8 @@ pub mod sim;
 
 #[cfg(test)]
 use std::collections::VecDeque;
+#[cfg(test)]
+use std::sync::{Arc, atomic::AtomicUsize};
 
 use crate::config::SerialConfig;
 use crate::reading::Reading;
@@ -14,7 +16,10 @@ pub enum Source {
     Modbus(ModbusSource),
     Sim(SimSource),
     #[cfg(test)]
-    Scripted(VecDeque<anyhow::Result<Reading>>),
+    Scripted {
+        queue: VecDeque<anyhow::Result<Reading>>,
+        reconnects: Arc<AtomicUsize>,
+    },
 }
 
 impl Source {
@@ -31,7 +36,7 @@ impl Source {
             Source::Modbus(m) => m.read().await,
             Source::Sim(s) => Ok(s.read()),
             #[cfg(test)]
-            Source::Scripted(q) => q
+            Source::Scripted { queue, .. } => queue
                 .pop_front()
                 .unwrap_or_else(|| Err(anyhow::anyhow!("scripted source exhausted"))),
         }
@@ -40,6 +45,11 @@ impl Source {
     pub async fn reconnect(&mut self) -> anyhow::Result<()> {
         match self {
             Source::Modbus(m) => m.reconnect(),
+            #[cfg(test)]
+            Source::Scripted { reconnects, .. } => {
+                reconnects.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            }
             _ => Ok(()),
         }
     }
