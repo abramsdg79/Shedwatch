@@ -1,0 +1,130 @@
+<script lang="ts">
+  import { hms } from '../lib/outage'
+
+  interface Props {
+    name: string
+    /** null while there is no reading to say either way */
+    gridConnected: boolean | null
+    /** server ms the current outage began, when the grid is down */
+    downSince: number | null
+    updated: string
+    stale: boolean
+    now: number
+  }
+  let { name, gridConnected, downSince, updated, stale, now }: Props = $props()
+</script>
+
+<header class="bar">
+  <div class="brand">
+    <svg class="mark" viewBox="0 0 32 32" aria-hidden="true">
+      <circle cx="16" cy="16" r="6.5" />
+      <path d="M16 2.5v3M16 26.5v3M2.5 16h3M26.5 16h3M6.5 6.5l2.1 2.1M23.4 23.4l2.1 2.1M6.5 25.5l2.1-2.1M23.4 8.6l2.1-2.1" />
+    </svg>
+    <h1>{name}</h1>
+  </div>
+
+  <div class="state">
+    {#if gridConnected === true}
+      <span class="pill ok"><span class="dot"></span>Grid connected</span>
+    {:else if gridConnected === false}
+      <span class="pill down" role="status">
+        <span class="dot"></span>Grid DOWN
+        {#if downSince !== null}<span class="mono timer">{hms(now - downSince)}</span>{/if}
+      </span>
+    {:else}
+      <span class="pill unknown"><span class="dot"></span>Grid status unknown</span>
+    {/if}
+    <span class="updated mono" class:stale aria-live="polite">{updated}</span>
+  </div>
+</header>
+
+<style>
+  .bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 12px 16px;
+    padding: 4px 0 20px;
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  .mark {
+    width: 26px;
+    height: 26px;
+    fill: none;
+    stroke: var(--pv);
+    stroke-width: 2.6;
+    stroke-linecap: round;
+  }
+  h1 {
+    margin: 0;
+    font-size: 1.125rem;
+    font-weight: 650;
+    letter-spacing: -0.01em;
+  }
+  .state {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px 14px;
+  }
+  .pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    height: 30px;
+    padding: 0 12px;
+    border-radius: 999px;
+    font-size: 0.8125rem;
+    font-weight: 550;
+    border: 1px solid;
+  }
+  .dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: currentColor;
+  }
+  .ok {
+    color: var(--batt);
+    background: rgb(34 197 94 / 0.1);
+    border-color: rgb(34 197 94 / 0.3);
+  }
+  .down {
+    color: #fca5a5;
+    background: rgb(239 68 68 / 0.16);
+    border-color: rgb(239 68 68 / 0.55);
+  }
+  .down .dot {
+    background: var(--bad);
+    box-shadow: 0 0 0 0 rgb(239 68 68 / 0.6);
+    animation: beacon 1.6s ease-out infinite;
+  }
+  .timer {
+    color: var(--text);
+    font-weight: 700;
+    padding-left: 2px;
+  }
+  .unknown {
+    color: var(--muted);
+    border-color: var(--line);
+  }
+  .updated {
+    font-size: 0.75rem;
+    color: var(--muted);
+    transition: color 0.3s;
+  }
+  .updated.stale {
+    color: var(--bad);
+  }
+  @keyframes beacon {
+    to { box-shadow: 0 0 0 7px rgb(239 68 68 / 0); }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .down .dot { animation: none; }
+  }
+</style>

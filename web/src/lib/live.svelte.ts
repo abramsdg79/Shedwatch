@@ -11,23 +11,62 @@ export function applyTick(state: LiveState, tick: Tick, now: number): LiveState 
   return { tick, connected: true, lastTickAt: now }
 }
 
+const RETRY_MS = [1000, 2000, 5000, 10000]
+
+/** Delay before reconnect attempt `attempt` (0-based), capped at 10 s. */
+export function retryDelay(attempt: number): number {
+  return RETRY_MS[Math.min(attempt, RETRY_MS.length - 1)]
+}
+
+/** Ticks arrive at 1 Hz, so this much silence means the stream is dead. */
+const SILENCE_MS = 10_000
+
+/**
+ * A non-SSE response (e.g. a 502 while the server restarts) leaves the
+ * EventSource CLOSED for good. A connection can also hang half-open with no
+ * error at all (the dev proxy does this when the backend dies; so can a
+ * dropped network). Either way we must build a new one. While CONNECTING
+ * the browser retries on its own, so that alone is not a reason.
+ */
+export function shouldRecreate(readyState: number, silentMs: number): boolean {
+  return readyState === 2 /* EventSource.CLOSED */ || silentMs > SILENCE_MS
+}
+
 export const live = $state<LiveState>({ tick: null, connected: false, lastTickAt: null })
+
+let attempt = 0
 
 function start() {
   if (typeof EventSource === 'undefined') return
   const es = new EventSource('/api/live')
+  let heardAt = Date.now()
+  let done = false
+
+  const check = () => {
+    if (done || !shouldRecreate(es.readyState, Date.now() - heardAt)) return
+    done = true
+    clearInterval(watchdog)
+    es.close()
+    live.connected = false
+    setTimeout(start, retryDelay(attempt++))
+  }
+  const watchdog = setInterval(check, 2000)
+
   es.addEventListener('tick', (ev) => {
+    heardAt = Date.now()
     try {
-      Object.assign(live, applyTick(live, JSON.parse((ev as MessageEvent).data), Date.now()))
+      Object.assign(live, applyTick(live, JSON.parse((ev as MessageEvent).data), heardAt))
     } catch {
       // ignore malformed payloads
     }
   })
   es.addEventListener('open', () => {
     live.connected = true
+    attempt = 0
   })
   es.addEventListener('error', () => {
     live.connected = false
+    check()
   })
 }
 

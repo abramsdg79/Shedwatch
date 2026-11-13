@@ -1,0 +1,32 @@
+import { describe, expect, it } from 'vitest'
+import { downSince, hms, updatedText } from './outage'
+import type { CommsStatus, Event, EventKind, Tick } from './types'
+
+const ev = (kind: EventKind, ts_ms: number): Event => ({ id: null, ts_ms, kind, message: '', data: null })
+
+describe('downSince', () => {
+  it('uses an open grid_lost event', () => expect(downSince([ev('grid_lost', 100)], 500)).toBe(100))
+  it('ignores an outage already restored', () =>
+    expect(downSince([ev('grid_lost', 100), ev('grid_restored', 200)], 500)).toBe(500))
+  it('falls back to the first tick seen down', () => expect(downSince([], 500)).toBe(500))
+  it('prefers the earlier of the two (event is logged after a debounce)', () =>
+    expect(downSince([ev('grid_lost', 5100)], 100)).toBe(100))
+  it('null when neither is known', () => expect(downSince([], null)).toBeNull())
+})
+
+describe('hms', () => {
+  it('pads', () => expect(hms(65_000)).toBe('00:01:05'))
+  it('hours beyond a day', () => expect(hms((26 * 3600 + 7) * 1000)).toBe('26:00:07'))
+  it('never negative', () => expect(hms(-5000)).toBe('00:00:00'))
+})
+
+describe('updatedText', () => {
+  const comms: CommsStatus = { ok: true, last_ok_ms: 1000, failing_since_ms: null, last_error: null }
+  const tick = (reading: Tick['reading'], c = comms): Tick => ({ ts_ms: 1000, reading, comms: c })
+  it('before any data', () => expect(updatedText(null, null, 5000)).toBe('Waiting for data'))
+  it('normal', () => expect(updatedText(tick({} as Tick['reading']), 1000, 4000)).toBe('Updated 3s ago'))
+  it('inverter not answering', () =>
+    expect(updatedText(tick(null, { ...comms, ok: false, last_ok_ms: 1000 }), 200_000, 200_000)).toBe('Inverter last read 3m ago'))
+  it('inverter never answered', () =>
+    expect(updatedText(tick(null, { ...comms, ok: false, last_ok_ms: null }), 2000, 2000)).toBe('No inverter reading yet'))
+})
