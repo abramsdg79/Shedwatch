@@ -30,6 +30,11 @@ struct Pending<T> {
 }
 
 /// Turns a stream of ticks into alert events. Pure state machine: no I/O.
+///
+/// All timing (debounce, comms-lost window, outage durations) uses the
+/// wall-clock `ts_ms` of each tick. An NTP step forward or backward can
+/// therefore shorten or lengthen a debounce or comms-lost window once; this is
+/// acceptable on an NTP-synced x86 host with an RTC.
 pub struct AlertEngine {
     cfg: AlertsConfig,
     /// Sanitised copy of `cfg.soc_thresholds`.
@@ -42,6 +47,8 @@ pub struct AlertEngine {
     grid: Option<bool>,
     grid_pending: Option<Pending<bool>>,
     outage_start_ms: Option<i64>,
+    /// Outage start recorded before a restart; used only if the first reading has the grid down.
+    seeded_outage_ms: Option<i64>,
     // soc: one armed flag per threshold; None until initialised
     soc_armed: Option<Vec<bool>>,
     // faults (confirmed code list; changes are debounced like the grid)
@@ -71,11 +78,20 @@ impl AlertEngine {
             grid: None,
             grid_pending: None,
             outage_start_ms: None,
+            seeded_outage_ms: None,
             soc_armed: None,
             faults: None,
             fault_pending: None,
             comms_lost_since_ms: None,
         }
+    }
+
+    /// Seeds the outage start from a `grid_lost` recorded before a restart, so
+    /// that if the first reading shows the grid still down, the eventual
+    /// "restored" message covers the whole outage. Emits nothing at startup.
+    pub fn with_open_outage(mut self, outage_start_ms: Option<i64>) -> Self {
+        self.seeded_outage_ms = outage_start_ms;
+        self
     }
 
     pub fn on_tick(&mut self, tick: &Tick) -> Vec<Event> {
@@ -121,8 +137,9 @@ impl AlertEngine {
         let Some(confirmed) = self.grid else {
             self.grid = Some(r.grid_connected);
             if !r.grid_connected {
-                self.outage_start_ms = Some(ts);
+                self.outage_start_ms = Some(self.seeded_outage_ms.unwrap_or(ts));
             }
+            self.seeded_outage_ms = None;
             return;
         };
         if r.grid_connected == confirmed {
@@ -152,7 +169,12 @@ impl AlertEngine {
             ));
         } else {
             self.outage_start_ms = Some(first_seen);
-            out.push(ev(ts, EventKind::GridLost, "⚡ Grid lost".to_string(), json!({})));
+            out.push(ev(
+                ts,
+                EventKind::GridLost,
+                "⚡ Grid lost".to_string(),
+                json!({ "soc": r.battery_soc, "load_w": r.load_power_w }),
+            ));
         }
     }
 
@@ -169,7 +191,7 @@ impl AlertEngine {
                 out.push(ev(
                     ts,
                     EventKind::SocBelow,
-                    format!("🔋 Battery at {soc}% (below {t}%)"),
+                    format!("🔋 Battery at {soc}% (reached {t}% threshold)"),
                     json!({ "threshold": t, "soc": soc }),
                 ));
             } else if !*armed && u16::from(soc) >= (u16::from(t) + self.hysteresis).min(100) {
@@ -359,7 +381,7 @@ mod tests {
         assert!(run(&[51], 0).is_empty());
         let evs = run(&[50], 1);
         assert_eq!(kinds(&evs), vec![EventKind::SocBelow]);
-        assert_eq!(evs[0].message, "🔋 Battery at 50% (below 50%)");
+        assert_eq!(evs[0].message, "🔋 Battery at 50% (reached 50% threshold)");
         assert_eq!(evs[0].data, json!({"threshold": 50, "soc": 50}));
         assert!(run(&[49, 51, 54], 2).is_empty());
         let evs = run(&[55], 5);
@@ -614,5 +636,51 @@ mod tests {
         let evs = e.on_tick(&tick(121, true, 80, 0));
         assert_eq!(evs[0].data["outage_s"], 120);
         assert!(evs[0].message.ends_with("2m"), "{}", evs[0].message);
+    }
+
+    #[test]
+    fn seeded_outage_start_used_when_grid_down_at_startup() {
+        let mut e = AlertEngine::new(AlertsConfig::default()).with_open_outage(Some(T0 - 3_600_000));
+        assert!(e.on_tick(&tick(0, false, 80, 0)).is_empty());
+        let mut all = vec![];
+        for t in 1..10 {
+            all.extend(e.on_tick(&tick(t, false, 80, 0)));
+        }
+        for t in 10..20 {
+            all.extend(e.on_tick(&tick(t, true, 80, 0)));
+        }
+        assert_eq!(kinds(&all), vec![EventKind::GridRestored]);
+        // outage began 3600 s before T0; restore first seen at t=10 s
+        assert_eq!(all[0].data["outage_s"], 3610);
+    }
+
+    #[test]
+    fn seed_ignored_when_grid_up_at_startup() {
+        let mut e = AlertEngine::new(AlertsConfig::default()).with_open_outage(Some(T0 - 3_600_000));
+        for t in 0..5 {
+            assert!(e.on_tick(&tick(t, true, 80, 0)).is_empty());
+        }
+        let mut all = vec![];
+        for t in 5..10 {
+            all.extend(e.on_tick(&tick(t, false, 80, 0)));
+        }
+        for t in 10..20 {
+            all.extend(e.on_tick(&tick(t, true, 80, 0)));
+        }
+        assert_eq!(all[1].data["outage_s"], 5);
+    }
+
+    #[test]
+    fn grid_lost_event_carries_soc_and_load() {
+        let mut e = engine();
+        for t in 0..10 {
+            e.on_tick(&tick(t, true, 77, 0));
+        }
+        let mut evs = vec![];
+        for t in 10..15 {
+            evs.extend(e.on_tick(&tick(t, false, 77, 0)));
+        }
+        assert_eq!(evs[0].data["soc"], 77);
+        assert!(evs[0].data["load_w"].is_number());
     }
 }

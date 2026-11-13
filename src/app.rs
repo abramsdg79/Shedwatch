@@ -226,10 +226,17 @@ pub async fn start(cfg: Config) -> anyhow::Result<RunningApp> {
         cfg.poll.store_every_s,
         store.clone(),
     ));
+    let open_outage = match store.last_open_grid_lost_ms() {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::warn!("store: could not read open outage: {e:#}");
+            None
+        }
+    };
     let alerts = tokio::spawn(alert_task(
         alert_rx,
         stop_rx,
-        AlertEngine::new(cfg.alerts.clone()),
+        AlertEngine::new(cfg.alerts.clone()).with_open_outage(open_outage),
         store.clone(),
         discord,
     ));

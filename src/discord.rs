@@ -11,6 +11,53 @@ const GREEN: u32 = 0x2ECC71;
 const AMBER: u32 = 0xF39C12;
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
 
+const MAX_TITLE_CHARS: usize = 256;
+
+/// Power like the UI: "870 W" below 1 kW, else "1.23 kW".
+fn format_power(w: f64) -> String {
+    if w.abs() < 1000.0 {
+        format!("{} W", w.round() as i64)
+    } else {
+        format!("{:.2} kW", w / 1000.0)
+    }
+}
+
+fn truncate_title(s: &str) -> String {
+    if s.chars().count() <= MAX_TITLE_CHARS {
+        return s.to_string();
+    }
+    let mut t: String = s.chars().take(MAX_TITLE_CHARS - 1).collect();
+    t.push('…');
+    t
+}
+
+fn description_for(e: &Event) -> Option<String> {
+    let d = &e.data;
+    match e.kind {
+        EventKind::CommsLost => {
+            let since_ms = d["since_ms"].as_i64()?;
+            Some(format!("No reading since <t:{}:T>", since_ms / 1000))
+        }
+        EventKind::FaultSet => {
+            let strs = |v: &Value| -> Option<Vec<String>> {
+                v.as_array()
+                    .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+            };
+            let all = strs(&d["all"])?;
+            if all.is_empty() || Some(&all) == strs(&d["codes"]).as_ref() {
+                return None;
+            }
+            Some(format!("Active: {}", all.join(", ")))
+        }
+        EventKind::GridLost => {
+            let soc = d["soc"].as_u64()?;
+            let load = d["load_w"].as_f64()?;
+            Some(format!("Battery {soc}% · home {}", format_power(load)))
+        }
+        _ => None,
+    }
+}
+
 /// Build the Discord webhook body for an event.
 pub fn embed_for(e: &Event) -> Value {
     let color = match e.kind {
@@ -21,15 +68,17 @@ pub fn embed_for(e: &Event) -> Value {
         | EventKind::SocAbove => GREEN,
         EventKind::SocBelow => AMBER,
     };
-    let timestamp = DateTime::from_timestamp_millis(e.ts_ms)
-        .map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
-        .unwrap_or_default();
-    json!({"embeds": [{
-        "title": e.message,
-        "description": e.data.to_string(),
+    let mut embed = json!({
+        "title": truncate_title(&e.message),
         "color": color,
-        "timestamp": timestamp,
-    }]})
+    });
+    if let Some(d) = description_for(e) {
+        embed["description"] = json!(d);
+    }
+    if let Some(t) = DateTime::from_timestamp_millis(e.ts_ms) {
+        embed["timestamp"] = json!(t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+    }
+    json!({"embeds": [embed]})
 }
 
 #[derive(Clone)]
@@ -45,8 +94,9 @@ impl DiscordHandle {
         let Self { tx, worker } = self;
         drop(tx);
         let handle = worker.and_then(|w| w.lock().ok().and_then(|mut g| g.take()));
-        if let Some(h) = handle {
-            if tokio::time::timeout(timeout, h).await.is_err() {
+        if let Some(mut h) = handle {
+            if tokio::time::timeout(timeout, &mut h).await.is_err() {
+                h.abort();
                 tracing::warn!("discord: queued notifications not sent within {timeout:?}; giving up");
             }
         }
@@ -67,23 +117,36 @@ impl DiscordHandle {
 
 pub struct DiscordNotifier;
 
+/// Retry policy for one event: exponential backoff from `initial`, each wait
+/// capped at `cap`, until `budget` total time has been spent.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RetryPolicy {
+    pub initial: Duration,
+    pub cap: Duration,
+    pub budget: Duration,
+}
+
+impl RetryPolicy {
+    const PRODUCTION: RetryPolicy = RetryPolicy {
+        initial: Duration::from_secs(2),
+        cap: MAX_RETRY_AFTER,
+        budget: Duration::from_secs(600),
+    };
+
+    fn backoff(&self, attempt: u32) -> Duration {
+        self.initial
+            .checked_mul(1u32.checked_shl(attempt).unwrap_or(u32::MAX))
+            .unwrap_or(self.cap)
+            .min(self.cap)
+    }
+}
+
 impl DiscordNotifier {
     pub fn spawn(webhook_url: Option<String>) -> DiscordHandle {
-        Self::spawn_with_backoff(
-            webhook_url,
-            vec![
-                Duration::from_secs(2),
-                Duration::from_secs(4),
-                Duration::from_secs(8),
-            ],
-        )
+        Self::spawn_with_policy(webhook_url, RetryPolicy::PRODUCTION)
     }
 
-    /// `backoff[i]` is the wait before attempt `i + 2`; attempts = `backoff.len() + 1`.
-    pub(crate) fn spawn_with_backoff(
-        webhook_url: Option<String>,
-        backoff: Vec<Duration>,
-    ) -> DiscordHandle {
+    pub(crate) fn spawn_with_policy(webhook_url: Option<String>, policy: RetryPolicy) -> DiscordHandle {
         let Some(url) = webhook_url else {
             return DiscordHandle { tx: None, worker: None };
         };
@@ -94,7 +157,7 @@ impl DiscordNotifier {
             .expect("reqwest client");
         let worker = tokio::spawn(async move {
             while let Some(e) = rx.recv().await {
-                send_with_retry(&client, &url, &embed_for(&e), &backoff).await;
+                send_with_retry(&client, &url, &embed_for(&e), policy).await;
             }
         });
         DiscordHandle {
@@ -104,10 +167,12 @@ impl DiscordNotifier {
     }
 }
 
-async fn send_with_retry(client: &reqwest::Client, url: &str, body: &Value, backoff: &[Duration]) {
-    let attempts = backoff.len() + 1;
-    for attempt in 0..attempts {
-        let mut wait = backoff.get(attempt).copied();
+async fn send_with_retry(client: &reqwest::Client, url: &str, body: &Value, policy: RetryPolicy) {
+    let started = tokio::time::Instant::now();
+    let mut attempt: u32 = 0;
+    loop {
+        let mut wait = policy.backoff(attempt);
+        attempt += 1;
         match client.post(url).json(body).send().await {
             Ok(resp) if resp.status().is_success() => return,
             Ok(resp) if resp.status().as_u16() == 429 => {
@@ -118,25 +183,28 @@ async fn send_with_retry(client: &reqwest::Client, url: &str, body: &Value, back
                     .and_then(|v| v["retry_after"].as_f64())
                     .filter(|s| s.is_finite() && *s >= 0.0);
                 if let Some(s) = retry_after {
-                    wait = Some(Duration::from_secs_f64(s).min(MAX_RETRY_AFTER));
+                    wait = Duration::try_from_secs_f64(s).unwrap_or(policy.cap).min(policy.cap);
                 }
-                tracing::warn!(attempt = attempt + 1, "discord webhook rate limited");
+                tracing::warn!(attempt, "discord webhook rate limited");
+            }
+            Ok(resp) if resp.status().is_client_error() => {
+                tracing::error!(status = %resp.status(), "discord webhook rejected the notification; not retrying");
+                return;
             }
             Ok(resp) => {
-                tracing::warn!(attempt = attempt + 1, status = %resp.status(), "discord webhook failed");
+                tracing::warn!(attempt, status = %resp.status(), "discord webhook failed");
             }
             Err(err) => {
                 // Strip the URL: it contains the webhook secret.
-                tracing::warn!(attempt = attempt + 1, error = %err.without_url(), "discord webhook request error");
+                tracing::warn!(attempt, error = %err.without_url(), "discord webhook request error");
             }
         }
-        if attempt + 1 < attempts {
-            if let Some(w) = wait {
-                tokio::time::sleep(w).await;
-            }
+        if started.elapsed() + wait > policy.budget {
+            tracing::error!(attempt, "discord webhook: giving up, retry budget {:?} spent", policy.budget);
+            return;
         }
+        tokio::time::sleep(wait).await;
     }
-    tracing::error!("discord webhook: giving up after {attempts} attempts");
 }
 
 #[cfg(test)]
@@ -162,33 +230,157 @@ mod tests {
         assert_eq!(v["embeds"][0]["color"], 0x2ECC71);
     }
 
-    #[tokio::test]
-    async fn retries_then_succeeds() {
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .respond_with(ResponseTemplate::new(500))
-            .up_to_n_times(1)
-            .expect(1)
-            .mount(&server)
-            .await;
-        Mock::given(method("POST"))
-            .respond_with(ResponseTemplate::new(204))
-            .expect(1)
-            .mount(&server)
-            .await;
-        let h = DiscordNotifier::spawn_with_backoff(
-            Some(server.uri()),
-            vec![Duration::from_millis(10); 3],
-        );
-        h.notify(ev(EventKind::GridLost, "x"));
-        for _ in 0..200 {
-            if server.received_requests().await.unwrap().len() >= 2 {
+    fn fast(budget_ms: u64) -> RetryPolicy {
+        RetryPolicy {
+            initial: Duration::from_millis(5),
+            cap: Duration::from_millis(20),
+            budget: Duration::from_millis(budget_ms),
+        }
+    }
+
+    async fn wait_for_requests(server: &MockServer, n: usize) {
+        for _ in 0..300 {
+            if server.received_requests().await.unwrap().len() >= n {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+
+    #[tokio::test]
+    async fn retries_5xx_then_succeeds() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(500))
+            .up_to_n_times(2)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST")).respond_with(ResponseTemplate::new(204)).mount(&server).await;
+        let h = DiscordNotifier::spawn_with_policy(Some(server.uri()), fast(5000));
+        h.notify(ev(EventKind::GridLost, "x"));
+        wait_for_requests(&server, 3).await;
+        assert_eq!(server.received_requests().await.unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn other_4xx_is_not_retried() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST")).respond_with(ResponseTemplate::new(404)).mount(&server).await;
+        let h = DiscordNotifier::spawn_with_policy(Some(server.uri()), fast(5000));
+        h.notify(ev(EventKind::GridLost, "x"));
+        wait_for_requests(&server, 2).await;
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn rate_limit_429_is_retried() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(429).set_body_json(json!({"retry_after": 0.01})))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST")).respond_with(ResponseTemplate::new(204)).mount(&server).await;
+        let h = DiscordNotifier::spawn_with_policy(Some(server.uri()), fast(5000));
+        h.notify(ev(EventKind::GridLost, "x"));
+        wait_for_requests(&server, 2).await;
         assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn gives_up_when_budget_spent() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST")).respond_with(ResponseTemplate::new(503)).mount(&server).await;
+        let h = DiscordNotifier::spawn_with_policy(Some(server.uri()), fast(100));
+        h.notify(ev(EventKind::GridLost, "x"));
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        let n = server.received_requests().await.unwrap().len();
+        assert!((2..=25).contains(&n), "requests: {n}");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(server.received_requests().await.unwrap().len(), n, "kept retrying past budget");
+    }
+
+    #[tokio::test]
+    async fn close_returns_within_timeout_mid_retry() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST")).respond_with(ResponseTemplate::new(500)).mount(&server).await;
+        let policy = RetryPolicy {
+            initial: Duration::from_secs(30),
+            cap: Duration::from_secs(60),
+            budget: Duration::from_secs(600),
+        };
+        let h = DiscordNotifier::spawn_with_policy(Some(server.uri()), policy);
+        h.notify(ev(EventKind::GridLost, "x"));
+        wait_for_requests(&server, 1).await;
+        let t = Instant::now();
+        h.close(Duration::from_millis(200)).await;
+        assert!(t.elapsed() < Duration::from_secs(2), "took {:?}", t.elapsed());
+    }
+
+    #[test]
+    fn backoff_doubles_and_caps() {
+        let p = RetryPolicy::PRODUCTION;
+        let w: Vec<u64> = (0..8).map(|a| p.backoff(a).as_secs()).collect();
+        assert_eq!(w, vec![2, 4, 8, 16, 32, 60, 60, 60]);
+        assert_eq!(p.backoff(200), Duration::from_secs(60));
+        assert_eq!(p.budget, Duration::from_secs(600));
+    }
+
+    fn ev_data(kind: EventKind, msg: &str, data: Value) -> Event {
+        Event { id: None, ts_ms: 1_700_000_000_000, kind, message: msg.into(), data }
+    }
+
+    #[test]
+    fn description_omitted_by_default() {
+        for (k, d) in [
+            (EventKind::GridRestored, json!({"outage_s": 8880})),
+            (EventKind::SocBelow, json!({"soc": 20})),
+            (EventKind::GridLost, json!({})),
+        ] {
+            let v = embed_for(&ev_data(k, "t", d));
+            assert!(v["embeds"][0].get("description").is_none(), "{k:?}");
+        }
+    }
+
+    #[test]
+    fn comms_lost_description_uses_discord_timestamp() {
+        let v = embed_for(&ev_data(EventKind::CommsLost, "t", json!({"since_ms": 1_700_000_123_456i64})));
+        assert_eq!(v["embeds"][0]["description"], "No reading since <t:1700000123:T>");
+    }
+
+    #[test]
+    fn fault_set_description_lists_active_when_different() {
+        let v = embed_for(&ev_data(EventKind::FaultSet, "t", json!({"codes": ["F17"], "all": ["F02", "F17"]})));
+        assert_eq!(v["embeds"][0]["description"], "Active: F02, F17");
+        let v = embed_for(&ev_data(EventKind::FaultSet, "t", json!({"codes": ["F02"], "all": ["F02"]})));
+        assert!(v["embeds"][0].get("description").is_none());
+    }
+
+    #[test]
+    fn grid_lost_description_and_power_format() {
+        let v = embed_for(&ev_data(EventKind::GridLost, "t", json!({"soc": 81, "load_w": 870})));
+        assert_eq!(v["embeds"][0]["description"], "Battery 81% · home 870 W");
+        let v = embed_for(&ev_data(EventKind::GridLost, "t", json!({"soc": 5, "load_w": 1234})));
+        assert_eq!(v["embeds"][0]["description"], "Battery 5% · home 1.23 kW");
+    }
+
+    #[test]
+    fn long_title_truncated_char_safely() {
+        let long = "⚡".repeat(300);
+        let v = embed_for(&ev(EventKind::GridLost, &long));
+        let t = v["embeds"][0]["title"].as_str().unwrap();
+        assert_eq!(t.chars().count(), 256);
+        assert!(t.ends_with('…'));
+        let exact = "a".repeat(256);
+        assert_eq!(embed_for(&ev(EventKind::GridLost, &exact))["embeds"][0]["title"], exact.as_str());
+    }
+
+    #[test]
+    fn bad_timestamp_is_omitted() {
+        let mut e = ev(EventKind::GridLost, "x");
+        e.ts_ms = i64::MAX;
+        assert!(embed_for(&e)["embeds"][0].get("timestamp").is_none());
     }
 
     #[tokio::test]

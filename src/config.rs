@@ -101,8 +101,34 @@ impl Config {
     pub fn load(path: &Path) -> anyhow::Result<Config> {
         let text = std::fs::read_to_string(path)
             .with_context(|| format!("reading config file {}", path.display()))?;
-        let mut cfg: Config = toml::from_str(&text)
-            .with_context(|| format!("parsing config file {}", path.display()))?;
+        let mut cfg: Config = toml::from_str(&text).map_err(|e| {
+            // The toml error's Display quotes the source line, which may hold
+            // the webhook secret; report only position and message.
+            let (line, col) = e
+                .span()
+                .map(|s| {
+                    let before = &text[..s.start.min(text.len())];
+                    let line = before.matches('\n').count() + 1;
+                    let col = before.rsplit('\n').next().map_or(0, |l| l.chars().count()) + 1;
+                    (line, col)
+                })
+                .unwrap_or((0, 0));
+            anyhow::anyhow!(
+                "parsing config file {} (line {line}, column {col}): {}",
+                path.display(),
+                e.message()
+            )
+        })?;
+        anyhow::ensure!(
+            cfg.poll.interval_ms >= 100,
+            "invalid config: poll.interval_ms must be >= 100 (got {})",
+            cfg.poll.interval_ms
+        );
+        anyhow::ensure!(
+            cfg.poll.store_every_s >= 1,
+            "invalid config: poll.store_every_s must be >= 1 (got {})",
+            cfg.poll.store_every_s
+        );
         if let Ok(url) = std::env::var("SUNSYNK_DISCORD_WEBHOOK") {
             if !url.is_empty() {
                 cfg.discord.webhook_url = Some(url);
@@ -137,5 +163,37 @@ mod tests {
         assert_eq!(c.serial.port, "simulate");
         assert_eq!(c.serial.baud, 9600);
         assert_eq!(c.alerts.soc_thresholds, vec![40]);
+    }
+
+    fn load_str(text: &str) -> anyhow::Result<Config> {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("c.toml");
+        std::fs::write(&p, text).unwrap();
+        Config::load(&p)
+    }
+
+    #[test]
+    fn rejects_zero_poll_interval() {
+        let e = format!("{:#}", load_str("[poll]\ninterval_ms = 0").unwrap_err());
+        assert!(e.contains("poll.interval_ms") && e.contains("100"), "{e}");
+        assert!(load_str("[poll]\ninterval_ms = 99").is_err());
+        assert!(load_str("[poll]\ninterval_ms = 100").is_ok());
+    }
+
+    #[test]
+    fn rejects_zero_store_every() {
+        let e = format!("{:#}", load_str("[poll]\nstore_every_s = 0").unwrap_err());
+        assert!(e.contains("poll.store_every_s"), "{e}");
+        assert!(load_str("[poll]\nstore_every_s = 1").is_ok());
+    }
+
+    #[test]
+    fn parse_error_does_not_echo_secret() {
+        let e = format!(
+            "{:#}",
+            load_str("[discord]\nwebhook_url = https://discord.com/api/webhooks/SECRET\n").unwrap_err()
+        );
+        assert!(!e.contains("SECRET"), "{e}");
+        assert!(e.contains("c.toml") && e.contains("line 2"), "{e}");
     }
 }

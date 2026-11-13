@@ -216,6 +216,22 @@ impl Store {
         Ok(rows.into_iter().map(|(_, s)| s).collect())
     }
 
+    /// Timestamp of the latest `grid_lost` with no later `grid_restored`, if any.
+    pub fn last_open_grid_lost_ms(&self) -> anyhow::Result<Option<i64>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow!("store lock poisoned"))?;
+        let ts = conn.query_row(
+            "SELECT MAX(ts_ms) FROM events WHERE kind = 'grid_lost' AND NOT EXISTS \
+             (SELECT 1 FROM events r WHERE r.kind = 'grid_restored' \
+              AND (r.ts_ms > events.ts_ms OR (r.ts_ms = events.ts_ms AND r.id > events.id)))",
+            [],
+            |r| r.get::<_, Option<i64>>(0),
+        )?;
+        Ok(ts)
+    }
+
     pub fn events(&self, from_ms: i64, to_ms: i64) -> anyhow::Result<Vec<Event>> {
         let conn = self
             .conn
@@ -422,5 +438,23 @@ mod tests {
             .pragma_update(None, "user_version", 99)
             .unwrap();
         assert!(Store::open(&path).is_err());
+    }
+
+    #[test]
+    fn last_open_grid_lost_cases() {
+        let (_d, store) = open_tmp();
+        let put = |ts: i64, kind: EventKind| {
+            store
+                .insert_event(&Event { id: None, ts_ms: ts, kind, message: "m".into(), data: json!({}) })
+                .unwrap();
+        };
+        assert_eq!(store.last_open_grid_lost_ms().unwrap(), None);
+        put(100, EventKind::GridLost);
+        assert_eq!(store.last_open_grid_lost_ms().unwrap(), Some(100));
+        put(200, EventKind::GridRestored);
+        assert_eq!(store.last_open_grid_lost_ms().unwrap(), None);
+        put(300, EventKind::SocBelow);
+        put(400, EventKind::GridLost);
+        assert_eq!(store.last_open_grid_lost_ms().unwrap(), Some(400));
     }
 }
