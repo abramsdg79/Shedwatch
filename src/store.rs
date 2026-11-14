@@ -216,7 +216,9 @@ impl Store {
         Ok(rows.into_iter().map(|(_, s)| s).collect())
     }
 
-    /// Timestamp of the latest `grid_lost` with no later `grid_restored`, if any.
+    /// Timestamp of the latest `grid_lost` with no later `grid_restored` and no later
+    /// grid-connected sample, if any. The sample check covers the grid coming back while
+    /// the service was down, when no `grid_restored` was ever written.
     pub fn last_open_grid_lost_ms(&self) -> anyhow::Result<Option<i64>> {
         let conn = self
             .conn
@@ -225,7 +227,9 @@ impl Store {
         let ts = conn.query_row(
             "SELECT MAX(ts_ms) FROM events WHERE kind = 'grid_lost' AND NOT EXISTS \
              (SELECT 1 FROM events r WHERE r.kind = 'grid_restored' \
-              AND (r.ts_ms > events.ts_ms OR (r.ts_ms = events.ts_ms AND r.id > events.id)))",
+              AND (r.ts_ms > events.ts_ms OR (r.ts_ms = events.ts_ms AND r.id > events.id))) \
+             AND NOT EXISTS (SELECT 1 FROM samples s WHERE s.grid_connected = 1 \
+              AND s.ts * 1000 > events.ts_ms)",
             [],
             |r| r.get::<_, Option<i64>>(0),
         )?;
@@ -456,5 +460,46 @@ mod tests {
         put(300, EventKind::SocBelow);
         put(400, EventKind::GridLost);
         assert_eq!(store.last_open_grid_lost_ms().unwrap(), Some(400));
+    }
+
+    #[test]
+    fn grid_lost_is_closed_by_later_connected_sample() {
+        // The grid came back while the service was down, so no grid_restored was written.
+        let (_d, store) = open_tmp();
+        store
+            .insert_event(&Event {
+                id: None,
+                ts_ms: 100_000,
+                kind: EventKind::GridLost,
+                message: "m".into(),
+                data: json!({}),
+            })
+            .unwrap();
+        store
+            .insert_sample(&Sample { grid_connected: false, ..sample(120) })
+            .unwrap();
+        assert_eq!(store.last_open_grid_lost_ms().unwrap(), Some(100_000));
+        store
+            .insert_sample(&Sample { grid_connected: true, ..sample(150) })
+            .unwrap();
+        assert_eq!(store.last_open_grid_lost_ms().unwrap(), None);
+    }
+
+    #[test]
+    fn connected_sample_before_grid_lost_does_not_close_it() {
+        let (_d, store) = open_tmp();
+        store
+            .insert_sample(&Sample { grid_connected: true, ..sample(90) })
+            .unwrap();
+        store
+            .insert_event(&Event {
+                id: None,
+                ts_ms: 100_000,
+                kind: EventKind::GridLost,
+                message: "m".into(),
+                data: json!({}),
+            })
+            .unwrap();
+        assert_eq!(store.last_open_grid_lost_ms().unwrap(), Some(100_000));
     }
 }
