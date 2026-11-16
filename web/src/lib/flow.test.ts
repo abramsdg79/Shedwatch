@@ -6,10 +6,10 @@ const reading = (o: Partial<Reading>): Reading => ({ pv1_power_w: 0, pv2_power_w
 const ev = (kind: EventKind, ts_ms: number): Event => ({ id: null, ts_ms, kind, message: '', data: null })
 
 describe('isStale', () => {
-  it('fresh', () => expect(isStale(1000, 5000, true)).toBe(false))
-  it('old', () => expect(isStale(1000, 7000, true)).toBe(true))
-  it('null', () => expect(isStale(null, 7000, true)).toBe(true))
-  it('no reading', () => expect(isStale(1000, 2000, false)).toBe(true))
+  it('fresh', () => expect(isStale(1000, 5000)).toBe(false))
+  it('within grace', () => expect(isStale(1000, 6000)).toBe(false))
+  it('old', () => expect(isStale(1000, 7000)).toBe(true))
+  it('null', () => expect(isStale(null, 7000)).toBe(true))
 })
 
 describe('flows', () => {

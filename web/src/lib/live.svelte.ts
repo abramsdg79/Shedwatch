@@ -1,14 +1,25 @@
-import type { Tick } from './types'
+import type { Reading, Tick } from './types'
 
 export interface LiveState {
   tick: Tick | null
   connected: boolean
   lastTickAt: number | null
+  /** Last good reading, kept through failed polls so the UI rides out blips. */
+  reading: Reading | null
+  /** Receive time of `reading`. */
+  readingAt: number | null
 }
 
 /** Pure state update for an incoming tick; `now` is the receive time in ms. */
 export function applyTick(state: LiveState, tick: Tick, now: number): LiveState {
-  return { tick, connected: true, lastTickAt: now }
+  const good = tick.comms.ok && tick.reading !== null
+  return {
+    tick,
+    connected: true,
+    lastTickAt: now,
+    reading: good ? tick.reading : state.reading,
+    readingAt: good ? now : state.readingAt,
+  }
 }
 
 const RETRY_MS = [1000, 2000, 5000, 10000]
@@ -32,7 +43,7 @@ export function shouldRecreate(readyState: number, silentMs: number): boolean {
   return readyState === 2 /* EventSource.CLOSED */ || silentMs > SILENCE_MS
 }
 
-export const live = $state<LiveState>({ tick: null, connected: false, lastTickAt: null })
+export const live = $state<LiveState>({ tick: null, connected: false, lastTickAt: null, reading: null, readingAt: null })
 
 let attempt = 0
 

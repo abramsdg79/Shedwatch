@@ -38,4 +38,5 @@ describe('advance', () => {
     expect(o).toBeLessThan(DOT_PERIOD)
   })
   it('idle holds still', () => expect(advance(4, { dir: 'idle', w: 0 }, 1000)).toBe(4))
+  it('speed override sets the pace', () => expect(advance(10, { dir: 'in', w: 0 }, 1000, 6)).toBe(4))
 })

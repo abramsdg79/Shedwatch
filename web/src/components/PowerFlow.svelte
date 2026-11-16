@@ -1,7 +1,7 @@
 <script lang="ts">
   import { flows, type Flow } from '../lib/flow'
   import { power } from '../lib/format'
-  import { DOT_PERIOD, advance, flowWidth } from '../lib/motion'
+  import { DOT_PERIOD, TRICKLE_SPEED, advance, flowWidth } from '../lib/motion'
   import { flowSummary } from '../lib/summary'
   import type { Reading } from '../lib/types'
   import NodeIcon from './NodeIcon.svelte'
@@ -28,6 +28,13 @@
   const f = $derived(reading ? flows(reading) : null)
   const flowOf = (k: Key): Flow => (f && !stale ? f[k] : IDLE)
   const gridDown = $derived(reading !== null && !reading.grid_connected)
+  // A connected grid never looks dead: below the idle threshold a trickle still
+  // flows, so its line stays lit and its dots drift slowly in that direction.
+  const gridLive = $derived(reading !== null && reading.grid_connected && !stale)
+  const trickle = (k: Key) => k === 'grid' && gridLive && flowOf(k).dir === 'idle'
+  const dim = (k: Key) => flowOf(k).dir === 'idle' && !trickle(k)
+  const motionOf = (k: Key): Flow =>
+    trickle(k) ? { dir: (reading?.grid_power_w ?? 0) < 0 ? 'out' : 'in', w: 0 } : flowOf(k)
 
   let offsets = $state<Record<Key, number>>({ pv: 0, grid: 0, battery: 0, load: 0 })
 
@@ -48,7 +55,8 @@
     let raf = requestAnimationFrame(function step(t) {
       const dt = Math.min(t - prev, 100)
       prev = t
-      for (const k of KEYS) offsets[k] = advance(offsets[k], flowOf(k), dt)
+      for (const k of KEYS)
+        offsets[k] = advance(offsets[k], motionOf(k), dt, trickle(k) ? TRICKLE_SPEED : undefined)
       raf = requestAnimationFrame(step)
     })
     return () => cancelAnimationFrame(raf)
@@ -85,8 +93,8 @@
     {#each KEYS as k (k)}
       {@const fl = flowOf(k)}
       {@const n = NODES[k]}
-      <path d={n.path} class="track" stroke={n.colour} stroke-width={flowWidth(fl)} class:idle={fl.dir === 'idle'} />
-      {#if fl.dir !== 'idle'}
+      <path d={n.path} class="track" stroke={n.colour} stroke-width={flowWidth(fl)} class:idle={dim(k)} />
+      {#if motionOf(k).dir !== 'idle'}
         <path
           d={n.path}
           class="dots"
@@ -110,7 +118,7 @@
 
     {#each KEYS as k (k)}
       {@const n = NODES[k]}
-      {@const idle = flowOf(k).dir === 'idle'}
+      {@const idle = dim(k)}
       {@const down = k === 'grid' && gridDown}
       <g style:color={down ? 'var(--bad)' : n.colour} class="node" class:idle class:down>
         <circle cx={n.x} cy={n.y} r={R} class="disc" />

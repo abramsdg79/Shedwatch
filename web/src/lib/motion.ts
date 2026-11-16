@@ -7,6 +7,8 @@ const MIN_W = 20
 const FULL_W = 5000
 const MIN_SPEED = 18
 const MAX_SPEED = 90
+/** Slow drift for a connected grid with only a trickle flowing. */
+export const TRICKLE_SPEED = 6
 
 /** 0..1 magnitude of a flow, square-rooted so small loads still read as moving. */
 function level(f: Flow): number {
@@ -28,9 +30,9 @@ export function flowWidth(f: Flow): number {
  * New stroke-dashoffset after `dtMs`. Lines are drawn node → inverter, so
  * 'in' moves dots forward along the path (offset decreases), 'out' backward.
  */
-export function advance(offset: number, f: Flow, dtMs: number): number {
+export function advance(offset: number, f: Flow, dtMs: number, speed = flowSpeed(f)): number {
   if (f.dir === 'idle') return offset
-  const step = (flowSpeed(f) * dtMs) / 1000
+  const step = (speed * dtMs) / 1000
   const next = f.dir === 'in' ? offset - step : offset + step
   return ((next % DOT_PERIOD) + DOT_PERIOD) % DOT_PERIOD
 }

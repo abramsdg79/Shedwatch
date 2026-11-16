@@ -19,9 +19,9 @@
     return () => clearInterval(id)
   })
 
-  const reading = $derived(live.tick?.reading ?? null)
+  const reading = $derived(live.reading)
   const gridConnected = $derived(reading ? reading.grid_connected : null)
-  const stale = $derived(isStale(live.lastTickAt, now, reading !== null && (live.tick?.comms.ok ?? false)))
+  const stale = $derived(isStale(live.readingAt, now))
 
   // The last 24 h of events (for the outage start), fetched on load and
   // whenever the grid state changes. Until a grid_lost event exists, the
@@ -45,7 +45,7 @@
   })
   $effect(() => {
     if (gridConnected === null) return
-    firstSeenDown = gridConnected ? null : untrack(() => live.tick?.reading?.ts_ms ?? null)
+    firstSeenDown = gridConnected ? null : untrack(() => live.reading?.ts_ms ?? null)
     untrack(refreshOutageEvents)
   })
   const since = $derived(gridConnected === false ? downSince(events, firstSeenDown, lastSeenUp) : null)

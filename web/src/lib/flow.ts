@@ -26,8 +26,12 @@ export function flows(r: Reading): { pv: Flow; battery: Flow; grid: Flow; load: 
   }
 }
 
-export function isStale(lastTickAt: number | null, now: number, readingOk: boolean): boolean {
-  return lastTickAt === null || !readingOk || now - lastTickAt > STALE_MS
+/**
+ * Stale once no good reading has arrived for STALE_MS, whether the stream
+ * dropped or the inverter stopped answering; shorter blips are ridden out.
+ */
+export function isStale(readingAt: number | null, now: number): boolean {
+  return readingAt === null || now - readingAt > STALE_MS
 }
 
 /**
