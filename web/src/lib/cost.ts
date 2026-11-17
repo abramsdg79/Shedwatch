@@ -95,18 +95,30 @@ export function leadEdges(start: number): number[] {
 }
 
 export interface CostView {
-  /** grid import over the range, energy incl. VAT (priced days only) */
-  grid: number
+  /** grid import over the range, energy incl. VAT (priced days only); null if no day is priced */
+  grid: number | null
   /** the home's load priced the same way: without solar and battery */
-  without: number
+  without: number | null
   /** without − grid; fixed charges are the same either way so not counted */
-  saved: number
-  /** fixed charges over the range incl. VAT */
+  saved: number | null
+  /** fixed charges incl. VAT for the days with data in the range */
   fixed: number
+  /** days with data in the range (what `fixed` covers) */
+  fixedDays: number
   /** in-range days before the first tariff (not priced) */
   unpriced: number
   /** month to date, when the range reaches today */
-  month: { mtdKwh: number; recordedDays: number; mtd: number; fixedMtd: number; projection: number; fixedMonth: number } | null
+  month: {
+    mtdKwh: number
+    /** days from the start of the month's first day with data until now */
+    elapsedDays: number
+    mtd: number
+    /** fixed charges for the month's days with data */
+    fixedMtd: number
+    projection: number
+    /** the whole month's fixed charges */
+    fixedMonth: number
+  } | null
   /** incl.-VAT rate of the block reached so far in the latest month */
   marginal: number | null
 }
@@ -122,8 +134,11 @@ export function costView(lead: EnergyDay[], days: EnergyDay[], tariffs: Tariff[]
   const priced = (key: 'import' | 'load') =>
     priceDays(all.map((d) => ({ start: d.start, kwh: d.totals[key] })), tariffs).slice(lead.length)
   const gridDays = priced('import')
-  const grid = sum(gridDays)
-  const without = sum(priced('load'))
+  const unpriced = gridDays.filter((x) => x === null).length
+  const anyPriced = unpriced < days.length
+  const grid = anyPriced ? sum(gridDays) : null
+  const without = anyPriced ? sum(priced('load')) : null
+  const withData = (ds: EnergyDay[]) => ds.filter((d) => d.coverage > 0)
 
   const lastDay = days[days.length - 1]
   const lastMonth = monthKey(lastDay.start)
@@ -135,14 +150,16 @@ export function costView(lead: EnergyDay[], days: EnergyDay[], tariffs: Tariff[]
   let month: CostView['month'] = null
   const reachesToday = nowMs >= lastDay.start * 1000 && nowMs < lastDay.end * 1000
   if (reachesToday && nowT) {
-    const recorded = monthDays.reduce((a, d) => a + d.coverage, 0)
+    // counters include gaps between samples, so divide by elapsed time, not sampled slots
+    const first = monthDays.find((d) => d.coverage > 0)
+    const elapsed = first ? Math.max(0, nowMs - first.start * 1000) / 86_400_000 : 0
     const mtd = sum(priceDays(monthDays.map((d) => ({ start: d.start, kwh: d.totals.import })), tariffs))
     month = {
       mtdKwh,
-      recordedDays: recorded,
+      elapsedDays: elapsed,
       mtd,
-      fixedMtd: fixedCharges(monthDays, tariffs),
-      projection: monthProjection(mtdKwh, recorded, daysInMonth(lastDay.start), nowT),
+      fixedMtd: fixedCharges(withData(monthDays), tariffs),
+      projection: monthProjection(mtdKwh, elapsed, daysInMonth(lastDay.start), nowT),
       fixedMonth: (nowT.fixed_monthly + nowT.fixed_daily * daysInMonth(lastDay.start)) * (1 + nowT.vat),
     }
   }
@@ -150,9 +167,10 @@ export function costView(lead: EnergyDay[], days: EnergyDay[], tariffs: Tariff[]
   return {
     grid,
     without,
-    saved: without - grid,
-    fixed: fixedCharges(days, tariffs),
-    unpriced: gridDays.filter((x) => x === null).length,
+    saved: grid !== null && without !== null ? without - grid : null,
+    fixed: fixedCharges(withData(days), tariffs),
+    fixedDays: withData(days).length,
+    unpriced,
     month,
     marginal,
   }

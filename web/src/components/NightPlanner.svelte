@@ -136,7 +136,7 @@
         <div class="answer">
           <span class="t-label">Grid energy moved to the battery</span>
           <span class="big mono">{(thePlan.avgSavedKwh ?? 0).toFixed(1)}<small> kWh a night</small></span>
-          <span class="t-sub">{marginal !== null ? `≈ R${((thePlan.avgSavedKwh ?? 0) * marginal).toFixed(2)} per night at this month's block rate (R${marginal.toFixed(2)}/kWh incl. VAT); ` : ''}≈ {((thePlan.avgSavedKwh ?? 0) * 30).toFixed(0)} kWh a month; it must be put back by solar the next day to be a real saving</span>
+          <span class="t-sub">{marginal !== null && thePlan.avgSavedKwh != null ? `≈ R${(thePlan.avgSavedKwh * marginal).toFixed(2)} per night at this month's block rate (R${marginal.toFixed(2)}/kWh incl. VAT); ` : ''}≈ {((thePlan.avgSavedKwh ?? 0) * 30).toFixed(0)} kWh a month; it must be put back by solar the next day to be a real saving</span>
         </div>
       </div>
 

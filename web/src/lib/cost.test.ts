@@ -119,8 +119,8 @@ describe('costView', () => {
     expect(v.fixed).toBeCloseTo(3 * 7 * 1.15)
     expect(v.unpriced).toBe(0)
     expect(v.month!.mtdKwh).toBe(360)
-    expect(v.month!.recordedDays).toBeCloseTo(4.5)
-    // 360 kWh over 4.5 recorded days → 80/day × 30
+    expect(v.month!.elapsedDays).toBeCloseTo(4.5)
+    // 360 kWh over 4.5 days since 1 Nov → 80/day × 30
     expect(v.month!.projection).toBeCloseTo(monthProjection(360, 4.5, 30, t))
     expect(v.month!.fixedMtd).toBeCloseTo(5 * 7 * 1.15)
     expect(v.month!.fixedMonth).toBeCloseTo(210 * 1.15)
@@ -135,6 +135,28 @@ describe('costView', () => {
     const v = costView([], [day('2026-06-30', 5, 5), day('2026-07-01', 5, 5)], [t], new Date(2026, 6, 1, 12).getTime())!
     expect(v.unpriced).toBe(1)
     expect(v.grid).toBeCloseTo(5 * 2.9046 * 1.15)
+  })
+
+  it('projects from elapsed time since the first recorded day, not sampled slots', () => {
+    // 4 Nov: half the slots sampled but the counter saw the whole day's 30 kWh
+    const days = [day('2026-11-03', 0, 0, 0), day('2026-11-04', 30, 30, 0.5), day('2026-11-05', 10, 10, 0.25)]
+    const v = costView([], days, [t], now)!
+    expect(v.month!.elapsedDays).toBeCloseTo(1.5)
+    expect(v.month!.projection).toBeCloseTo(monthProjection(40, 1.5, 30, t))
+  })
+
+  it('charges fixed only for days with data', () => {
+    const days = [day('2026-11-03', 0, 0, 0), day('2026-11-04', 30, 30, 0.5), day('2026-11-05', 10, 10, 0.25)]
+    const v = costView([day('2026-11-01', 0, 0, 0), day('2026-11-02', 5, 5, 1)], days, [t], now)!
+    expect(v.fixed).toBeCloseTo(2 * 7 * 1.15)
+    expect(v.fixedDays).toBe(2)
+    expect(v.month!.fixedMtd).toBeCloseTo(3 * 7 * 1.15)
+  })
+
+  it('gives null money, not 0, when no day in the range is priced', () => {
+    const v = costView([], [day('2026-06-29', 5, 5), day('2026-06-30', 5, 5)], [t], now)!
+    expect(v.unpriced).toBe(2)
+    expect([v.grid, v.without, v.saved]).toEqual([null, null, null])
   })
 
   it('has no month line when the range does not reach today', () => {

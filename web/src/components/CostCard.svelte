@@ -1,5 +1,6 @@
 <script lang="ts">
-  import { costView } from '../lib/cost'
+  import { costView, tariffOn } from '../lib/cost'
+  import { isoDate } from '../lib/analysis'
   import { energyData, rangeText } from '../lib/energyData.svelte'
 
   const days = $derived(energyData.days)
@@ -10,11 +11,22 @@
   const importKwh = $derived(days.reduce((a, d) => a + d.totals.import, 0))
   const loadKwh = $derived(days.reduce((a, d) => a + d.totals.load, 0))
 
-  const rand = (v: number) => {
+  const rand = (v: number | null) => {
+    if (v === null) return '—'
     const a = Math.abs(v)
     return `${v < 0 ? '−' : ''}R${a >= 1000 ? Math.round(a).toLocaleString('en-ZA') : a.toFixed(2)}`
   }
   const kwh = (v: number) => `${v >= 100 ? v.toFixed(0) : v.toFixed(1)} kWh`
+  const plural = (n: number, w: string) => `${n} ${w}${n === 1 ? '' : 's'}`
+  // the fixed rate in force on the range's last day, incl. VAT
+  const fixedRate = $derived.by(() => {
+    const t = days.length ? tariffOn(tariffs, isoDate(days[days.length - 1].start * 1000)) : null
+    if (!t) return ''
+    const parts = []
+    if (t.fixed_monthly > 0) parts.push(`${rand(t.fixed_monthly * (1 + t.vat))}/month`)
+    if (t.fixed_daily > 0) parts.push(`${rand(t.fixed_daily * (1 + t.vat))}/day`)
+    return parts.join(' + ')
+  })
   const monthName = $derived(days.length ? new Date(days[days.length - 1].start * 1000).toLocaleDateString(undefined, { month: 'long' }) : '')
 </script>
 
@@ -31,7 +43,7 @@
       <div class="tile">
         <span class="t-label">Fixed charges</span>
         <span class="big mono">{rand(view.fixed)}</span>
-        <span class="t-sub">same with or without solar</span>
+        <span class="t-sub">{fixedRate ? `${fixedRate}, ` : ''}for the {plural(view.fixedDays, 'day')} recorded; same with or without solar</span>
       </div>
       <div class="tile">
         <span class="t-label">Without solar and battery</span>
@@ -40,7 +52,7 @@
       </div>
       <div class="tile">
         <span class="t-label">Saved</span>
-        <span class="big mono" class:good={view.saved > 0}>{rand(view.saved)}</span>
+        <span class="big mono" class:good={(view.saved ?? 0) > 0}>{rand(view.saved)}</span>
         <span class="t-sub">energy only</span>
       </div>
     </div>
@@ -50,9 +62,9 @@
     {#if view.month}
       <p class="month">
         <b>This month</b> ({monthName}): <span class="mono">{rand(view.month.mtd)}</span> for {kwh(view.month.mtdKwh)} so far
-        + <span class="mono">{rand(view.month.fixedMtd)}</span> fixed ·
+        + <span class="mono">{rand(view.month.fixedMtd)}</span> fixed for the days recorded ·
         estimate for the whole month <span class="mono">≈ {rand(view.month.projection)}</span> + <span class="mono">{rand(view.month.fixedMonth)}</span> fixed,
-        from the daily average over {view.month.recordedDays.toFixed(1)} recorded day{view.month.recordedDays.toFixed(1) === '1.0' ? '' : 's'}{view.month.recordedDays < 7 ? ', so a rough estimate for now' : ''}.
+        from the daily average over the {view.month.elapsedDays.toFixed(1)} days since recording began this month{view.month.elapsedDays < 7 ? ', so a rough estimate for now' : ''}.
       </p>
     {/if}
     <p class="fine">Priced as used; your token cost depends on when you buy. Only what passes through the inverter is counted. Includes VAT.</p>
