@@ -1,5 +1,5 @@
 import { ago } from './format'
-import { outagePeriods } from './flow'
+import { isStale, outagePeriods } from './flow'
 import type { Event, Tick } from './types'
 
 /**
@@ -27,12 +27,17 @@ export function hms(ms: number): string {
   return `${pad(Math.floor(s / 3600))}:${pad(Math.floor((s % 3600) / 60))}:${pad(s % 60)}`
 }
 
-/** Freshness line for the status bar. */
-export function updatedText(tick: Tick | null, lastTickAt: number | null, now: number): string {
+/**
+ * Freshness line for the status bar, timed from the last good reading
+ * (`readingAt`, client ms). Once that is stale it becomes the stale warning
+ * instead, since ticks may still arrive while the inverter is not answering.
+ */
+export function updatedText(tick: Tick | null, lastTickAt: number | null, readingAt: number | null, now: number): string {
   if (!tick || lastTickAt === null) return 'Waiting for data'
-  if (!tick.reading) {
-    const lastOk = tick.comms.last_ok_ms
-    return lastOk === null ? 'No inverter reading yet' : `Inverter last read ${ago(now - lastOk)}`
+  if (readingAt !== null) {
+    const age = ago(now - readingAt)
+    return isStale(readingAt, now) ? `Data stale · last reading ${age}` : `Updated ${age}`
   }
-  return `Updated ${ago(now - lastTickAt)}`
+  const lastOk = tick.comms.last_ok_ms
+  return lastOk === null ? 'No inverter reading yet' : `Data stale · inverter last read ${ago(now - lastOk)}`
 }

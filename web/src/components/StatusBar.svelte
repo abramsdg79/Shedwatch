@@ -45,7 +45,14 @@
     {:else}
       <span class="pill unknown"><span class="dot"></span>Grid status unknown</span>
     {/if}
-    <span class="updated mono" class:stale>{updated}</span>
+    {#if stale}
+      <span class="pill warn">
+        <svg class="warn-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1.8 15 14H1z" /><path d="M8 6.2v3.6M8 11.6v.1" /></svg>
+        <span class="mono">{updated}</span>
+      </span>
+    {:else}
+      <span class="updated mono">{updated}</span>
+    {/if}
   </div>
   <span class="sr-only" role="status">{announce}</span>
 </header>
@@ -135,8 +142,20 @@
     color: var(--muted);
     transition: color 0.3s;
   }
-  .updated.stale {
-    color: var(--bad);
+  .warn {
+    color: #fcd34d;
+    background: rgb(245 158 11 / 0.12);
+    border-color: rgb(245 158 11 / 0.45);
+    font-size: 0.75rem;
+  }
+  .warn-icon {
+    width: 14px;
+    height: 14px;
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 1.6;
+    stroke-linecap: round;
+    stroke-linejoin: round;
   }
   @keyframes beacon {
     to { box-shadow: 0 0 0 7px rgb(239 68 68 / 0); }

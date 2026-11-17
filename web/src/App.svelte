@@ -91,7 +91,7 @@
     name="Sunsynk 5K"
     {gridConnected}
     downSince={since}
-    updated={updatedText(live.tick, live.lastTickAt, now)}
+    updated={updatedText(live.tick, live.lastTickAt, live.readingAt, now)}
     {stale}
     {now}
   />

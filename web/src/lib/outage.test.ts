@@ -27,10 +27,17 @@ describe('hms', () => {
 describe('updatedText', () => {
   const comms: CommsStatus = { ok: true, last_ok_ms: 1000, failing_since_ms: null, last_error: null }
   const tick = (reading: Tick['reading'], c = comms): Tick => ({ ts_ms: 1000, reading, comms: c })
-  it('before any data', () => expect(updatedText(null, null, 5000)).toBe('Waiting for data'))
-  it('normal', () => expect(updatedText(tick({} as Tick['reading']), 1000, 4000)).toBe('Updated 3s ago'))
-  it('inverter not answering', () =>
-    expect(updatedText(tick(null, { ...comms, ok: false, last_ok_ms: 1000 }), 200_000, 200_000)).toBe('Inverter last read 3m ago'))
+  const r = {} as Tick['reading']
+  it('before any data', () => expect(updatedText(null, null, null, 5000)).toBe('Waiting for data'))
+  it('normal', () => expect(updatedText(tick(r), 1000, 1000, 4000)).toBe('Updated 3s ago'))
+  it('a failed poll inside the grace period', () =>
+    expect(updatedText(tick(null, { ...comms, ok: false }), 4000, 1000, 4000)).toBe('Updated 3s ago'))
+  it('stale: ticks still arriving, but no good reading since', () =>
+    expect(updatedText(tick(r, { ...comms, ok: false }), 13_000, 1000, 13_000)).toBe('Data stale · last reading 12s ago'))
+  it('stale: stream dropped', () =>
+    expect(updatedText(tick(r), 1000, 1000, 200_000)).toBe('Data stale · last reading 3m ago'))
+  it('inverter not answering since the page opened', () =>
+    expect(updatedText(tick(null, { ...comms, ok: false, last_ok_ms: 1000 }), 200_000, null, 200_000)).toBe('Data stale · inverter last read 3m ago'))
   it('inverter never answered', () =>
-    expect(updatedText(tick(null, { ...comms, ok: false, last_ok_ms: null }), 2000, 2000)).toBe('No inverter reading yet'))
+    expect(updatedText(tick(null, { ...comms, ok: false, last_ok_ms: null }), 2000, null, 2000)).toBe('No inverter reading yet'))
 })
