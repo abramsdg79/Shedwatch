@@ -18,5 +18,8 @@ export const api = {
     getJson<Event[]>(`/api/events?from=${fromMs}&to=${toMs}`),
   /** edges: unix seconds of local midnights; day i is [edges[i], edges[i+1]) */
   settings: () => getJson<SettingsSnapshot | null>('/api/settings'),
+  /** Settings changes in fromMs..=toMs (unix ms), oldest first, led by the row before fromMs (the baseline). */
+  settingsHistory: (fromMs: number, toMs: number) =>
+    getJson<SettingsSnapshot[]>(`/api/settings/history?from=${fromMs}&to=${toMs}`),
   energy: (edges: number[]) => getJson<EnergyAnalysis>(`/api/energy?edges=${edges.join(',')}`),
 }

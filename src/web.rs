@@ -41,6 +41,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/events", get(events))
         .route("/api/energy", get(energy))
         .route("/api/settings", get(settings))
+        .route("/api/settings/history", get(settings_history))
         .route("/api/{*rest}", get(|| async { api_error(StatusCode::NOT_FOUND, "not found") }))
         .fallback(static_file)
         .with_state(state)
@@ -110,6 +111,42 @@ async fn events(State(s): State<AppState>, q: Result<Query<RangeQuery>, axum::ex
         return api_error(StatusCode::BAD_REQUEST, "from must be less than to");
     }
     match tokio::task::spawn_blocking(move || s.store.events(from, to)).await {
+        Ok(Ok(v)) => Json(v).into_response(),
+        Ok(Err(e)) => internal(e),
+        Err(e) => internal(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct MsRange {
+    from: i64,
+    to: i64,
+}
+
+/// Settings rows in `from..=to` (ms), plus the row just before `from` as the
+/// baseline, oldest first, decoded. A row that no longer decodes is skipped.
+async fn settings_history(State(s): State<AppState>, q: Result<Query<MsRange>, axum::extract::rejection::QueryRejection>) -> Response {
+    let Ok(Query(q)) = q else {
+        return api_error(StatusCode::BAD_REQUEST, "from and to (ms) are required");
+    };
+    if q.from >= q.to {
+        return api_error(StatusCode::BAD_REQUEST, "from must be less than to");
+    }
+    let res = tokio::task::spawn_blocking(move || {
+        s.store.settings_history(q.from, q.to).map(|rows| {
+            rows.into_iter()
+                .filter_map(|(ts_ms, raw)| match crate::settings::decode(&raw) {
+                    Ok(settings) => Some(SettingsSnapshot { ts_ms, settings }),
+                    Err(e) => {
+                        tracing::warn!("settings_log row {ts_ms}: {e}");
+                        None
+                    }
+                })
+                .collect::<Vec<_>>()
+        })
+    })
+    .await;
+    match res {
         Ok(Ok(v)) => Json(v).into_response(),
         Ok(Err(e)) => internal(e),
         Err(e) => internal(e),
@@ -316,6 +353,31 @@ mod tests {
         assert_eq!(v[0]["message"], "out");
         let (s, _) = get(f.app, "/api/events?from=10&to=10").await;
         assert_eq!(s, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn settings_history_empty_then_decoded_with_baseline() {
+        let f = fx();
+        let (s, b) = get(f.app.clone(), "/api/settings/history?from=0&to=10000").await;
+        assert_eq!((s, b.as_str()), (StatusCode::OK, "[]"));
+        let raw = crate::settings::simulated().raw;
+        f.store.insert_settings_raw(1000, &raw).unwrap();
+        f.store.insert_settings_raw(5000, &raw).unwrap();
+        let (s, b) = get(f.app, "/api/settings/history?from=2000&to=10000").await;
+        assert_eq!(s, StatusCode::OK, "{b}");
+        let v: Value = serde_json::from_str(&b).unwrap();
+        assert_eq!(v.as_array().unwrap().len(), 2);
+        assert_eq!(v[0]["ts_ms"], 1000);
+        assert_eq!(v[1]["settings"]["slots"].as_array().unwrap().len(), 6);
+    }
+
+    #[tokio::test]
+    async fn settings_history_rejects_bad_range() {
+        let f = fx();
+        for q in ["?from=100&to=50", "?from=10&to=10", "?from=abc&to=5", ""] {
+            let (s, _) = get(f.app.clone(), &format!("/api/settings/history{q}")).await;
+            assert_eq!(s, StatusCode::BAD_REQUEST, "{q}");
+        }
     }
 
     #[tokio::test]

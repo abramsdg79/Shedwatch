@@ -201,6 +201,7 @@ export interface InverterSettings {
   raw: number[]
 }
 
+// GET /api/settings/history returns SettingsSnapshot[] (oldest first)
 export interface SettingsSnapshot {
   ts_ms: number
   settings: InverterSettings
