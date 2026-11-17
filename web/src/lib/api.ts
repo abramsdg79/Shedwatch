@@ -1,4 +1,4 @@
-import type { Event, Sample, Tick } from './types'
+import type { EnergyAnalysis, Event, Sample, Tick } from './types'
 
 async function getJson<T>(url: string): Promise<T> {
   const res = await fetch(url)
@@ -16,4 +16,6 @@ export const api = {
   /** fromMs/toMs in unix milliseconds */
   events: (fromMs: number, toMs: number) =>
     getJson<Event[]>(`/api/events?from=${fromMs}&to=${toMs}`),
+  /** edges: unix seconds of local midnights; day i is [edges[i], edges[i+1]) */
+  energy: (edges: number[]) => getJson<EnergyAnalysis>(`/api/energy?edges=${edges.join(',')}`),
 }

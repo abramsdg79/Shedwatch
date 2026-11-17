@@ -1,5 +1,6 @@
 <script lang="ts">
   import { untrack } from 'svelte'
+  import EnergyPanel from './components/EnergyPanel.svelte'
   import EventLog from './components/EventLog.svelte'
   import PowerFlow from './components/PowerFlow.svelte'
   import StatusBar from './components/StatusBar.svelte'
@@ -11,7 +12,14 @@
   import { live } from './lib/live.svelte'
   import { downSince, updatedText } from './lib/outage'
   import { isLive, rangeBounds, rangeLabel, type Range } from './lib/range'
+  import type { Metric, View } from './lib/analysis'
   import type { Event } from './lib/types'
+
+  // The Energy panel: open on the metric of the tile clicked; the same tile closes it.
+  let energyView = $state<View | null>(null)
+  function selectTile(m: Metric) {
+    energyView = energyView === m ? null : m
+  }
 
   let now = $state(Date.now())
   $effect(() => {
@@ -97,8 +105,13 @@
   />
   <main class="top">
     <PowerFlow {reading} {stale} />
-    <TodayTiles {reading} {now} />
+    <TodayTiles {reading} {now} selected={energyView} onselect={selectTile} />
   </main>
+  {#if energyView !== null}
+    <div class="energy-wrap">
+      <EnergyPanel bind:view={() => energyView ?? "balance", (v) => (energyView = v)} onclose={() => (energyView = null)} />
+    </div>
+  {/if}
   <div class="lower">
     <Timeline bind:range events={rangeEvents} {reading} />
     <EventLog
@@ -126,9 +139,13 @@
     gap: 20px;
     margin-top: 20px;
   }
+  .energy-wrap {
+    margin-top: 20px;
+  }
   @media (min-width: 900px) {
     .wrap { padding: 28px 28px 64px; }
     .lower { margin-top: 24px; gap: 24px; }
+    .energy-wrap { margin-top: 24px; }
     .top {
       grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr);
       gap: 24px;

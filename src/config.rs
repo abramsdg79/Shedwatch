@@ -11,6 +11,7 @@ pub struct Config {
     pub http: HttpConfig,
     pub discord: DiscordConfig,
     pub alerts: AlertsConfig,
+    pub system: SystemConfig,
 }
 
 #[derive(Deserialize, Clone, Debug)]
@@ -96,6 +97,28 @@ impl Default for AlertsConfig {
     }
 }
 
+/// The installed hardware, for the Energy panel's sizing and night planner.
+#[derive(Deserialize, serde::Serialize, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct SystemConfig {
+    /// Inverter continuous rating (W).
+    pub inverter_w: f64,
+    /// Usable battery energy at 100% (kWh); unset uses the estimate from discharge data.
+    pub battery_kwh: Option<f64>,
+    /// Solar array size (kWp), for reference.
+    pub pv_kwp: Option<f64>,
+    /// SoC (%) at which the inverter shuts the battery off.
+    pub shutdown_soc: u8,
+    /// Round-trip share of battery energy that reaches the home (inverter and battery losses).
+    pub efficiency: f64,
+}
+
+impl Default for SystemConfig {
+    fn default() -> Self {
+        Self { inverter_w: 5000.0, battery_kwh: None, pv_kwp: None, shutdown_soc: 20, efficiency: 0.92 }
+    }
+}
+
 impl Config {
     /// Load config from `path`; env `SUNSYNK_DISCORD_WEBHOOK` overrides `discord.webhook_url`.
     pub fn load(path: &Path) -> anyhow::Result<Config> {
@@ -128,6 +151,17 @@ impl Config {
             cfg.poll.store_every_s >= 1,
             "invalid config: poll.store_every_s must be >= 1 (got {})",
             cfg.poll.store_every_s
+        );
+        let sys = &cfg.system;
+        anyhow::ensure!(sys.inverter_w > 0.0, "invalid config: system.inverter_w must be > 0");
+        anyhow::ensure!(
+            sys.battery_kwh.is_none_or(|k| k > 0.0),
+            "invalid config: system.battery_kwh must be > 0"
+        );
+        anyhow::ensure!(sys.shutdown_soc <= 90, "invalid config: system.shutdown_soc must be <= 90");
+        anyhow::ensure!(
+            sys.efficiency > 0.5 && sys.efficiency <= 1.0,
+            "invalid config: system.efficiency must be in (0.5, 1]"
         );
         if let Ok(url) = std::env::var("SUNSYNK_DISCORD_WEBHOOK") {
             if !url.is_empty() {
@@ -185,6 +219,16 @@ mod tests {
         let e = format!("{:#}", load_str("[poll]\nstore_every_s = 0").unwrap_err());
         assert!(e.contains("poll.store_every_s"), "{e}");
         assert!(load_str("[poll]\nstore_every_s = 1").is_ok());
+    }
+
+    #[test]
+    fn system_defaults_and_validation() {
+        let c: Config = toml::from_str("").unwrap();
+        assert_eq!(c.system, SystemConfig::default());
+        assert!(load_str("[system]\nbattery_kwh = 10.6\nshutdown_soc = 15").is_ok());
+        assert!(load_str("[system]\nbattery_kwh = 0").is_err());
+        assert!(load_str("[system]\nefficiency = 1.2").is_err());
+        assert!(load_str("[system]\nshutdown_soc = 95").is_err());
     }
 
     #[test]

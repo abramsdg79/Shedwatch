@@ -90,3 +90,62 @@ export interface Event {
   message: string
   data: unknown
 }
+
+// GET /api/energy (kWh unless noted)
+export interface EnergyCounters {
+  pv: number
+  load: number
+  import: number
+  export: number
+  charge: number
+  discharge: number
+}
+
+export interface EnergyDay {
+  start: number
+  end: number
+  coverage: number
+  totals: EnergyCounters
+  home_from_solar: number
+  home_from_battery: number
+  home_from_grid: number
+  import_daylight: number
+  import_dark: number
+  peak_load_w: number
+  peak_load_ts: number | null
+  heavy_min: number
+  peak_pv_w: number
+  soc_min: number | null
+  soc_max: number | null
+  daylight_min: number
+  full_daylight_min: number
+  outage_min: number
+  outage_soc_drop: number
+}
+
+export interface EnergyNight {
+  start: number
+  end: number
+  coverage: number
+  shortfall_kwh: number
+  need_kwh: number
+  avg_load_w: number
+  soc_start: number | null
+  /** [unix s, cumulative battery kWh] */
+  curve: [number, number][]
+}
+
+export interface SystemSpec {
+  inverter_w: number
+  battery_kwh: number | null
+  pv_kwp: number | null
+  shutdown_soc: number
+  efficiency: number
+}
+
+export interface EnergyAnalysis {
+  days: EnergyDay[]
+  nights: EnergyNight[]
+  capacity_estimate: { kwh: number; from_drop_pct: number } | null
+  system: SystemSpec
+}

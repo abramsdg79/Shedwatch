@@ -15,6 +15,8 @@ use tokio_stream::StreamExt;
 use tokio_stream::wrappers::BroadcastStream;
 
 use crate::clock::now_ms;
+use crate::config::SystemConfig;
+use crate::energy::{SLOT_S, analyse};
 use crate::poller::Tick;
 use crate::store::Store;
 
@@ -27,6 +29,7 @@ pub struct AppState {
     pub hub_tx: broadcast::Sender<Tick>,
     pub latest: watch::Receiver<Option<Tick>>,
     pub store: Store,
+    pub system: SystemConfig,
 }
 
 pub fn router(state: AppState) -> Router {
@@ -35,6 +38,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/live", get(live))
         .route("/api/history", get(history))
         .route("/api/events", get(events))
+        .route("/api/energy", get(energy))
         .route("/api/{*rest}", get(|| async { api_error(StatusCode::NOT_FOUND, "not found") }))
         .fallback(static_file)
         .with_state(state)
@@ -105,6 +109,46 @@ async fn events(State(s): State<AppState>, q: Result<Query<RangeQuery>, axum::ex
     }
 }
 
+#[derive(Deserialize)]
+struct EnergyQuery {
+    edges: String,
+}
+
+/// Up to 400 days (edges are the day boundaries).
+const MAX_EDGES: usize = 401;
+
+/// `edges`: comma-separated ascending unix seconds; day i is `[edges[i], edges[i+1])`.
+fn parse_edges(s: &str) -> Result<Vec<i64>, &'static str> {
+    let edges: Vec<i64> = s.split(',').map(|x| x.trim().parse::<i64>()).collect::<Result<_, _>>().map_err(|_| "edges must be comma-separated integers")?;
+    if edges.len() < 2 || edges.len() > MAX_EDGES {
+        return Err("edges must hold 2 to 401 values");
+    }
+    if edges.windows(2).any(|w| w[1] <= w[0] || w[1] - w[0] > 2 * 86_400) {
+        return Err("edges must ascend, at most two days apart");
+    }
+    Ok(edges)
+}
+
+async fn energy(State(s): State<AppState>, q: Result<Query<EnergyQuery>, axum::extract::rejection::QueryRejection>) -> Response {
+    let Ok(Query(q)) = q else {
+        return api_error(StatusCode::BAD_REQUEST, "invalid query parameters");
+    };
+    let edges = match parse_edges(&q.edges) {
+        Ok(e) => e,
+        Err(msg) => return api_error(StatusCode::BAD_REQUEST, msg),
+    };
+    let (from, to) = (edges[0] - SLOT_S, edges[edges.len() - 1] - 1);
+    let res = tokio::task::spawn_blocking(move || {
+        s.store.history(from, to, usize::MAX).map(|v| analyse(&v, &edges, &s.system))
+    })
+    .await;
+    match res {
+        Ok(Ok(a)) => Json(a).into_response(),
+        Ok(Err(e)) => internal(e),
+        Err(e) => internal(e),
+    }
+}
+
 const PLACEHOLDER: &str = "<!doctype html><html><head><meta charset=\"utf-8\"><title>Sunsynk Monitor</title></head>\
 <body><p>UI not built \u{2014} run <code>make web</code></p></body></html>";
 
@@ -149,7 +193,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(&dir.path().join("t.db")).unwrap();
         let (hub, writer) = Hub::new();
-        let app = router(AppState { hub_tx: hub.tx, latest: hub.latest, store: store.clone() });
+        let app = router(AppState { hub_tx: hub.tx, latest: hub.latest, store: store.clone(), system: SystemConfig::default() });
         Fx { app, store, writer, _dir: dir }
     }
 
@@ -194,6 +238,29 @@ mod tests {
         let (s, b) = get(f.app, "/api/latest").await;
         assert_eq!(s, StatusCode::OK);
         assert_eq!(serde_json::from_str::<Value>(&b).unwrap()["ts_ms"], 1234);
+    }
+
+    #[tokio::test]
+    async fn energy_rejects_bad_edges() {
+        let f = fx();
+        for q in ["", "?edges=", "?edges=100", "?edges=200,100", "?edges=1,x", "?edges=0,500000"] {
+            let (s, _) = get(f.app.clone(), &format!("/api/energy{q}")).await;
+            assert_eq!(s, StatusCode::BAD_REQUEST, "{q}");
+        }
+    }
+
+    #[tokio::test]
+    async fn energy_returns_days_and_system() {
+        let f = fx();
+        f.store.insert_sample(&sample(30)).unwrap();
+        f.store.insert_sample(&sample(60)).unwrap();
+        let (s, b) = get(f.app, "/api/energy?edges=0,86400").await;
+        assert_eq!(s, StatusCode::OK, "{b}");
+        let v: Value = serde_json::from_str(&b).unwrap();
+        assert_eq!(v["days"].as_array().unwrap().len(), 1);
+        assert_eq!(v["days"][0]["start"], 0);
+        assert_eq!(v["system"]["inverter_w"], 5000.0);
+        assert!(v["nights"].as_array().unwrap().is_empty());
     }
 
     #[tokio::test]

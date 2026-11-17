@@ -26,3 +26,11 @@ soc_hysteresis = 5
 soc_notify_recovery = true
 faults = true
 comms_lost_after_s = 60
+
+# The installed hardware, for the Energy panel (click a Today tile).
+[system]
+inverter_w = 5000      # inverter continuous rating (W)
+# battery_kwh = 10.6   # usable battery energy at 100%; unset: estimated from discharges
+# pv_kwp = 3.3         # solar array size, for reference
+shutdown_soc = 20      # SoC (%) where the inverter cuts the battery
+efficiency = 0.92      # share of battery energy that reaches the home after losses

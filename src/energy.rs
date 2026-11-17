@@ -1,0 +1,441 @@
+//! Daily and overnight energy analysis from the raw 30 s samples, for the
+//! Energy panel (sizing and the night battery planner).
+//!
+//! Days are given by the caller as edges (unix s of local midnights), so the
+//! browser owns the time zone like the rest of the UI.
+
+use serde::Serialize;
+
+use crate::aggregate::Sample;
+use crate::config::SystemConfig;
+
+/// Each stored sample covers this many seconds.
+pub const SLOT_S: i64 = 30;
+/// Solar above this counts as daylight.
+const DAYLIGHT_W: f64 = 50.0;
+/// Solar at or above this share of the home's draw counts as covering it. With
+/// zero export the inverter throttles solar down to the load, so "covering"
+/// shows as roughly equal, not strictly greater.
+const COVERS: f64 = 0.9;
+/// SoC at or above this counts as full.
+const FULL_SOC: u8 = 99;
+/// Battery discharge above this counts towards the capacity estimate.
+const DISCHARGE_W: f64 = 20.0;
+/// Capacity is estimated only once the battery has dropped at least this much.
+const MIN_DROP_PCT: f64 = 10.0;
+/// A discharge run counts towards the estimate only with at least this net
+/// drop; SoC is whole percent and flickers (100, 99, 100) near full, so short
+/// runs overstate the drop.
+const MIN_RUN_DROP: u8 = 5;
+/// Night curve resolution.
+const CURVE_STEP_S: i64 = 900;
+/// Noon, as an offset from a day's start (ignores DST; close enough for a cap).
+const NOON_S: i64 = 12 * 3600;
+/// Home power above this share of the inverter rating counts as heavy.
+const HEAVY_SHARE: f64 = 0.8;
+
+fn kwh(w: f64) -> f64 {
+    w * SLOT_S as f64 / 3_600_000.0
+}
+
+#[derive(Serialize, Default, Debug, Clone, PartialEq)]
+pub struct Counters {
+    pub pv: f64,
+    pub load: f64,
+    pub import: f64,
+    pub export: f64,
+    pub charge: f64,
+    pub discharge: f64,
+}
+
+#[derive(Serialize, Default, Debug, Clone, PartialEq)]
+pub struct Day {
+    pub start: i64,
+    pub end: i64,
+    /// Share of 30 s slots with a sample (0..1).
+    pub coverage: f64,
+    /// From the inverter's daily counters.
+    pub totals: Counters,
+    /// The home's use split by source (solar first, then battery, then grid).
+    pub home_from_solar: f64,
+    pub home_from_battery: f64,
+    pub home_from_grid: f64,
+    pub import_daylight: f64,
+    pub import_dark: f64,
+    pub peak_load_w: f64,
+    pub peak_load_ts: Option<i64>,
+    /// Minutes the home drew more than 80% of the inverter rating.
+    pub heavy_min: f64,
+    pub peak_pv_w: f64,
+    pub soc_min: Option<u8>,
+    pub soc_max: Option<u8>,
+    pub daylight_min: f64,
+    /// Minutes in daylight with the battery full (solar likely throttled).
+    pub full_daylight_min: f64,
+    pub outage_min: f64,
+    /// Largest SoC drop across one outage that day.
+    pub outage_soc_drop: u8,
+}
+
+#[derive(Serialize, Debug, Clone, PartialEq)]
+pub struct Night {
+    /// Evening crossover: the last time solar covered the home.
+    pub start: i64,
+    /// Morning crossover (first time solar covers the home), capped at noon.
+    pub end: i64,
+    pub coverage: f64,
+    /// The home's draw solar did not cover over the night (kWh).
+    pub shortfall_kwh: f64,
+    /// Shortfall grossed up for inverter and battery losses: what the battery would supply.
+    pub need_kwh: f64,
+    pub avg_load_w: f64,
+    pub soc_start: Option<u8>,
+    /// Cumulative battery need: [unix s, kWh], every 15 min.
+    pub curve: Vec<(i64, f64)>,
+}
+
+#[derive(Serialize, Debug, Clone, PartialEq)]
+pub struct CapacityEstimate {
+    /// Usable kWh per 100% of SoC.
+    pub kwh: f64,
+    /// Total SoC drop the estimate is based on.
+    pub from_drop_pct: f64,
+}
+
+#[derive(Serialize, Debug, Clone, PartialEq)]
+pub struct Analysis {
+    pub days: Vec<Day>,
+    pub nights: Vec<Night>,
+    pub capacity_estimate: Option<CapacityEstimate>,
+    pub system: SystemConfig,
+}
+
+/// `samples` sorted by ts, covering `edges[0] - SLOT_S ..= edges.last() - 1`
+/// (one sample before the first day lets its counters start from there).
+pub fn analyse(samples: &[Sample], edges: &[i64], system: &SystemConfig) -> Analysis {
+    let n_days = edges.len().saturating_sub(1);
+    let mut days: Vec<Day> = (0..n_days)
+        .map(|i| Day { start: edges[i], end: edges[i + 1], ..Default::default() })
+        .collect();
+    // Index range of each day's samples.
+    let mut ranges = vec![(0usize, 0usize); n_days];
+    let day_of = |ts: i64| -> Option<usize> {
+        if n_days == 0 || ts < edges[0] || ts >= edges[n_days] {
+            return None;
+        }
+        Some(edges.partition_point(|&e| e <= ts) - 1)
+    };
+
+    let heavy_w = system.inverter_w * HEAVY_SHARE;
+    let mut prev: Option<&Sample> = None;
+    let mut outage_start_soc: Option<u8> = None;
+    let mut cap_drop = 0.0f64;
+    let mut cap_kwh = 0.0f64;
+    // Current discharge run: SoC at its start, energy so far, SoC now.
+    let mut run: Option<(u8, f64, u8)> = None;
+    let mut end_run = |run: &mut Option<(u8, f64, u8)>| {
+        if let Some((start, e, last)) = run.take() {
+            let drop = start.saturating_sub(last);
+            if drop >= MIN_RUN_DROP {
+                cap_drop += f64::from(drop);
+                cap_kwh += e;
+            }
+        }
+    };
+
+    for (idx, s) in samples.iter().enumerate() {
+        let Some(di) = day_of(s.ts) else {
+            prev = Some(s);
+            continue;
+        };
+        let r = &mut ranges[di];
+        if r.1 == 0 {
+            *r = (idx, idx + 1);
+        } else {
+            r.1 = idx + 1;
+        }
+        let d = &mut days[di];
+        let (pv, load, grid, batt) = (s.pv_w as f64, s.load_w as f64, s.grid_w as f64, s.battery_w as f64);
+        d.coverage += 1.0;
+
+        // Counters: rises since the previous sample; a drop is the daily reset.
+        if let Some(p) = prev {
+            let rise = |now: f32, before: f32| {
+                let (now, before) = (now as f64, before as f64);
+                if now >= before { now - before } else { now }
+            };
+            d.totals.pv += rise(s.day_pv_kwh, p.day_pv_kwh);
+            d.totals.load += rise(s.day_load_kwh, p.day_load_kwh);
+            d.totals.import += rise(s.day_grid_import_kwh, p.day_grid_import_kwh);
+            d.totals.export += rise(s.day_grid_export_kwh, p.day_grid_export_kwh);
+            d.totals.charge += rise(s.day_battery_charge_kwh, p.day_battery_charge_kwh);
+            d.totals.discharge += rise(s.day_battery_discharge_kwh, p.day_battery_discharge_kwh);
+        }
+
+        // Home by source.
+        let load = load.max(0.0);
+        let from_solar = pv.max(0.0).min(load);
+        let from_batt = batt.max(0.0).min(load - from_solar);
+        d.home_from_solar += kwh(from_solar);
+        d.home_from_battery += kwh(from_batt);
+        d.home_from_grid += kwh((load - from_solar - from_batt).max(0.0));
+
+        let daylight = pv >= DAYLIGHT_W;
+        if grid > 0.0 {
+            if daylight { d.import_daylight += kwh(grid) } else { d.import_dark += kwh(grid) }
+        }
+        if load > d.peak_load_w {
+            d.peak_load_w = load;
+            d.peak_load_ts = Some(s.ts);
+        }
+        if load > heavy_w {
+            d.heavy_min += SLOT_S as f64 / 60.0;
+        }
+        d.peak_pv_w = d.peak_pv_w.max(pv);
+        d.soc_min = Some(d.soc_min.map_or(s.soc, |m| m.min(s.soc)));
+        d.soc_max = Some(d.soc_max.map_or(s.soc, |m| m.max(s.soc)));
+        if daylight {
+            d.daylight_min += SLOT_S as f64 / 60.0;
+        }
+        if daylight && s.soc >= FULL_SOC {
+            d.full_daylight_min += SLOT_S as f64 / 60.0;
+        }
+        if s.grid_connected {
+            outage_start_soc = None;
+        } else {
+            d.outage_min += SLOT_S as f64 / 60.0;
+            let start = *outage_start_soc.get_or_insert(prev.map_or(s.soc, |p| p.soc));
+            d.outage_soc_drop = d.outage_soc_drop.max(start.saturating_sub(s.soc));
+        }
+
+        // Capacity: discharge energy against SoC drop, per discharge run.
+        let contiguous = prev.is_some_and(|p| s.ts - p.ts <= 2 * SLOT_S);
+        if batt > DISCHARGE_W && contiguous {
+            let start = prev.map_or(s.soc, |p| p.soc);
+            let r = run.get_or_insert((start, 0.0, s.soc));
+            r.1 += kwh(batt);
+            r.2 = s.soc;
+        } else {
+            end_run(&mut run);
+        }
+        prev = Some(s);
+    }
+
+    end_run(&mut run);
+
+    for d in &mut days {
+        let slots = ((d.end - d.start) / SLOT_S).max(1) as f64;
+        d.coverage = (d.coverage / slots).min(1.0);
+    }
+
+    let nights = (0..n_days.saturating_sub(1))
+        .filter_map(|i| night(samples, ranges[i], ranges[i + 1], edges[i], edges[i + 1], system))
+        .collect();
+
+    let capacity_estimate = (cap_drop >= MIN_DROP_PCT)
+        .then(|| CapacityEstimate { kwh: cap_kwh / cap_drop * 100.0, from_drop_pct: cap_drop });
+
+    Analysis { days, nights, capacity_estimate, system: system.clone() }
+}
+
+fn covers(s: &Sample) -> bool {
+    let pv = s.pv_w as f64;
+    pv >= DAYLIGHT_W && pv >= COVERS * s.load_w as f64
+}
+
+/// The night after day `a` (samples `ra`) into day `b` (samples `rb`).
+fn night(
+    samples: &[Sample],
+    ra: (usize, usize),
+    rb: (usize, usize),
+    a_start: i64,
+    b_start: i64,
+    system: &SystemConfig,
+) -> Option<Night> {
+    if ra.0 == ra.1 || rb.0 == rb.1 {
+        return None;
+    }
+    // Last time solar covered the home that afternoon, else the last daylight.
+    let pm: Vec<&Sample> = samples[ra.0..ra.1].iter().filter(|s| s.ts >= a_start + NOON_S).collect();
+    let start_sample = pm
+        .iter()
+        .rev()
+        .find(|s| covers(s))
+        .or_else(|| pm.iter().rev().find(|s| s.pv_w as f64 >= DAYLIGHT_W))?;
+    let start = start_sample.ts;
+
+    let cap = b_start + NOON_S;
+    let morning = &samples[rb.0..rb.1];
+    let end = morning
+        .iter()
+        .find(|s| s.ts < cap && covers(s))
+        .map_or(cap.min(morning.last()?.ts), |s| s.ts);
+
+    let window: Vec<&Sample> = samples[ra.0..rb.1].iter().filter(|s| s.ts > start && s.ts < end).collect();
+    let mut shortfall = 0.0;
+    let mut load_sum = 0.0;
+    let mut curve = vec![(start, 0.0)];
+    for s in &window {
+        shortfall += kwh((s.load_w as f64 - s.pv_w.max(0.0) as f64).max(0.0));
+        load_sum += s.load_w.max(0.0) as f64;
+        if s.ts - curve.last().map_or(start, |c| c.0) >= CURVE_STEP_S {
+            curve.push((s.ts, shortfall / system.efficiency));
+        }
+    }
+    let need = shortfall / system.efficiency;
+    if curve.last().is_some_and(|c| c.0 != end) {
+        curve.push((end, need));
+    }
+    let slots = ((end - start) / SLOT_S).max(1) as f64;
+    Some(Night {
+        start,
+        end,
+        coverage: (window.len() as f64 / slots).min(1.0),
+        shortfall_kwh: shortfall,
+        need_kwh: need,
+        avg_load_w: if window.is_empty() { 0.0 } else { load_sum / window.len() as f64 },
+        soc_start: Some(start_sample.soc),
+        curve,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const DAY: i64 = 86_400;
+
+    fn sys() -> SystemConfig {
+        SystemConfig { efficiency: 1.0, ..SystemConfig::default() }
+    }
+
+    /// A sample at `ts` with the given powers; counters zero.
+    fn s(ts: i64, pv: f32, load: f32, grid: f32, batt: f32, soc: u8) -> Sample {
+        Sample {
+            ts, n: 30, pv1_w: pv, pv2_w: 0.0, pv_w: pv, load_w: load, grid_w: grid,
+            battery_w: batt, inverter_w: 0.0, soc, battery_v: 52.0, battery_temp_c: 25.0,
+            grid_v: 230.0, grid_hz: 50.0, grid_connected: true, inverter_state: 2,
+            dc_temp_c: 30.0, radiator_temp_c: 30.0, fault_bits: 0, day_pv_kwh: 0.0,
+            day_load_kwh: 0.0, day_grid_import_kwh: 0.0, day_grid_export_kwh: 0.0,
+            day_battery_charge_kwh: 0.0, day_battery_discharge_kwh: 0.0,
+        }
+    }
+
+    /// Full days of 30 s samples from `f(ts)`.
+    fn days(n: i64, f: impl Fn(i64) -> Sample) -> Vec<Sample> {
+        (0..n * DAY / SLOT_S).map(|k| f(k * SLOT_S)).collect()
+    }
+
+    #[test]
+    fn counters_carry_over_reset_and_split_by_day() {
+        let mut v = Vec::new();
+        for (ts, pv) in [(-30, 9.0), (0, 9.5), (100, 0.2), (200, 1.0), (DAY + 10, 0.1), (DAY + 50, 0.4)] {
+            let mut x = s(ts, 0.0, 0.0, 0.0, 0.0, 100);
+            x.day_pv_kwh = pv;
+            v.push(x);
+        }
+        let a = analyse(&v, &[0, DAY, 2 * DAY], &sys());
+        assert!((a.days[0].totals.pv - (0.5 + 0.2 + 0.8)).abs() < 1e-6, "{}", a.days[0].totals.pv);
+        assert!((a.days[1].totals.pv - (0.1 + 0.3)).abs() < 1e-6, "{}", a.days[1].totals.pv);
+    }
+
+    #[test]
+    fn home_split_by_source() {
+        // 1 h of: 600 W home, 400 W solar, 100 W battery, 100 W grid
+        let v: Vec<Sample> = (0..120).map(|k| s(k * SLOT_S, 400.0, 600.0, 100.0, 100.0, 90)).collect();
+        let d = &analyse(&v, &[0, DAY], &sys()).days[0];
+        assert!((d.home_from_solar - 0.4).abs() < 1e-9);
+        assert!((d.home_from_battery - 0.1).abs() < 1e-9);
+        assert!((d.home_from_grid - 0.1).abs() < 1e-9);
+        assert!((d.import_daylight - 0.1).abs() < 1e-9);
+        assert!((d.coverage - 120.0 / 2880.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn peaks_heavy_minutes_and_full_battery_in_daylight() {
+        let v = vec![s(0, 1000.0, 4500.0, 0.0, 0.0, 100), s(30, 1000.0, 3000.0, 0.0, 0.0, 100), s(60, 0.0, 500.0, 0.0, 0.0, 80)];
+        let d = &analyse(&v, &[0, DAY], &sys()).days[0];
+        assert_eq!(d.peak_load_w, 4500.0);
+        assert_eq!(d.peak_load_ts, Some(0));
+        assert_eq!(d.heavy_min, 0.5);
+        assert_eq!(d.full_daylight_min, 1.0);
+        assert_eq!(d.daylight_min, 1.0);
+        assert_eq!((d.soc_min, d.soc_max), (Some(80), Some(100)));
+    }
+
+    #[test]
+    fn outage_minutes_and_soc_drop() {
+        let mut v: Vec<Sample> = (0..5).map(|k| s(k * SLOT_S, 0.0, 500.0, 0.0, 500.0, 90 - k as u8)).collect();
+        for x in &mut v[1..4] {
+            x.grid_connected = false;
+        }
+        let d = &analyse(&v, &[0, DAY], &sys()).days[0];
+        assert_eq!(d.outage_min, 1.5);
+        assert_eq!(d.outage_soc_drop, 3); // 90 before, 87 at the end
+    }
+
+    /// Sun from 06:00 to 18:00 (1000 W at noon), 400 W home all day.
+    fn sunny(ts: i64) -> Sample {
+        let h = (ts % DAY) as f64 / 3600.0;
+        let pv = if (6.0..18.0).contains(&h) { 1000.0 * (std::f64::consts::PI * (h - 6.0) / 12.0).sin() } else { 0.0 };
+        s(ts, pv as f32, 400.0, 0.0, 0.0, 100)
+    }
+
+    #[test]
+    fn night_runs_between_crossovers() {
+        let v = days(2, sunny);
+        let a = analyse(&v, &[0, DAY, 2 * DAY], &sys());
+        assert_eq!(a.nights.len(), 1);
+        let n = &a.nights[0];
+        // 1000 sin(x) >= 360 W from about 07:28 to 16:32
+        let hour = |t: i64| (t % DAY) as f64 / 3600.0;
+        assert!((16.4..16.7).contains(&hour(n.start)), "{}", hour(n.start));
+        assert!(n.end > DAY && (7.3..7.6).contains(&hour(n.end)), "{}", hour(n.end));
+        // roughly 15 h at up to 400 W, less the solar at the edges
+        assert!((4.5..6.0).contains(&n.need_kwh), "{}", n.need_kwh);
+        assert!(n.coverage > 0.99);
+        assert_eq!(n.curve.first().unwrap().1, 0.0);
+        assert!((n.curve.last().unwrap().1 - n.need_kwh).abs() < 1e-9);
+        assert!(n.curve.windows(2).all(|w| w[1].0 - w[0].0 <= CURVE_STEP_S + SLOT_S));
+    }
+
+    #[test]
+    fn night_need_includes_losses() {
+        let v = days(2, sunny);
+        let lossy = SystemConfig { efficiency: 0.8, ..SystemConfig::default() };
+        let n = &analyse(&v, &[0, DAY, 2 * DAY], &lossy).nights[0];
+        assert!((n.need_kwh - n.shortfall_kwh / 0.8).abs() < 1e-9);
+    }
+
+    #[test]
+    fn no_night_without_data_on_both_sides() {
+        let v: Vec<Sample> = days(1, sunny);
+        assert!(analyse(&v, &[0, DAY, 2 * DAY], &sys()).nights.is_empty());
+    }
+
+    #[test]
+    fn capacity_from_discharge_runs() {
+        // 1 kW out for 1 h (1 kWh) while SoC falls 10 points: 10 kWh per 100%
+        let v: Vec<Sample> = (0..=120).map(|k| s(k * SLOT_S, 0.0, 1000.0, 0.0, 1000.0, (100 - k / 12) as u8)).collect();
+        let c = analyse(&v, &[0, DAY], &sys()).capacity_estimate.unwrap();
+        assert!((c.kwh - 10.0).abs() < 0.2, "{}", c.kwh);
+        assert_eq!(c.from_drop_pct, 10.0);
+    }
+
+    #[test]
+    fn capacity_ignores_flicker_near_full() {
+        // many short runs that flick 100 -> 99
+        let mut v = Vec::new();
+        for k in 0..200 {
+            let (soc, batt) = if k % 2 == 0 { (100, 0.0) } else { (99, 200.0) };
+            v.push(s(k * SLOT_S, 0.0, 200.0, 0.0, batt, soc));
+        }
+        assert!(analyse(&v, &[0, DAY], &sys()).capacity_estimate.is_none());
+    }
+
+    #[test]
+    fn no_capacity_estimate_from_a_small_drop() {
+        let v: Vec<Sample> = (0..=24).map(|k| s(k * SLOT_S, 0.0, 1000.0, 0.0, 1000.0, (100 - k / 12) as u8)).collect();
+        assert!(analyse(&v, &[0, DAY], &sys()).capacity_estimate.is_none());
+    }
+}

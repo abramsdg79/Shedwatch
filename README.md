@@ -21,6 +21,9 @@ Once installed, `./deploy/update.sh` (as your normal user) runs the tests, build
 ## Configure
 Edit `/etc/sunsynk-monitor/config.toml` (example: `deploy/config.example.toml`). Set `slave_id`, `baud` and the alert thresholds as needed.
 
+### System size
+The `[system]` section describes the inverter, battery and panels for the Energy panel (click any Today tile): daily history, an "is it big enough?" check and a night battery planner. Set `battery_kwh` to the usable battery size; until then it is estimated from discharges once there is enough to go on.
+
 ### Discord webhook
 Server Settings -> Integrations -> Webhooks -> New Webhook -> Copy Webhook URL. Uncomment and set `webhook_url` under `[discord]` (it is commented out in the example, so Discord is off until you do), or set the `SUNSYNK_DISCORD_WEBHOOK` environment variable instead (for example with `systemctl edit sunsynk-monitor`). The URL is a secret, hence the 0640 config.
 
