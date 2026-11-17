@@ -149,3 +149,37 @@ export interface EnergyAnalysis {
   capacity_estimate: { kwh: number; from_drop_pct: number } | null
   system: SystemSpec
 }
+
+// GET /api/settings: the inverter's battery and System Mode settings (read-only)
+export interface TouSlot {
+  /** "HH:MM" */
+  start: string
+  end: string
+  power_w: number
+  soc: number
+  voltage: number
+  grid_charge: boolean
+  gen_charge: boolean
+  raw_flags: number
+}
+
+export interface InverterSettings {
+  battery_shutdown_soc: number
+  battery_restart_soc: number
+  battery_low_soc: number
+  grid_charge_enabled: boolean
+  grid_charge_current_a: number
+  aux_port: number
+  priority_load: boolean
+  load_limit: number
+  max_sell_w: number
+  solar_export: boolean
+  use_timer: boolean
+  slots: TouSlot[]
+  raw: number[]
+}
+
+export interface SettingsSnapshot {
+  ts_ms: number
+  settings: InverterSettings
+}

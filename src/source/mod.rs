@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::config::SerialConfig;
 use crate::reading::Reading;
+use crate::settings::Settings;
 
 pub use modbus::ModbusSource;
 pub use sim::SimSource;
@@ -52,6 +53,16 @@ impl Source {
             Source::Scripted { queue, .. } => queue
                 .pop_front()
                 .unwrap_or_else(|| Err(anyhow::anyhow!("scripted source exhausted"))),
+        }
+    }
+
+    /// The inverter's settings; `None` where the source has none.
+    pub async fn read_settings(&mut self) -> anyhow::Result<Option<Settings>> {
+        match self {
+            Source::Modbus(m) => m.read_settings().await.map(Some),
+            Source::Sim(_) => Ok(Some(crate::settings::simulated())),
+            #[cfg(test)]
+            Source::Scripted { .. } => Ok(None),
         }
     }
 

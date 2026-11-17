@@ -17,7 +17,7 @@ use tokio_stream::wrappers::BroadcastStream;
 use crate::clock::now_ms;
 use crate::config::SystemConfig;
 use crate::energy::{SLOT_S, analyse};
-use crate::poller::Tick;
+use crate::poller::{SettingsSnapshot, Tick};
 use crate::store::Store;
 
 #[derive(RustEmbed)]
@@ -28,6 +28,7 @@ struct Assets;
 pub struct AppState {
     pub hub_tx: broadcast::Sender<Tick>,
     pub latest: watch::Receiver<Option<Tick>>,
+    pub settings: watch::Receiver<Option<SettingsSnapshot>>,
     pub store: Store,
     pub system: SystemConfig,
 }
@@ -39,6 +40,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/history", get(history))
         .route("/api/events", get(events))
         .route("/api/energy", get(energy))
+        .route("/api/settings", get(settings))
         .route("/api/{*rest}", get(|| async { api_error(StatusCode::NOT_FOUND, "not found") }))
         .fallback(static_file)
         .with_state(state)
@@ -55,6 +57,11 @@ fn internal(e: impl std::fmt::Display) -> Response {
 
 async fn latest(State(s): State<AppState>) -> Json<Option<Tick>> {
     Json(s.latest.borrow().clone())
+}
+
+/// The inverter's battery and System Mode settings, as last read (null until then).
+async fn settings(State(s): State<AppState>) -> Json<Option<SettingsSnapshot>> {
+    Json(s.settings.borrow().clone())
 }
 
 async fn live(State(s): State<AppState>) -> Sse<impl tokio_stream::Stream<Item = Result<SseEvent, Infallible>>> {
@@ -193,7 +200,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(&dir.path().join("t.db")).unwrap();
         let (hub, writer) = Hub::new();
-        let app = router(AppState { hub_tx: hub.tx, latest: hub.latest, store: store.clone(), system: SystemConfig::default() });
+        let app = router(AppState { hub_tx: hub.tx, latest: hub.latest, settings: hub.settings, store: store.clone(), system: SystemConfig::default() });
         Fx { app, store, writer, _dir: dir }
     }
 
@@ -238,6 +245,18 @@ mod tests {
         let (s, b) = get(f.app, "/api/latest").await;
         assert_eq!(s, StatusCode::OK);
         assert_eq!(serde_json::from_str::<Value>(&b).unwrap()["ts_ms"], 1234);
+    }
+
+    #[tokio::test]
+    async fn settings_null_then_last_read() {
+        let f = fx();
+        let (s, b) = get(f.app.clone(), "/api/settings").await;
+        assert_eq!((s, b.as_str()), (StatusCode::OK, "null"));
+        f.writer.settings.send_replace(Some(SettingsSnapshot { ts_ms: 5, settings: crate::settings::simulated() }));
+        let (_, b) = get(f.app, "/api/settings").await;
+        let v: Value = serde_json::from_str(&b).unwrap();
+        assert_eq!(v["ts_ms"], 5);
+        assert_eq!(v["settings"]["slots"].as_array().unwrap().len(), 6);
     }
 
     #[tokio::test]

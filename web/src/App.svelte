@@ -4,6 +4,7 @@
   import EventLog from './components/EventLog.svelte'
   import PowerFlow from './components/PowerFlow.svelte'
   import StatusBar from './components/StatusBar.svelte'
+  import SystemMode from './components/SystemMode.svelte'
   import Timeline from './components/Timeline.svelte'
   import TodayTiles from './components/TodayTiles.svelte'
   import { api } from './lib/api'
@@ -13,13 +14,31 @@
   import { downSince, updatedText } from './lib/outage'
   import { isLive, rangeBounds, rangeLabel, type Range } from './lib/range'
   import type { Metric, View } from './lib/analysis'
-  import type { Event } from './lib/types'
+  import type { Event, SettingsSnapshot } from './lib/types'
 
   // The Energy panel: open on the metric of the tile clicked; the same tile closes it.
   let energyView = $state<View | null>(null)
   function selectTile(m: Metric) {
     energyView = energyView === m ? null : m
   }
+
+  // The inverter's settings, read by the backend once a minute.
+  let settings = $state.raw<SettingsSnapshot | null>(null)
+  let settingsLoading = $state(true)
+  async function loadSettings() {
+    try {
+      settings = (await api.settings()) ?? settings
+    } catch (err) {
+      console.warn('could not load inverter settings', err)
+    } finally {
+      settingsLoading = false
+    }
+  }
+  $effect(() => {
+    loadSettings()
+    const id = setInterval(loadSettings, 60_000)
+    return () => clearInterval(id)
+  })
 
   let now = $state(Date.now())
   $effect(() => {
@@ -109,7 +128,7 @@
   </main>
   {#if energyView !== null}
     <div class="energy-wrap">
-      <EnergyPanel bind:view={() => energyView ?? "balance", (v) => (energyView = v)} onclose={() => (energyView = null)} />
+      <EnergyPanel bind:view={() => energyView ?? "balance", (v) => (energyView = v)} onclose={() => (energyView = null)} settings={settings?.settings ?? null} />
     </div>
   {/if}
   <div class="lower">
@@ -121,6 +140,9 @@
       failed={current?.failed ?? false}
       {now}
     />
+  </div>
+  <div class="mode-wrap">
+    <SystemMode snapshot={settings} loading={settingsLoading} {now} />
   </div>
 </div>
 
@@ -139,13 +161,14 @@
     gap: 20px;
     margin-top: 20px;
   }
-  .energy-wrap {
+  .energy-wrap,
+  .mode-wrap {
     margin-top: 20px;
   }
   @media (min-width: 900px) {
     .wrap { padding: 28px 28px 64px; }
     .lower { margin-top: 24px; gap: 24px; }
-    .energy-wrap { margin-top: 24px; }
+    .energy-wrap, .mode-wrap { margin-top: 24px; }
     .top {
       grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr);
       gap: 24px;

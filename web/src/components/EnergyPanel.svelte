@@ -18,14 +18,17 @@
     type View,
   } from '../lib/analysis'
   import { api } from '../lib/api'
-  import type { EnergyAnalysis } from '../lib/types'
+  import { nightSettings } from '../lib/tou'
+  import type { EnergyAnalysis, InverterSettings } from '../lib/types'
   import BarChart, { type Bar } from './BarChart.svelte'
 
   interface Props {
     view: View
     onclose: () => void
+    /** the inverter's settings, when read */
+    settings: InverterSettings | null
   }
-  let { view = $bindable(), onclose }: Props = $props()
+  let { view = $bindable(), onclose, settings }: Props = $props()
 
   // ---- range + data -------------------------------------------------------
 
@@ -168,7 +171,10 @@
   const capacitySource = $derived(
     inputs.capacity !== null ? 'entered here' : known?.source === 'config' ? 'from config.toml' : known ? 'estimated from discharge data' : null,
   )
-  const shutdown = $derived(inputs.shutdown ?? data?.system.shutdown_soc ?? 20)
+  const shutdown = $derived(inputs.shutdown ?? settings?.battery_shutdown_soc ?? data?.system.shutdown_soc ?? 20)
+  const shutdownSource = $derived(
+    inputs.shutdown !== null ? 'entered here' : settings ? 'read from the inverter' : 'from config.toml',
+  )
   const nights = $derived(usableNights(data?.nights ?? []))
   const thePlan = $derived(
     data && capacity
@@ -197,6 +203,8 @@
   }
   const eveningAt = $derived(medianClock(nights.map((n) => n.start)))
   const morningAt = $derived(medianClock(nights.map((n) => n.end)))
+  const inverterNight = $derived(settings && eveningAt && morningAt ? nightSettings(settings, eveningAt, morningAt) : null)
+
   const floorAt = $derived.by(() => {
     const m = thePlan?.typicalFloorMin
     if (m == null) return null
@@ -349,7 +357,7 @@
       <label>
         Shutdown level (%)
         <input type="number" min="0" max="90" step="1" value={inputs.shutdown ?? shutdown} oninput={(e) => (inputs.shutdown = num(e, 0, 90))} />
-        <small>where the inverter cuts the battery</small>
+        <small>{shutdownSource}</small>
       </label>
       <label>
         Outage reserve (hours)
@@ -406,6 +414,17 @@
 
       <div class="howto">
         <h4>Trying it on the inverter</h4>
+        {#if settings}
+          <p class="now-set">
+            {#if !settings.use_timer}
+              Now: Time of Use is <b>off</b>, so the slots are not in use.
+            {:else if inverterNight}
+              Now: the slots covering the night ({inverterNight.slots.map((x) => `${x.start}–${x.end}`).join(', ')}) keep the battery at
+              <b>{inverterNight.floor}%</b> or above{inverterNight.gridCharge ? ', with grid charge on' : ''}.
+              {#if inverterNight.floor > thePlan.floor}The planner suggests {thePlan.floor}%.{:else if inverterNight.floor < thePlan.floor}That is below the planner's {thePlan.floor}%, leaving less than {inputs.reserve} h for an outage.{:else}That matches the planner.{/if}
+            {/if}
+          </p>
+        {/if}
         <ol>
           <li>In <b>System Mode → Time of Use</b>, set the SoC of the evening and night slots to <b>{thePlan.floor}%</b> and untick <b>Grid charge</b> for them, so the battery runs the home down to {thePlan.floor}% and the grid takes over below that.</li>
           <li>Leave grid charging on for a slot after sunrise if you want it to top up when solar is weak.</li>
@@ -792,6 +811,15 @@
   }
   .howto h4 {
     margin-bottom: 6px;
+  }
+  .now-set {
+    margin: 0 0 8px;
+    font-size: 0.8125rem;
+    line-height: 1.5;
+    color: var(--muted);
+  }
+  .now-set b {
+    color: var(--text);
   }
   .fine {
     margin: 8px 0 0;

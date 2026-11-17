@@ -5,6 +5,7 @@ use tokio::sync::{broadcast, watch};
 use tokio::time::{Instant, MissedTickBehavior};
 
 use crate::reading::Reading;
+use crate::settings::Settings;
 use crate::source::Source;
 
 #[derive(Clone, Debug, Serialize)]
@@ -22,26 +23,41 @@ pub struct Tick {
     pub comms: CommsStatus,
 }
 
+/// The inverter's settings as last read.
+#[derive(Clone, Debug, Serialize)]
+pub struct SettingsSnapshot {
+    pub ts_ms: i64,
+    pub settings: Settings,
+}
+
 pub struct Hub {
     pub tx: broadcast::Sender<Tick>,
     pub latest: watch::Receiver<Option<Tick>>,
+    pub settings: watch::Receiver<Option<SettingsSnapshot>>,
 }
 
 pub struct HubWriter {
     pub tx: broadcast::Sender<Tick>,
     pub latest: watch::Sender<Option<Tick>>,
+    pub settings: watch::Sender<Option<SettingsSnapshot>>,
 }
 
 impl Hub {
     pub fn new() -> (Hub, HubWriter) {
         let (tx, _) = broadcast::channel(64);
         let (latest_tx, latest_rx) = watch::channel(None);
+        let (settings_tx, settings_rx) = watch::channel(None);
         (
-            Hub { tx: tx.clone(), latest: latest_rx },
-            HubWriter { tx, latest: latest_tx },
+            Hub { tx: tx.clone(), latest: latest_rx, settings: settings_rx },
+            HubWriter { tx, latest: latest_tx, settings: settings_tx },
         )
     }
 }
+
+/// Settings change rarely; read them this often (after a good reading).
+const SETTINGS_EVERY: Duration = Duration::from_secs(60);
+/// After a failed settings read, wait this long before trying again.
+const SETTINGS_RETRY: Duration = Duration::from_secs(300);
 
 const BACKOFF: [Duration; 3] = [
     Duration::from_secs(1),
@@ -70,6 +86,7 @@ pub async fn run_poller(
     let mut reconnect_failures = 0usize;
     let mut last_read_err = String::new();
     let mut last_reconnect_err: Option<String> = None;
+    let mut next_settings = Instant::now();
 
     loop {
         let tick_at = ticker.tick().await;
@@ -124,8 +141,26 @@ pub async fn run_poller(
             }
         };
 
+        let read_ok = tick.reading.is_some();
         writer.latest.send_replace(Some(tick.clone()));
         let _ = writer.tx.send(tick);
+
+        // Settings ride along after a good reading, once a minute. A failure
+        // only delays the next try; the bus is reset as after a failed read.
+        if read_ok && !need_reconnect && Instant::now() >= next_settings {
+            match source.read_settings().await {
+                Ok(Some(s)) => {
+                    writer.settings.send_replace(Some(SettingsSnapshot { ts_ms: now_ms(), settings: s }));
+                    next_settings = Instant::now() + SETTINGS_EVERY;
+                }
+                Ok(None) => next_settings = Instant::now() + SETTINGS_RETRY,
+                Err(e) => {
+                    tracing::warn!("reading inverter settings: {e:#}");
+                    next_settings = Instant::now() + SETTINGS_RETRY;
+                    need_reconnect = true;
+                }
+            }
+        }
 
         if need_reconnect {
             match source.reconnect().await {

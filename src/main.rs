@@ -72,5 +72,14 @@ async fn probe(path: &std::path::Path) -> anyhow::Result<()> {
         other => other.read().await?,
     };
     println!("{}", serde_json::to_string_pretty(&reading)?);
+    match src.read_settings().await {
+        Ok(Some(mut s)) => {
+            print_block("settings", sunsynk_monitor::settings::SETTINGS_BLOCK.0, &s.raw);
+            s.raw.clear();
+            println!("{}", serde_json::to_string_pretty(&s)?);
+        }
+        Ok(None) => {}
+        Err(e) => eprintln!("settings: {e:#}"),
+    }
     Ok(())
 }

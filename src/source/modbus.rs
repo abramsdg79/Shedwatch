@@ -8,6 +8,7 @@ use tokio_serial::SerialStream;
 use crate::config::SerialConfig;
 use crate::reading::Reading;
 use crate::registers::{BLOCK1, BLOCK2, decode};
+use crate::settings::{SETTINGS_BLOCK, Settings};
 
 const RECONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -89,6 +90,12 @@ impl ModbusSource {
         let b1 = self.read_block(BLOCK1).await?;
         let b2 = self.read_block(BLOCK2).await?;
         Ok((b1, b2))
+    }
+
+    /// Read the battery and System Mode settings (read-only).
+    pub async fn read_settings(&mut self) -> anyhow::Result<Settings> {
+        let b = self.read_block(SETTINGS_BLOCK).await?;
+        crate::settings::decode(&b)
     }
 
     pub async fn read(&mut self) -> anyhow::Result<Reading> {
