@@ -31,6 +31,7 @@
 
   let width = $state(600)
   let hover = $state<number | null>(null)
+  let svgEl = $state<SVGSVGElement>()
 
   const PAD = { top: 24, right: 8, bottom: 26, left: 44 }
   const plotW = $derived(Math.max(0, width - PAD.left - PAD.right))
@@ -69,14 +70,18 @@
   }
 </script>
 
+<svelte:window onpointerdown={(e) => { if (!svgEl?.contains(e.target as Node)) hover = null }} />
+
 <div class="chart" bind:clientWidth={width}>
   <svg
+    bind:this={svgEl}
     {width}
     {height}
     role="img"
     aria-label={ariaLabel}
-    onpointermove={onMove}
-    onpointerleave={() => (hover = null)}
+    onpointermove={(e) => e.pointerType === 'mouse' && onMove(e)}
+    onpointerdown={onMove}
+    onpointerleave={(e) => e.pointerType === 'mouse' && (hover = null)}
   >
     {#each ticks as t (t)}
       <line class="grid" x1={PAD.left} x2={width - PAD.right} y1={y(t)} y2={y(t)} />

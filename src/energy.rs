@@ -37,6 +37,12 @@ const NOON_S: i64 = 12 * 3600;
 const HEAVY_SHARE: f64 = 0.8;
 /// Outage runs separated by less than this are one outage.
 const OUTAGE_MERGE_S: i64 = 120;
+/// Time slot of the best-day solar envelope.
+const ENVELOPE_S: i64 = 900;
+/// Grid power under this (either way) counts as no export.
+const NO_EXPORT_W: f64 = 50.0;
+/// A day needs this coverage for a throttled estimate.
+const THROTTLED_MIN_COVERAGE: f64 = 0.5;
 
 fn kwh(w: f64) -> f64 {
     w * SLOT_S as f64 / 3_600_000.0
@@ -81,6 +87,12 @@ pub struct Day {
     pub outage_soc_drop: u8,
     /// Mean home load (W) per hour slot `[start + h*3600, +3600)`; None under 50% coverage.
     pub load_hourly: Vec<Option<f64>>,
+    /// Solar per string, integrated from the samples.
+    pub pv1_kwh: f64,
+    pub pv2_kwh: f64,
+    /// Rough upper bound on solar lost while full with zero export: the
+    /// per-15-min best over the range less what was made. None under 50% coverage.
+    pub throttled_kwh: Option<f64>,
 }
 
 #[derive(Serialize, Debug, Clone, PartialEq)]
@@ -156,6 +168,17 @@ pub fn analyse(samples: &[Sample], edges: &[i64], system: &SystemConfig) -> Anal
         }
         Some(edges.partition_point(|&e| e <= ts) - 1)
     };
+
+    // Best solar per 15 min slot of the day over the whole range.
+    let longest = (0..n_days).map(|i| edges[i + 1] - edges[i]).max().unwrap_or(0);
+    let mut envelope = vec![0.0f64; (longest / ENVELOPE_S + 1) as usize];
+    for s in samples {
+        if let Some(di) = day_of(s.ts) {
+            let e = &mut envelope[((s.ts - edges[di]) / ENVELOPE_S) as usize];
+            *e = e.max(s.pv_w as f64);
+        }
+    }
+    let mut throttled = vec![0.0f64; n_days];
 
     let heavy_w = system.inverter_w * HEAVY_SHARE;
     let mut prev: Option<&Sample> = None;
@@ -238,7 +261,13 @@ pub fn analyse(samples: &[Sample], edges: &[i64], system: &SystemConfig) -> Anal
         }
         if daylight && s.soc >= FULL_SOC {
             d.full_daylight_min += SLOT_S as f64 / 60.0;
+            if grid.abs() < NO_EXPORT_W {
+                let best = envelope[((s.ts - d.start) / ENVELOPE_S) as usize];
+                throttled[di] += kwh((best - pv).max(0.0));
+            }
         }
+        d.pv1_kwh += kwh((s.pv1_w as f64).max(0.0));
+        d.pv2_kwh += kwh((s.pv2_w as f64).max(0.0));
         if s.grid_connected {
             outage_start_soc = None;
         } else {
@@ -266,10 +295,11 @@ pub fn analyse(samples: &[Sample], edges: &[i64], system: &SystemConfig) -> Anal
 
     end_run(&mut run);
 
-    for (d, hs) in days.iter_mut().zip(&hourly) {
+    for ((d, hs), t) in days.iter_mut().zip(&hourly).zip(throttled) {
         d.load_hourly = hs.iter().map(|&(sum, n)| (n >= HOUR_MIN_SAMPLES).then(|| sum / f64::from(n))).collect();
         let slots = ((d.end - d.start) / SLOT_S).max(1) as f64;
         d.coverage = (d.coverage / slots).min(1.0);
+        d.throttled_kwh = (d.coverage >= THROTTLED_MIN_COVERAGE).then_some(t);
     }
 
     let nights = (0..n_days.saturating_sub(1))
@@ -410,6 +440,50 @@ mod tests {
     /// Full days of 30 s samples from `f(ts)`.
     fn days(n: i64, f: impl Fn(i64) -> Sample) -> Vec<Sample> {
         (0..n * DAY / SLOT_S).map(|k| f(k * SLOT_S)).collect()
+    }
+
+    #[test]
+    fn pv_strings_integrated() {
+        // 1 h of 600 W on PV1 and 400 W on PV2
+        let v: Vec<Sample> = (0..120)
+            .map(|k| {
+                let mut x = s(k * SLOT_S, 1000.0, 300.0, 0.0, 0.0, 90);
+                (x.pv1_w, x.pv2_w) = (600.0, 400.0);
+                x
+            })
+            .collect();
+        let d = &analyse(&v, &[0, DAY], &sys()).days[0];
+        assert!((d.pv1_kwh - 0.6).abs() < 1e-9, "{}", d.pv1_kwh);
+        assert!((d.pv2_kwh - 0.4).abs() < 1e-9, "{}", d.pv2_kwh);
+    }
+
+    #[test]
+    fn throttled_against_best_day_envelope() {
+        // 10:00-10:15: day 1 makes 3000 W at SoC 80; day 2 makes 1000 W full with no export.
+        let slot = 10 * 3600..10 * 3600 + 900;
+        let v = days(2, |ts| {
+            let day2 = ts >= DAY;
+            let pv = if slot.contains(&(ts % DAY)) { if day2 { 1000.0 } else { 3000.0 } } else { 0.0 };
+            s(ts, pv, 300.0, 0.0, 0.0, if day2 { 100 } else { 80 })
+        });
+        let a = analyse(&v, &[0, DAY, 2 * DAY], &sys());
+        assert_eq!(a.days[0].throttled_kwh, Some(0.0));
+        let t = a.days[1].throttled_kwh.unwrap();
+        assert!((t - 0.5).abs() < 1e-9, "{t}");
+        // too little data that day: no estimate
+        let a = analyse(&v[..100], &[0, DAY], &sys());
+        assert_eq!(a.days[0].throttled_kwh, None);
+    }
+
+    #[test]
+    fn throttled_needs_no_export() {
+        let slot = 10 * 3600..10 * 3600 + 900;
+        let v = days(2, |ts| {
+            let day2 = ts >= DAY;
+            let pv = if slot.contains(&(ts % DAY)) { if day2 { 1000.0 } else { 3000.0 } } else { 0.0 };
+            s(ts, pv, 300.0, if day2 { -600.0 } else { 0.0 }, 0.0, if day2 { 100 } else { 80 })
+        });
+        assert_eq!(analyse(&v, &[0, DAY, 2 * DAY], &sys()).days[1].throttled_kwh, Some(0.0));
     }
 
     #[test]

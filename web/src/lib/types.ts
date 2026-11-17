@@ -128,6 +128,11 @@ export interface EnergyDay {
   outage_soc_drop: number
   /** mean home load (W) per hour of the day, null where there is too little data */
   load_hourly: (number | null)[]
+  /** solar per string, integrated from the samples (kWh) */
+  pv1_kwh: number
+  pv2_kwh: number
+  /** rough upper bound on solar lost while full with zero export (kWh); null under 50% coverage */
+  throttled_kwh: number | null
 }
 
 export interface EnergyNight {
