@@ -5,7 +5,10 @@
   // The state of the shared energy analysis, for the panels built on it:
   // a note while there is too little data to be accurate, and the loading
   // and failed (with retry) states. Panels show their content once
-  // `energyData.data` is set.
+  // `energyData.data` is set; it is null while the data loaded is for another
+  // range (a range change still loading or failed), so stale figures never sit
+  // under the new range's label. A failed refresh of the same range keeps the
+  // figures but still shows the banner.
   const data = $derived(energyData.data)
   const quality = $derived(dataQuality(data?.days ?? []))
   const nights = $derived(usableNights(data?.nights ?? []).length)
@@ -19,8 +22,11 @@
   </p>
 {/if}
 
-{#if energyData.failed && !data}
-  <p class="empty bad">Could not load the energy analysis. <button type="button" class="link" onclick={energyData.refresh}>Retry</button></p>
+{#if energyData.failed}
+  <p class="empty bad" role="alert">
+    {data ? 'Could not refresh the energy analysis; showing the last figures loaded.' : 'Could not load the energy analysis.'}
+    <button type="button" class="link" onclick={energyData.refresh}>Retry</button>
+  </p>
 {:else if !data}
   <p class="empty">Loading…</p>
 {/if}

@@ -28,6 +28,11 @@ export function rangeText(r: EnergyRange): string {
   return `${d(r.from)} – ${d(r.to)}`
 }
 
+function sameRange(a: EnergyRange, b: EnergyRange): boolean {
+  if (a.key !== 'custom' || b.key !== 'custom') return a.key === b.key
+  return a.from === b.from && a.to === b.to
+}
+
 /**
  * The `/api/energy` analysis for the chosen range, shared by the Energy and
  * Battery tabs (one fetch for both). Views call `use()` when mounted and the
@@ -41,36 +46,61 @@ export function rangeText(r: EnergyRange): string {
  * fetches those lead days, as a separate request: `data` (and everything read
  * from it) stays exactly the selected range, so lead days never shift the
  * nights, outages, capacity estimate or solar envelope. Only cost reads
- * `leadDays`.
+ * `leadDays`. Lead days are all in the past, so they are fetched again only
+ * when their edges change (a new range start).
  */
 class EnergyData {
   range = $state.raw<EnergyRange>(loadRange())
-  data = $state.raw<EnergyAnalysis | null>(null)
-  /** Days of the range's first month before the range (empty if it starts on the 1st). */
-  leadDays = $state.raw<EnergyDay[]>([])
+  /**
+   * The last analysis fetched, tagged with the range it was fetched for. Read
+   * through `data`, which hides it while the range is different (a refresh
+   * for a new range still loading or failed), so no panel shows one range's
+   * figures under another range's label.
+   */
+  #fetched = $state.raw<{ range: EnergyRange; analysis: EnergyAnalysis; lead: EnergyDay[] } | null>(null)
   loading = $state(true)
   failed = $state(false)
+
+  /** The analysis for the current range, or null while it is not loaded. */
+  get data(): EnergyAnalysis | null {
+    const f = this.#fetched
+    return f && sameRange(f.range, this.range) ? f.analysis : null
+  }
 
   /** In-range days (never lead days). */
   get days(): EnergyDay[] {
     return this.data?.days ?? []
   }
 
+  /** Days of the range's first month before the range (empty if it starts on the 1st). */
+  get leadDays(): EnergyDay[] {
+    const f = this.#fetched
+    return f && sameRange(f.range, this.range) ? f.lead : []
+  }
+
   #token = 0
   #users = 0
   #timer: ReturnType<typeof setInterval> | null = null
   #teardown: ReturnType<typeof setTimeout> | null = null
+  /** Lead days are all in the past, so they are kept until their edges change. */
+  #leadCache: { key: string; days: EnergyDay[] } | null = null
 
   refresh = async () => {
     const my = ++this.#token
+    const range = this.range
     this.loading = true
     try {
-      const edges = dayEdges(this.range, Date.now())
+      const edges = dayEdges(range, Date.now())
       const lead = edges.length ? leadEdges(edges[0]) : []
-      const [a, l] = await Promise.all([api.energy(edges), lead.length ? api.energy(lead) : null])
+      const leadKey = lead.join(',')
+      const cached = this.#leadCache?.key === leadKey ? this.#leadCache.days : null
+      const [a, l] = await Promise.all([
+        api.energy(edges),
+        cached ?? (lead.length ? api.energy(lead).then((r) => r.days) : []),
+      ])
       if (my !== this.#token) return
-      this.data = a
-      this.leadDays = l?.days ?? []
+      this.#leadCache = { key: leadKey, days: l }
+      this.#fetched = { range, analysis: a, lead: l }
       this.failed = false
       batteryStore.feed(a)
     } catch (err) {
