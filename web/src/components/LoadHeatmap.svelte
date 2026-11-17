@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { colour, step, STEPS, typicalRow } from '../lib/heatmap'
+  import { colour, STEPS, typicalRow } from '../lib/heatmap'
   import type { EnergyDay } from '../lib/types'
 
   interface Props {
@@ -8,6 +8,7 @@
   let { days }: Props = $props()
 
   let width = $state(600)
+  let svgEl = $state<SVGSVGElement>()
   let hover = $state<{ r: number; h: number } | null>(null)
 
   const LEFT = 52
@@ -52,10 +53,12 @@
   }
 </script>
 
+<svelte:window onpointerdown={(e) => { if (!svgEl?.contains(e.target as Node)) hover = null }} />
+
 <section class="panel">
   <h2>When the home uses power</h2>
   <div class="chart" bind:clientWidth={width}>
-    <svg {width} {height} role="img" aria-label="Average load by hour of day, one row per day" onpointermove={at} onpointerdown={at} onpointerleave={() => (hover = null)}>
+    <svg bind:this={svgEl} {width} {height} role="img" aria-label="Heatmap of average home load by hour of day, one row per day plus a typical row; the same values are in the table below" onpointermove={(e) => e.pointerType === 'mouse' && at(e)} onpointerdown={at} onpointerleave={(e) => e.pointerType === 'mouse' && (hover = null)}>
       <defs>
         <pattern id="hatch" width="4" height="4" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
           <line x1="0" y1="0" x2="0" y2="4" stroke="var(--faint)" stroke-width="1" />
@@ -70,7 +73,6 @@
         {/if}
         {#each row.values as v, h (h)}
           <rect x={LEFT + h * cellW} y={rowY(r)} width={Math.max(0, cellW - 1)} height={rowH - 1} rx="1.5" fill={v == null ? 'url(#hatch)' : colour(v, maxW)} class:dim={hover !== null && (hover.r !== r || hover.h !== h)}>
-            <title>{row.name} · {hh(h)}–{hh(h + 1)} · {v == null ? 'no data' : kw(v) + ' kW'}</title>
           </rect>
         {/each}
       {/each}
@@ -79,6 +81,15 @@
       <div class="tip" style:left="{tipLeft}px" style:top="{tipTop}px">{tip}</div>
     {/if}
   </div>
+  <table class="sr-only">
+    <caption>Average home load in kW by hour of day</caption>
+    <thead><tr><th>Day</th>{#each Array(24) as _, h (h)}<th>{hh(h)}</th>{/each}</tr></thead>
+    <tbody>
+      {#each rows as row, r (r)}
+        <tr><th scope="row">{row.name}</th>{#each row.values as v, h (h)}<td>{v == null ? 'no data' : kw(v)}</td>{/each}</tr>
+      {/each}
+    </tbody>
+  </table>
   <div class="legend">
     <span>0</span>
     {#each STEPS as _, i (i)}
@@ -111,6 +122,14 @@
     fill: var(--muted);
     font-size: 11px;
     font-family: var(--sans);
+  }
+  .sr-only {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
   }
   rect.dim {
     opacity: 0.55;
