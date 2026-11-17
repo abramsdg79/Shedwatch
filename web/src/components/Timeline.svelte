@@ -380,10 +380,10 @@
     return {
       time,
       values: [
-        pv === null ? '–' : power(pv),
-        load === null ? '–' : power(load),
-        grid === null ? '–' : power(grid),
-        soc === null ? '–' : `${Math.round(soc)}%`,
+        pv === null ? '—' : power(pv),
+        load === null ? '—' : power(load),
+        grid === null ? '—' : power(grid),
+        soc === null ? '—' : `${Math.round(soc)}%`,
       ],
     }
   })
@@ -447,7 +447,7 @@
       >
         <span class="swatch" class:dashed={l.key === 'soc'}></span>
         <span class="name">{l.label}</span>
-        <span class="mono val">{legend?.values[i] ?? '–'}</span>
+        <span class="mono val">{legend?.values[i] ?? '—'}</span>
       </button>
     {/each}
     <span class="when mono">{legend?.time ?? ''}</span>
@@ -481,7 +481,7 @@
 
   <div class="totals" aria-label="Energy totals for {zoom ? 'the zoomed selection' : rangeLabel(range, Date.now())}">
     {#each TOTALS as t (t.key)}
-      {@const [num, unit] = totals ? kwh(totals[t.key]).split(' ') : ['–', 'kWh']}
+      {@const [num, unit] = totals ? kwh(totals[t.key]).split(' ') : ['—', 'kWh']}
       <div class="total" style:--c={t.colour}>
         <div class="t-label">{t.label}{#if zoom}<span class="sel"> · selection</span>{/if}</div>
         <div class="t-value mono"><span class="t-num">{num}</span> <span class="t-unit">{unit}</span></div>

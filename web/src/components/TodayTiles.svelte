@@ -21,7 +21,7 @@
   const today = $derived(new Date(now).toLocaleDateString(undefined, { weekday: 'long', day: 'numeric', month: 'long' }))
 
   function parts(v: number | undefined): [string, string] {
-    if (v === undefined) return ['–', 'kWh']
+    if (v === undefined) return ['—', 'kWh']
     const [num, unit] = kwh(v).split(' ')
     return [num, unit]
   }

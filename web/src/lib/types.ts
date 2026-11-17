@@ -232,8 +232,8 @@ export interface InverterSettings {
 export interface SettingsSnapshot {
   ts_ms: number
   settings: InverterSettings
-  /** The inverter's own clock at ts_ms, "YYYY-MM-DDTHH:MM:SS" (its local time); null if unread. Absent in history rows. */
-  clock?: string | null
+  /** The inverter's own clock at ts_ms, "YYYY-MM-DDTHH:MM:SS" (its local time); null if unread, and always null in history rows. */
+  clock: string | null
 }
 
 export interface MinMax {

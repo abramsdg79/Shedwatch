@@ -37,7 +37,7 @@
           <tr>
             <td class="mono">{power(w)}</td>
             <td>{r.state === 'ok' ? `≈ ${duration(r.minutes!)}` : 'at the floor'}</td>
-            <td class="mono">{r.state === 'ok' ? clock(r.until!) : '–'}</td>
+            <td class="mono">{r.state === 'ok' ? clock(r.until!) : '—'}</td>
           </tr>
         {/each}
       </tbody>

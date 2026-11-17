@@ -71,7 +71,7 @@
               <td>{day(o.start)}</td>
               <td class="mono">{clock(o.start * 1000)}</td>
               <td>{len(o.minutes)}{#if !o.complete}<br /><span class="partial">partial</span>{/if}</td>
-              <td class="mono">{o.soc_start ?? '–'}→{o.soc_end ?? '–'}%</td>
+              <td class="mono">{o.soc_start ?? '—'}→{o.soc_end ?? '—'}%</td>
               <td class="last">
                 {#if !w}
                   —

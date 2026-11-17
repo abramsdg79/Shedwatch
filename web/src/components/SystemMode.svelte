@@ -94,8 +94,8 @@
               <td class="mono">{x.start} – {x.end}</td>
               <td class="mono">{x.power_w} W</td>
               <td class="mono">{x.soc}%</td>
-              <td>{x.grid_charge ? 'Yes' : '–'}</td>
-              <td>{x.gen_charge ? 'Yes' : '–'}</td>
+              <td>{x.grid_charge ? 'Yes' : '—'}</td>
+              <td>{x.gen_charge ? 'Yes' : '—'}</td>
             </tr>
           {/each}
         </tbody>

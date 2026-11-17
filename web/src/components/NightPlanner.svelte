@@ -119,7 +119,7 @@
         </div>
         <div class="answer">
           <span class="t-label">Battery used on a typical night</span>
-          <span class="big mono" class:over={(thePlan.typicalStart ?? 0) > inputs.start}>{Math.round(thePlan.typicalPct ?? 0)}<small>%</small></span>
+          <span class="big mono" class:over={(thePlan.typicalStart ?? 0) > inputs.start}>{thePlan.typicalPct == null ? '—' : Math.round(thePlan.typicalPct)}<small>%</small></span>
           <span class="t-sub">
             {#if (thePlan.typicalStart ?? 0) <= inputs.start}
               start the night at {Math.ceil(thePlan.typicalStart ?? 0)}% or more to keep the {thePlan.floor}% floor{(thePlan.worstStart ?? 0) > (thePlan.typicalStart ?? 0) + 1 ? `; ${Math.min(100, Math.ceil(thePlan.worstStart ?? 0))}${(thePlan.worstStart ?? 0) > 100 ? '+' : ''}% for the heaviest night` : ''}
@@ -135,8 +135,8 @@
         </div>
         <div class="answer">
           <span class="t-label">Grid energy moved to the battery</span>
-          <span class="big mono">{(thePlan.avgSavedKwh ?? 0).toFixed(1)}<small> kWh a night</small></span>
-          <span class="t-sub">{marginal !== null && thePlan.avgSavedKwh != null ? `≈ R${(thePlan.avgSavedKwh * marginal).toFixed(2)} per night at this month's block rate (R${marginal.toFixed(2)}/kWh incl. VAT); ` : ''}≈ {((thePlan.avgSavedKwh ?? 0) * 30).toFixed(0)} kWh a month; it must be put back by solar the next day to be a real saving</span>
+          <span class="big mono">{thePlan.avgSavedKwh == null ? '—' : thePlan.avgSavedKwh.toFixed(1)}<small> kWh a night</small></span>
+          <span class="t-sub">{marginal !== null && thePlan.avgSavedKwh != null ? `≈ R${(thePlan.avgSavedKwh * marginal).toFixed(2)} per night at this month's block rate (R${marginal.toFixed(2)}/kWh incl. VAT); ` : ''}{thePlan.avgSavedKwh == null ? '—' : `≈ ${(thePlan.avgSavedKwh * 30).toFixed(0)}`} kWh a month; it must be put back by solar the next day to be a real saving</span>
         </div>
       </div>
 
@@ -165,7 +165,7 @@
         <ol>
           <li>In <b>System Mode → Time of Use</b>, set the SoC of the evening and night slots to <b>{thePlan.floor}%</b> and untick <b>Grid charge</b> for them, so the battery runs the home down to {thePlan.floor}% and the grid takes over below that.</li>
           <li>Leave grid charging on for a slot after sunrise if you want it to top up when solar is weak.</li>
-          <li>Start higher than this if outages are common at night: each extra hour of reserve adds about {capacity && avgNightLoad ? Math.round((avgNightLoad / 1000 / data.system.efficiency / capacity) * 100) : '–'}%.</li>
+          <li>Start higher than this if outages are common at night: each extra hour of reserve adds about {capacity && avgNightLoad ? Math.round((avgNightLoad / 1000 / data.system.efficiency / capacity) * 100) : '—'}%.</li>
           <li>Watch the planner over the next weeks: the green bars should stay under the red line most nights.</li>
         </ol>
         <p class="fine">Estimates from 30 s averages and the battery's whole-percent SoC; check the inverter's own battery settings (shutdown, low battery, restart) match the shutdown level above.</p>

@@ -17,10 +17,8 @@
 
   interface Props {
     view: View
-    /** shows a close button when given */
-    onclose?: () => void
   }
-  let { view = $bindable(), onclose }: Props = $props()
+  let { view = $bindable() }: Props = $props()
 
   const data = $derived(energyData.data)
   const loading = $derived(energyData.loading)
@@ -90,7 +88,6 @@
 <section class="energy panel" aria-labelledby="energy-h">
   <header>
     <h2 id="energy-h">Energy <span>{rangeText(energyData.range)}</span></h2>
-    {#if onclose}<button type="button" class="close" aria-label="Close energy panel" onclick={onclose}>×</button>{/if}
   </header>
 
   <DataStatus />
@@ -137,7 +134,7 @@
       {/each}
       <div class="total" style:--c="var(--text)">
         <span class="t-label">Self-sufficiency</span>
-        <span class="t-value mono"><b>{summary.selfSufficiency === null ? '–' : Math.round(summary.selfSufficiency * 100)}</b> %</span>
+        <span class="t-value mono"><b>{summary.selfSufficiency === null ? '—' : Math.round(summary.selfSufficiency * 100)}</b> %</span>
         <span class="t-sub">of home use not from the grid</span>
       </div>
       <div class="total" style:--c="var(--grid)">
@@ -194,27 +191,6 @@
     font-size: 0.875rem;
     font-weight: 600;
   }
-  .head-right {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-  }
-  .close {
-    font: inherit;
-    font-size: 1.25rem;
-    line-height: 1;
-    width: 32px;
-    height: 32px;
-    color: var(--muted);
-    background: none;
-    border: 1px solid var(--line);
-    border-radius: 8px;
-    cursor: pointer;
-  }
-  .close:hover {
-    color: var(--text);
-  }
-
 
   .chips {
     display: flex;

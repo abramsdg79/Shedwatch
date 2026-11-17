@@ -68,7 +68,7 @@
     !fl || fl.dir === 'idle' ? 'Idle' : fl.dir === 'in' ? inWord : outWord
 
   function split(w: number | undefined): [string, string] {
-    if (w === undefined) return ['–', '']
+    if (w === undefined) return ['—', '']
     const [num, unit] = power(w).split(' ')
     return [num, unit]
   }
@@ -145,8 +145,8 @@
     <span class="name">Solar</span>
     <span class="value mono">{pvN}<small>{pvU}</small></span>
     <span class="detail">
-      <span>PV1 <b class="mono">{reading ? power(reading.pv1_power_w) : '–'}</b></span>
-      <span>PV2 <b class="mono">{reading ? power(reading.pv2_power_w) : '–'}</b></span>
+      <span>PV1 <b class="mono">{reading ? power(reading.pv1_power_w) : '—'}</b></span>
+      <span>PV2 <b class="mono">{reading ? power(reading.pv2_power_w) : '—'}</b></span>
     </span>
   </div>
 
