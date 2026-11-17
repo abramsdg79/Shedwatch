@@ -125,7 +125,8 @@ pub fn daily_summary(
 ) -> (String, Value) {
     let outage_s: i64 = outages.iter().map(|o| (o.minutes * 60.0).round() as i64).sum();
     let saved = grid_cost.zip(without_cost).map(|(g, w)| w - g);
-    let text = if day.coverage <= 0.0 {
+    let no_data = day.coverage <= 0.0;
+    let text = if no_data {
         "No data recorded for this day.".to_string()
     } else {
         let t = &day.totals;
@@ -162,8 +163,8 @@ pub fn daily_summary(
             "home_kwh": day.totals.load,
             "import_kwh": day.totals.import,
             "export_kwh": day.totals.export,
-            "cost": grid_cost,
-            "saved": saved,
+            "cost": if no_data { None } else { grid_cost },
+            "saved": if no_data { None } else { saved },
             "soc_min": day.soc_min,
             "outages": outages.len(),
             "outage_s": outage_s,
@@ -406,6 +407,8 @@ mod tests {
         let (msg, data) = daily_summary(&day, Some(0.0), Some(0.0), &[], nov16());
         assert_eq!(msg, "☀️ Daily summary · Mon 16 Nov");
         assert_eq!(data["text"], "No data recorded for this day.");
+        assert_eq!(data["cost"], Value::Null);
+        assert_eq!(data["saved"], Value::Null);
     }
 
     #[test]

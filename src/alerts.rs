@@ -71,7 +71,7 @@ pub fn battery_params(
     estimate_kwh: Option<f64>,
 ) -> BatteryParams {
     BatteryParams {
-        capacity_kwh: sys.battery_kwh.or(estimate_kwh.filter(|k| *k > 0.0)),
+        capacity_kwh: sys.battery_kwh.or(estimate_kwh.filter(|k| *k >= 1.0)),
         floor: shutdown_soc_reg.filter(|v| *v <= MAX_SHUTDOWN_SOC).map_or(sys.shutdown_soc, |v| v as u8),
         efficiency: sys.efficiency,
     }
@@ -865,6 +865,8 @@ mod tests {
         sys.battery_kwh = Some(10.6);
         assert_eq!(battery_params(&sys, None, Some(9.5)).capacity_kwh, Some(10.6));
         assert_eq!(battery_params(&SystemConfig::default(), None, Some(0.0)).capacity_kwh, None);
+        assert_eq!(battery_params(&SystemConfig::default(), None, Some(0.04)).capacity_kwh, None);
+        assert_eq!(battery_params(&SystemConfig::default(), None, Some(1.0)).capacity_kwh, Some(1.0));
     }
 
     #[test]

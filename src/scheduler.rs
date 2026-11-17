@@ -40,9 +40,16 @@ fn analyse_recent(store: &Store, system: &SystemConfig, now_ms: i64) -> anyhow::
     Ok(analyse(&samples, &edges, system))
 }
 
-/// The capacity estimate in kWh; a non-positive estimate counts as unknown.
+/// Smallest believable battery capacity estimate (kWh); less counts as unknown.
+const MIN_ESTIMATE_KWH: f64 = 1.0;
+
+fn believable_kwh(k: f64) -> Option<f64> {
+    (k >= MIN_ESTIMATE_KWH).then_some(k)
+}
+
+/// The capacity estimate in kWh; below `MIN_ESTIMATE_KWH` counts as unknown.
 fn estimate_kwh(a: &Analysis) -> Option<f64> {
-    a.capacity_estimate.as_ref().map(|c| c.kwh).filter(|&k| k > 0.0)
+    a.capacity_estimate.as_ref().and_then(|c| believable_kwh(c.kwh))
 }
 
 /// SoC of the latest stored sample, if it is recent enough.
@@ -280,6 +287,13 @@ mod tests {
         store.insert_sample(&sample(now_s - 5 * 60, 60)).unwrap();
         store.insert_sample(&sample(now_s - 60, 55)).unwrap();
         assert_eq!(latest_soc(&store, now_s * 1000).unwrap(), Some(55));
+    }
+
+    #[test]
+    fn tiny_capacity_estimate_is_unknown() {
+        assert_eq!(believable_kwh(0.04), None);
+        assert_eq!(believable_kwh(0.0), None);
+        assert_eq!(believable_kwh(1.0), Some(1.0));
     }
 
     #[test]

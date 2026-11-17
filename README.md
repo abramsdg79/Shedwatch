@@ -1,6 +1,6 @@
 # Sunsynk Monitor
 
-A Rust service with a Svelte dashboard that polls a Sunsynk inverter over Modbus RTU (RS-485 via a Moxa UPort 1150), stores samples in SQLite, serves a web dashboard, and sends Discord alerts (grid loss, low SOC, faults, comms lost).
+A Rust service with a Svelte dashboard that polls a Sunsynk inverter over Modbus RTU (RS-485 via a Moxa UPort 1150), stores samples in SQLite, serves a web dashboard, and sends Discord alerts (grid loss, low SOC, faults, comms lost, backup runtime, daily summary).
 
 ## Prerequisites
 - Rust (rustup), Node 22 (via fnm), `build-essential`, `pkg-config`, `libudev-dev`, `dkms`.
@@ -51,6 +51,23 @@ Add a `[[tariff]]` section (there is a commented example at the end of `deploy/c
 
 ### Discord webhook
 Server Settings -> Integrations -> Webhooks -> New Webhook -> Copy Webhook URL. Uncomment and set `webhook_url` under `[discord]` (it is commented out in the example, so Discord is off until you do), or set the `SUNSYNK_DISCORD_WEBHOOK` environment variable instead (for example with `systemctl edit sunsynk-monitor`). The URL is a secret, hence the 0640 config.
+
+### Alerts
+Alerts go to the Discord webhook. Thresholds and times live under `[alerts]` in the config (all keys are in `deploy/config.example.toml`).
+
+- Grid lost / restored (debounced by `grid_debounce_s`), with the outage length on restore.
+- Battery SoC crossing each of `soc_thresholds`, and recovery above them (`soc_notify_recovery`, `soc_hysteresis`).
+- Inverter faults (`faults`).
+- Comms lost / restored when no reading arrives for `comms_lost_after_s`.
+- Backup runtime low: during an outage, once, when the estimated runtime drops below `outage_runtime_min` minutes (`outage_runtime`). Needs a known battery size (`battery_kwh`, or the estimate once there is enough history).
+- Evening backup check: at `evening_check_at`, if the battery could not carry a typical night to sunrise (`evening_check`).
+- Daily summary: at `daily_summary_at`, yesterday's solar, home and grid energy, cost and saving (with a `[[tariff]]`), lowest SoC and outages (`daily_summary`).
+
+To check that the webhook works, send one test message:
+```
+sudo sunsynk-monitor --config /etc/sunsynk-monitor/config.toml test-alert
+```
+(sudo because the config is `root:sunsynk` 0640.)
 
 ## Run
 ```
