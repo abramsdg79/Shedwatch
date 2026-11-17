@@ -1,5 +1,6 @@
 <script lang="ts">
   import NightPlanner from '../components/NightPlanner.svelte'
+  import OutageReport from '../components/OutageReport.svelte'
   import RangePicker from '../components/RangePicker.svelte'
   import RuntimeCard from '../components/RuntimeCard.svelte'
   import RuntimeTable from '../components/RuntimeTable.svelte'
@@ -36,6 +37,7 @@
   </div>
   <RangePicker />
   <NightPlanner />
+  <OutageReport />
 </main>
 
 <style>

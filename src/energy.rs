@@ -33,6 +33,8 @@ const CURVE_STEP_S: i64 = 900;
 const NOON_S: i64 = 12 * 3600;
 /// Home power above this share of the inverter rating counts as heavy.
 const HEAVY_SHARE: f64 = 0.8;
+/// Outage runs separated by less than this are one outage.
+const OUTAGE_MERGE_S: i64 = 120;
 
 fn kwh(w: f64) -> f64 {
     w * SLOT_S as f64 / 3_600_000.0
@@ -102,11 +104,31 @@ pub struct CapacityEstimate {
     pub from_drop_pct: f64,
 }
 
+/// A run of `grid_connected = false` samples (runs less than 2 min apart merged).
+#[derive(Serialize, Debug, Clone, PartialEq)]
+pub struct Outage {
+    /// Ts of the first disconnected sample less one slot (when it began).
+    pub start: i64,
+    /// Ts of the last disconnected sample.
+    pub end: i64,
+    pub minutes: f64,
+    /// SoC of the sample before the outage.
+    pub soc_start: Option<u8>,
+    pub soc_end: Option<u8>,
+    /// Battery discharge while disconnected.
+    pub kwh_from_battery: f64,
+    pub avg_load_w: f64,
+    /// False if it touches the range edge or a data gap, so its length is a
+    /// lower bound.
+    pub complete: bool,
+}
+
 #[derive(Serialize, Debug, Clone, PartialEq)]
 pub struct Analysis {
     pub days: Vec<Day>,
     pub nights: Vec<Night>,
     pub capacity_estimate: Option<CapacityEstimate>,
+    pub outages: Vec<Outage>,
     pub system: SystemConfig,
 }
 
@@ -129,6 +151,8 @@ pub fn analyse(samples: &[Sample], edges: &[i64], system: &SystemConfig) -> Anal
     let heavy_w = system.inverter_w * HEAVY_SHARE;
     let mut prev: Option<&Sample> = None;
     let mut outage_start_soc: Option<u8> = None;
+    // Index ranges (first, last) of in-range disconnected runs.
+    let mut down_runs: Vec<(usize, usize)> = Vec::new();
     let mut cap_drop = 0.0f64;
     let mut cap_kwh = 0.0f64;
     // Current discharge run: SoC at its start, energy so far, SoC now.
@@ -204,6 +228,10 @@ pub fn analyse(samples: &[Sample], edges: &[i64], system: &SystemConfig) -> Anal
             outage_start_soc = None;
         } else {
             d.outage_min += SLOT_S as f64 / 60.0;
+            match down_runs.last_mut() {
+                Some(r) if r.1 + 1 == idx => r.1 = idx,
+                _ => down_runs.push((idx, idx)),
+            }
             let start = *outage_start_soc.get_or_insert(prev.map_or(s.soc, |p| p.soc));
             d.outage_soc_drop = d.outage_soc_drop.max(start.saturating_sub(s.soc));
         }
@@ -235,7 +263,44 @@ pub fn analyse(samples: &[Sample], edges: &[i64], system: &SystemConfig) -> Anal
     let capacity_estimate = (cap_drop >= MIN_DROP_PCT)
         .then(|| CapacityEstimate { kwh: cap_kwh / cap_drop * 100.0, from_drop_pct: cap_drop });
 
-    Analysis { days, nights, capacity_estimate, system: system.clone() }
+    let outages = outages(samples, &down_runs, edges.last().copied().unwrap_or(0));
+
+    Analysis { days, nights, capacity_estimate, outages, system: system.clone() }
+}
+
+/// Merges disconnected runs less than `OUTAGE_MERGE_S` apart into outages.
+fn outages(samples: &[Sample], runs: &[(usize, usize)], range_end: i64) -> Vec<Outage> {
+    let mut merged: Vec<(usize, usize)> = Vec::new();
+    for &(a, b) in runs {
+        match merged.last_mut() {
+            Some(m) if samples[a].ts - SLOT_S - samples[m.1].ts < OUTAGE_MERGE_S => m.1 = b,
+            _ => merged.push((a, b)),
+        }
+    }
+    let close = |i: usize, j: usize| samples[j].ts - samples[i].ts <= 2 * SLOT_S;
+    merged
+        .into_iter()
+        .map(|(a, b)| {
+            let before = a.checked_sub(1).map(|i| &samples[i]);
+            let after = samples.get(b + 1).filter(|s| s.ts < range_end);
+            let complete = before.is_some_and(|p| p.grid_connected && close(a - 1, a))
+                && after.is_some_and(|_| close(b, b + 1))
+                && (a..b).all(|i| close(i, i + 1));
+            let down: Vec<&Sample> = samples[a..=b].iter().filter(|s| !s.grid_connected).collect();
+            let start = samples[a].ts - SLOT_S;
+            let end = samples[b].ts;
+            Outage {
+                start,
+                end,
+                minutes: (end - start) as f64 / 60.0,
+                soc_start: before.map(|p| p.soc),
+                soc_end: Some(samples[b].soc),
+                kwh_from_battery: down.iter().map(|s| kwh((s.battery_w as f64).max(0.0))).sum(),
+                avg_load_w: down.iter().map(|s| (s.load_w as f64).max(0.0)).sum::<f64>() / down.len() as f64,
+                complete,
+            }
+        })
+        .collect()
 }
 
 fn covers(s: &Sample) -> bool {
@@ -437,5 +502,77 @@ mod tests {
     fn no_capacity_estimate_from_a_small_drop() {
         let v: Vec<Sample> = (0..=24).map(|k| s(k * SLOT_S, 0.0, 1000.0, 0.0, 1000.0, (100 - k / 12) as u8)).collect();
         assert!(analyse(&v, &[0, DAY], &sys()).capacity_estimate.is_none());
+    }
+
+    /// Samples `k * SLOT_S` for k in `ks`, disconnected where `down(k)`.
+    fn grid(ks: std::ops::Range<i64>, down: impl Fn(i64) -> bool) -> Vec<Sample> {
+        ks.map(|k| {
+            let mut x = s(k * SLOT_S, 0.0, 500.0, 0.0, 500.0, 90);
+            x.grid_connected = !down(k);
+            x
+        })
+        .collect()
+    }
+
+    #[test]
+    fn outage_spanning_midnight_is_one() {
+        let mut v = days(2, |ts| s(ts, 0.0, 500.0, 0.0, 0.0, 90));
+        for x in &mut v {
+            if (DAY - 1800..DAY + 1800).contains(&x.ts) {
+                x.grid_connected = false;
+            }
+        }
+        let a = analyse(&v, &[0, DAY, 2 * DAY], &sys());
+        assert_eq!(a.outages.len(), 1);
+        let o = &a.outages[0];
+        assert!((o.minutes - 60.0).abs() < 1.0, "{}", o.minutes);
+        assert_eq!((o.start, o.end), (DAY - 1800 - SLOT_S, DAY + 1800 - SLOT_S));
+        assert!(o.complete);
+    }
+
+    #[test]
+    fn outage_merges_short_reconnects() {
+        // down 10..20, up 20..23 (90 s between the runs), down 23..30
+        let v = grid(0..100, |k| (10..20).contains(&k) || (23..30).contains(&k));
+        let a = analyse(&v, &[0, DAY], &sys());
+        assert_eq!(a.outages.len(), 1);
+        assert!(a.outages[0].complete);
+        // up for 3 min between the runs
+        let v = grid(0..100, |k| (10..20).contains(&k) || (26..30).contains(&k));
+        assert_eq!(analyse(&v, &[0, DAY], &sys()).outages.len(), 2);
+    }
+
+    #[test]
+    fn outage_at_range_edge_or_gap_incomplete() {
+        // still down at the last sample
+        let v = grid(0..100, |k| k >= 90);
+        let a = analyse(&v, &[0, DAY], &sys());
+        assert_eq!(a.outages.len(), 1);
+        assert!(!a.outages[0].complete);
+        // a 5 min hole in the data inside the outage
+        let v: Vec<Sample> = grid(0..100, |k| (10..30).contains(&k)).into_iter().filter(|x| !(15 * SLOT_S..25 * SLOT_S).contains(&x.ts)).collect();
+        let a = analyse(&v, &[0, DAY], &sys());
+        assert_eq!(a.outages.len(), 1);
+        assert!(!a.outages[0].complete);
+        // already down at the start of the range
+        let v = grid(0..100, |k| k < 10);
+        assert!(!analyse(&v, &[0, DAY], &sys()).outages[0].complete);
+    }
+
+    #[test]
+    fn outage_energy_and_soc() {
+        let mut v = vec![s(0, 0.0, 800.0, 800.0, 0.0, 95)];
+        for k in 1..=120 {
+            let mut x = s(k * SLOT_S, 0.0, 1000.0, 0.0, 1000.0, (95 - k / 12) as u8);
+            x.grid_connected = false;
+            v.push(x);
+        }
+        v.push(s(121 * SLOT_S, 0.0, 800.0, 800.0, 0.0, 85));
+        let o = &analyse(&v, &[0, DAY], &sys()).outages[0];
+        assert!((o.kwh_from_battery - 1.0).abs() < 1e-6, "{}", o.kwh_from_battery);
+        assert_eq!((o.soc_start, o.soc_end), (Some(95), Some(85)));
+        assert!((o.avg_load_w - 1000.0).abs() < 1e-6);
+        assert!((o.minutes - 60.0).abs() < 1e-6);
+        assert!(o.complete);
     }
 }

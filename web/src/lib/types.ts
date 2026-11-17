@@ -135,6 +135,22 @@ export interface EnergyNight {
   curve: [number, number][]
 }
 
+/** A grid outage in the range (runs < 2 min apart merged). */
+export interface EnergyOutage {
+  /** unix s: first disconnected sample less one 30 s slot */
+  start: number
+  /** unix s: last disconnected sample */
+  end: number
+  minutes: number
+  soc_start: number | null
+  soc_end: number | null
+  /** battery discharge while the grid was down */
+  kwh_from_battery: number
+  avg_load_w: number
+  /** false if it touches the range edge or a data gap (a lower bound) */
+  complete: boolean
+}
+
 export interface SystemSpec {
   inverter_w: number
   battery_kwh: number | null
@@ -147,6 +163,7 @@ export interface EnergyAnalysis {
   days: EnergyDay[]
   nights: EnergyNight[]
   capacity_estimate: { kwh: number; from_drop_pct: number } | null
+  outages: EnergyOutage[]
   system: SystemSpec
 }
 
