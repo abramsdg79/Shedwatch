@@ -1,0 +1,270 @@
+//! Runs the scheduled alerts: once a minute it checks whether a report is
+//! due and, if so, analyses recent stored data and stores and sends the event.
+//! It also keeps the battery capacity estimate up to date for the alert task.
+
+use std::time::Duration;
+
+use chrono::{Local, NaiveDate, NaiveTime, TimeZone};
+use tokio::sync::watch;
+
+use crate::alerts::battery_params;
+use crate::clock::now_ms;
+use crate::config::{Config, SystemConfig, parse_hhmm};
+use crate::discord::DiscordHandle;
+use crate::energy::{Analysis, analyse};
+use crate::event::{Event, EventKind};
+use crate::poller::SettingsSnapshot;
+use crate::reports::{due, evening_check, local_midnights};
+use crate::store::Store;
+
+const WAKE: Duration = Duration::from_secs(60);
+/// Days of history analysed for the typical night and the capacity estimate.
+const ANALYSIS_DAYS: usize = 8;
+/// The latest stored sample must be this recent to give the SoC.
+const MAX_SAMPLE_AGE_S: i64 = 10 * 60;
+/// One stored slot (s); the analysis takes one sample before the first edge.
+const SLOT_S: i64 = 30;
+
+/// Analyses the last `ANALYSIS_DAYS` local days up to `now_ms`.
+fn analyse_recent(store: &Store, system: &SystemConfig, now_ms: i64) -> anyhow::Result<Analysis> {
+    let today = Local
+        .timestamp_millis_opt(now_ms)
+        .single()
+        .ok_or_else(|| anyhow::anyhow!("invalid time {now_ms}"))?
+        .date_naive();
+    let first = today - chrono::Days::new(ANALYSIS_DAYS as u64 - 1);
+    let edges = local_midnights(first, ANALYSIS_DAYS);
+    let samples = store.history(edges[0] - SLOT_S, edges[ANALYSIS_DAYS] - 1, usize::MAX)?;
+    Ok(analyse(&samples, &edges, system))
+}
+
+/// SoC of the latest stored sample, if it is recent enough.
+fn latest_soc(store: &Store, now_ms: i64) -> anyhow::Result<Option<u8>> {
+    let now_s = now_ms.div_euclid(1000);
+    Ok(store.history(now_s - MAX_SAMPLE_AGE_S, now_s, usize::MAX)?.last().map(|s| s.soc))
+}
+
+/// Outcome of one evening run.
+#[derive(Debug, Default)]
+struct Evening {
+    capacity_estimate: Option<f64>,
+    event: Option<Event>,
+    /// Why no event was produced, for the log.
+    note: Option<String>,
+}
+
+/// The evening analysis and backup check, without I/O beyond the store.
+fn evening(
+    store: &Store,
+    system: &SystemConfig,
+    shutdown_soc_reg: Option<u16>,
+    check: bool,
+    now_ms: i64,
+) -> anyhow::Result<Evening> {
+    let a = analyse_recent(store, system, now_ms)?;
+    let est = a.capacity_estimate.as_ref().map(|c| c.kwh);
+    let mut out = Evening { capacity_estimate: est, ..Default::default() };
+    if !check {
+        return Ok(out);
+    }
+    let p = battery_params(system, shutdown_soc_reg, est);
+    let Some(capacity) = p.capacity_kwh else {
+        out.note = Some("battery capacity unknown; staying silent".into());
+        return Ok(out);
+    };
+    let Some(soc) = latest_soc(store, now_ms)? else {
+        out.note = Some("no sample in the last 10 min; skipped".into());
+        return Ok(out);
+    };
+    match evening_check(soc, p.floor, capacity, p.efficiency, &a.nights, now_ms) {
+        Some((message, data)) => {
+            out.event = Some(Event { id: None, ts_ms: now_ms, kind: EventKind::BackupShort, message, data });
+        }
+        None => {
+            let usable = a.nights.iter().filter(|n| n.coverage >= 0.8).count();
+            out.note = Some(if usable == 0 {
+                "no usable nights in the last week; silent".into()
+            } else {
+                format!("battery at {soc}% reaches sunrise ({usable} nights); silent")
+            });
+        }
+    }
+    Ok(out)
+}
+
+fn local_day(ts_ms: i64) -> Option<NaiveDate> {
+    Local.timestamp_millis_opt(ts_ms).single().map(|d| d.date_naive())
+}
+
+async fn blocking<T: Send + 'static>(
+    what: &str,
+    f: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
+) -> Option<T> {
+    match tokio::task::spawn_blocking(f).await {
+        Ok(Ok(v)) => Some(v),
+        Ok(Err(e)) => {
+            tracing::error!("scheduler: {what} failed: {e:#}");
+            None
+        }
+        Err(e) => {
+            tracing::error!("scheduler: {what} task failed: {e}");
+            None
+        }
+    }
+}
+
+pub async fn run(
+    store: Store,
+    discord: DiscordHandle,
+    settings: watch::Receiver<Option<SettingsSnapshot>>,
+    cfg: Config,
+    est_tx: watch::Sender<Option<f64>>,
+    mut stop: watch::Receiver<bool>,
+) {
+    let system = cfg.system.clone();
+    // Validated at load; the fallback only covers configs built in code.
+    let evening_at = parse_hhmm(&cfg.alerts.evening_check_at).unwrap_or(NaiveTime::from_hms_opt(21, 0, 0).unwrap());
+    let send_est = |est: Option<f64>| {
+        est_tx.send_if_modified(|cur| {
+            let changed = *cur != est;
+            *cur = est;
+            changed
+        });
+    };
+
+    let st = store.clone();
+    let mut last_evening: Option<NaiveDate> =
+        blocking("reading last backup check", move || st.last_event_ms(EventKind::BackupShort))
+            .await
+            .flatten()
+            .and_then(local_day);
+
+    // The capacity estimate once at start.
+    let (st, sys) = (store.clone(), system.clone());
+    if let Some(a) = blocking("start-up analysis", move || analyse_recent(&st, &sys, now_ms())).await {
+        let est = a.capacity_estimate.map(|c| c.kwh);
+        tracing::info!("scheduler: capacity estimate {}", est.map_or("unknown".into(), |k| format!("{k:.1} kWh")));
+        send_est(est);
+    }
+
+    let mut tick = tokio::time::interval(WAKE);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            _ = tick.tick() => {}
+            _ = stop.changed() => break,
+        }
+        let now = now_ms();
+        let Some(local_now) = Local.timestamp_millis_opt(now).single() else { continue };
+        let local_now = local_now.naive_local();
+        if due(local_now, evening_at, last_evening) {
+            let reg = settings.borrow().as_ref().map(|s| s.settings.battery_shutdown_soc);
+            let (st, sys, check) = (store.clone(), system.clone(), cfg.alerts.evening_check);
+            let Some(ev) = blocking("evening check", move || evening(&st, &sys, reg, check, now)).await else {
+                continue; // retried next minute while still due
+            };
+            last_evening = Some(local_now.date());
+            send_est(ev.capacity_estimate);
+            if let Some(event) = ev.event {
+                tracing::info!("scheduler: evening check: {}", event.data["text"].as_str().unwrap_or(""));
+                let (st, e) = (store.clone(), event.clone());
+                blocking("storing backup check event", move || st.insert_event(&e)).await;
+                discord.notify(event);
+            } else if check {
+                tracing::info!("scheduler: evening check: {}", ev.note.as_deref().unwrap_or("silent"));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::aggregate::Sample;
+
+    fn sample(ts: i64, soc: u8) -> Sample {
+        Sample {
+            ts,
+            n: 1,
+            pv1_w: 0.0,
+            pv2_w: 0.0,
+            pv_w: 0.0,
+            load_w: 500.0,
+            grid_w: 0.0,
+            battery_w: 500.0,
+            inverter_w: 500.0,
+            soc,
+            battery_v: 52.0,
+            battery_temp_c: 25.0,
+            grid_v: 230.0,
+            grid_hz: 50.0,
+            grid_connected: true,
+            inverter_state: 2,
+            dc_temp_c: 40.0,
+            radiator_temp_c: 35.0,
+            fault_bits: 0,
+            day_pv_kwh: 0.0,
+            day_load_kwh: 0.0,
+            day_grid_import_kwh: 0.0,
+            day_grid_export_kwh: 0.0,
+            day_battery_charge_kwh: 0.0,
+            day_battery_discharge_kwh: 0.0,
+            grid_v_min: None,
+            grid_v_max: None,
+            grid_hz_min: None,
+            grid_hz_max: None,
+        }
+    }
+
+    fn tmp() -> (tempfile::TempDir, Store) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("db.sqlite")).unwrap();
+        (dir, store)
+    }
+
+    #[test]
+    fn latest_soc_needs_a_recent_sample() {
+        let (_d, store) = tmp();
+        let now_s = 1_000_000;
+        assert_eq!(latest_soc(&store, now_s * 1000).unwrap(), None);
+        store.insert_sample(&sample(now_s - 11 * 60, 70)).unwrap();
+        assert_eq!(latest_soc(&store, now_s * 1000).unwrap(), None);
+        store.insert_sample(&sample(now_s - 5 * 60, 60)).unwrap();
+        store.insert_sample(&sample(now_s - 60, 55)).unwrap();
+        assert_eq!(latest_soc(&store, now_s * 1000).unwrap(), Some(55));
+    }
+
+    #[test]
+    fn evening_without_history_is_silent() {
+        let (_d, store) = tmp();
+        let sys = SystemConfig { battery_kwh: Some(11.0), ..SystemConfig::default() };
+        let now = now_ms();
+        store.insert_sample(&sample(now / 1000 - 30, 40)).unwrap();
+        let ev = evening(&store, &sys, Some(20), true, now).unwrap();
+        assert!(ev.event.is_none());
+        assert_eq!(ev.capacity_estimate, None);
+        assert!(ev.note.unwrap().contains("no usable nights"));
+        // Unknown capacity is reported, not guessed.
+        let ev = evening(&store, &SystemConfig::default(), None, true, now).unwrap();
+        assert!(ev.note.unwrap().contains("capacity unknown"));
+    }
+
+    #[tokio::test]
+    async fn run_sends_estimate_at_start_and_stops() {
+        let (_d, store) = tmp();
+        let (est_tx, est_rx) = watch::channel(Some(1.0));
+        let (_set_tx, set_rx) = watch::channel(None);
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let discord = crate::discord::DiscordNotifier::spawn(None);
+        let task = tokio::spawn(run(store, discord, set_rx, Config::default(), est_tx, stop_rx));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while est_rx.borrow().is_some() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("start-up estimate (none: empty store) sent");
+        let _ = stop_tx.send(true);
+        tokio::time::timeout(Duration::from_secs(5), task).await.unwrap().unwrap();
+    }
+}

@@ -28,6 +28,10 @@ faults = true
 comms_lost_after_s = 60
 outage_runtime = true     # during an outage, alert once when the battery runtime drops low
 outage_runtime_min = 60   # ...below this many minutes (1-600)
+evening_check = true      # each evening, alert if the battery could not carry a typical night to sunrise
+evening_check_at = "21:00"  # local time (HH:MM)
+daily_summary = true      # each morning, a summary of yesterday
+daily_summary_at = "07:00"  # local time (HH:MM)
 
 # The installed hardware, for the Energy panel (click a Today tile).
 [system]

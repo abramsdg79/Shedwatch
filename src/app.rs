@@ -11,7 +11,7 @@ use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
 use crate::aggregate::{Aggregator, Sample};
-use crate::alerts::{AlertEngine, BatteryParams};
+use crate::alerts::{AlertEngine, BatteryParams, battery_params};
 use crate::clock::now_ms;
 use crate::config::{Config, SystemConfig};
 use crate::discord::{DiscordHandle, DiscordNotifier};
@@ -39,9 +39,7 @@ pub struct RunningApp {
     aggregator: JoinHandle<()>,
     alerts: JoinHandle<()>,
     settings_log: JoinHandle<()>,
-    /// Sender for the battery capacity estimate (kWh). Kept alive here so the
-    /// alert task's receiver stays open; nothing sends on it yet.
-    _capacity_est: watch::Sender<Option<f64>>,
+    scheduler: JoinHandle<()>,
 }
 
 impl RunningApp {
@@ -50,7 +48,7 @@ impl RunningApp {
     }
 
     /// Resolves with a description when a core task (poller, aggregator,
-    /// alerts or settings log) ends or panics while the app is not shutting down.
+    /// alerts, settings log or scheduler) ends or panics while the app is not shutting down.
     async fn failed(&mut self) -> String {
         match self.failures.recv().await {
             Some(msg) => msg,
@@ -59,7 +57,7 @@ impl RunningApp {
     }
 
     /// Stops everything: poller aborted, HTTP drained (bounded), aggregator
-    /// flushed and stored, alert task finished. Task panics are logged.
+    /// flushed and stored, alert and scheduler tasks finished. Task panics are logged.
     pub async fn shutdown(self) {
         self.stopping.store(true, Ordering::SeqCst);
         self.poller_abort.abort();
@@ -77,6 +75,7 @@ impl RunningApp {
         let _ = self.aggregator.await;
         let _ = self.alerts.await;
         let _ = self.settings_log.await;
+        let _ = self.scheduler.await;
         tracing::info!("shutdown complete");
     }
 }
@@ -161,17 +160,6 @@ async fn aggregator_task(
     }
     if let Some(s) = agg.flush() {
         store_sample(&store, s).await;
-    }
-}
-
-/// Battery parameters for the outage runtime estimate. Capacity: config
-/// `battery_kwh`, else the estimate. Floor: inverter register 217 from the
-/// latest settings, else config `shutdown_soc`.
-fn battery_params(sys: &SystemConfig, shutdown_soc_reg: Option<u16>, estimate_kwh: Option<f64>) -> BatteryParams {
-    BatteryParams {
-        capacity_kwh: sys.battery_kwh.or(estimate_kwh.filter(|k| *k > 0.0)),
-        floor: shutdown_soc_reg.map_or(sys.shutdown_soc, |v| v.min(100) as u8),
-        efficiency: sys.efficiency,
     }
 }
 
@@ -287,8 +275,16 @@ pub async fn start(cfg: Config) -> anyhow::Result<RunningApp> {
         store.clone(),
         stop_rx.clone(),
     ));
-    // Task 3's scheduler will send the capacity estimate; until then nothing does.
+    // The scheduler sends the capacity estimate; the alert task uses it.
     let (capacity_est, capacity_est_rx) = watch::channel::<Option<f64>>(None);
+    let scheduler = tokio::spawn(crate::scheduler::run(
+        store.clone(),
+        discord.clone(),
+        hub.settings.clone(),
+        cfg.clone(),
+        capacity_est,
+        stop_rx.clone(),
+    ));
     let alerts = tokio::spawn(alert_task(
         alert_rx,
         stop_rx,
@@ -308,11 +304,12 @@ pub async fn start(cfg: Config) -> anyhow::Result<RunningApp> {
         now_ms,
     ));
     let poller_abort = poller.abort_handle();
-    let (aggregator, alerts, poller, settings_log) = (
+    let (aggregator, alerts, poller, settings_log, scheduler) = (
         sup("aggregator", aggregator),
         sup("alerts", alerts),
         sup("poller", poller),
         sup("settings_log", settings_log),
+        sup("scheduler", scheduler),
     );
 
     let app = router(AppState { hub_tx: hub.tx, latest: hub.latest, settings: hub.settings, store, system: cfg.system.clone(), tariffs: cfg.tariff.clone() });
@@ -339,7 +336,7 @@ pub async fn start(cfg: Config) -> anyhow::Result<RunningApp> {
         aggregator,
         alerts,
         settings_log,
-        _capacity_est: capacity_est,
+        scheduler,
     })
 }
 
@@ -373,18 +370,6 @@ mod tests {
         cfg.storage.path = dir.join("t.db");
         cfg.http.bind = "127.0.0.1:0".into();
         cfg
-    }
-
-    #[test]
-    fn battery_params_prefer_config_and_register() {
-        let mut sys = SystemConfig::default();
-        let p = battery_params(&sys, None, None);
-        assert_eq!((p.capacity_kwh, p.floor, p.efficiency), (None, 20, 0.92));
-        let p = battery_params(&sys, Some(15), Some(9.5));
-        assert_eq!((p.capacity_kwh, p.floor), (Some(9.5), 15));
-        sys.battery_kwh = Some(10.6);
-        assert_eq!(battery_params(&sys, None, Some(9.5)).capacity_kwh, Some(10.6));
-        assert_eq!(battery_params(&SystemConfig::default(), None, Some(0.0)).capacity_kwh, None);
     }
 
     #[tokio::test]

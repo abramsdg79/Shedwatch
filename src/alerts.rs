@@ -52,6 +52,25 @@ pub struct BatteryParams {
     pub efficiency: f64,
 }
 
+/// Highest plausible battery shutdown SoC (%) from register 217; above this
+/// the value is treated as unknown (same bound as `[system] shutdown_soc`).
+const MAX_SHUTDOWN_SOC: u16 = 90;
+
+/// Battery parameters for runtime estimates. Capacity: config `battery_kwh`,
+/// else the estimate from stored data. Floor: inverter register 217 from the
+/// latest settings (if plausible), else config `shutdown_soc`.
+pub fn battery_params(
+    sys: &crate::config::SystemConfig,
+    shutdown_soc_reg: Option<u16>,
+    estimate_kwh: Option<f64>,
+) -> BatteryParams {
+    BatteryParams {
+        capacity_kwh: sys.battery_kwh.or(estimate_kwh.filter(|k| *k > 0.0)),
+        floor: shutdown_soc_reg.filter(|v| *v <= MAX_SHUTDOWN_SOC).map_or(sys.shutdown_soc, |v| v as u8),
+        efficiency: sys.efficiency,
+    }
+}
+
 /// A state change seen but not yet confirmed.
 struct Pending<T> {
     value: T,
@@ -821,6 +840,30 @@ mod tests {
         let mut t = tick(t_s, grid, soc, 0);
         t.reading.as_mut().unwrap().battery_power_w = battery_w;
         t
+    }
+
+    #[test]
+    fn battery_params_prefer_config_and_register() {
+        use crate::config::SystemConfig;
+        let mut sys = SystemConfig::default();
+        let p = battery_params(&sys, None, None);
+        assert_eq!((p.capacity_kwh, p.floor, p.efficiency), (None, 20, 0.92));
+        let p = battery_params(&sys, Some(15), Some(9.5));
+        assert_eq!((p.capacity_kwh, p.floor), (Some(9.5), 15));
+        sys.battery_kwh = Some(10.6);
+        assert_eq!(battery_params(&sys, None, Some(9.5)).capacity_kwh, Some(10.6));
+        assert_eq!(battery_params(&SystemConfig::default(), None, Some(0.0)).capacity_kwh, None);
+    }
+
+    #[test]
+    fn battery_params_ignore_implausible_register() {
+        use crate::config::SystemConfig;
+        let sys = SystemConfig { shutdown_soc: 25, ..SystemConfig::default() };
+        assert_eq!(battery_params(&sys, Some(90), None).floor, 90);
+        assert_eq!(battery_params(&sys, Some(91), None).floor, 25);
+        assert_eq!(battery_params(&sys, Some(100), None).floor, 25);
+        assert_eq!(battery_params(&sys, Some(0xFFFF), None).floor, 25);
+        assert_eq!(battery_params(&sys, Some(0), None).floor, 0);
     }
 
     fn batt(capacity_kwh: Option<f64>) -> BatteryParams {

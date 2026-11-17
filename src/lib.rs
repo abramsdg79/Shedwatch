@@ -11,6 +11,8 @@ pub mod reading;
 pub mod settings;
 pub mod settings_log;
 pub mod registers;
+pub mod reports;
+pub mod scheduler;
 pub mod source;
 pub mod store;
 pub mod web;

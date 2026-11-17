@@ -427,6 +427,22 @@ impl Store {
         Ok(ts)
     }
 
+    /// Timestamp (ms) of the latest stored event of `kind`, if any.
+    pub fn last_event_ms(&self, kind: EventKind) -> anyhow::Result<Option<i64>> {
+        let kind = serde_json::to_value(kind)?
+            .as_str()
+            .ok_or_else(|| anyhow!("event kind did not serialize to a string"))?
+            .to_owned();
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow!("store lock poisoned"))?;
+        let ts = conn.query_row("SELECT MAX(ts_ms) FROM events WHERE kind = ?1", params![kind], |r| {
+            r.get::<_, Option<i64>>(0)
+        })?;
+        Ok(ts)
+    }
+
     pub fn events(&self, from_ms: i64, to_ms: i64) -> anyhow::Result<Vec<Event>> {
         let conn = self
             .conn
@@ -511,6 +527,20 @@ mod tests {
         let s = sample(30);
         store.insert_sample(&s).unwrap();
         assert_eq!(store.history(0, 60, 500).unwrap(), vec![s]);
+    }
+
+    #[test]
+    fn last_event_ms_per_kind() {
+        let (_d, store) = open_tmp();
+        assert_eq!(store.last_event_ms(EventKind::BackupShort).unwrap(), None);
+        let ev = |ts_ms, kind| Event { id: None, ts_ms, kind, message: "m".into(), data: json!({}) };
+        store.insert_event(&ev(5_000, EventKind::BackupShort)).unwrap();
+        store.insert_event(&ev(9_000, EventKind::BackupShort)).unwrap();
+        store.insert_event(&ev(7_000, EventKind::BackupShort)).unwrap();
+        store.insert_event(&ev(12_000, EventKind::DailySummary)).unwrap();
+        assert_eq!(store.last_event_ms(EventKind::BackupShort).unwrap(), Some(9_000));
+        assert_eq!(store.last_event_ms(EventKind::DailySummary).unwrap(), Some(12_000));
+        assert_eq!(store.last_event_ms(EventKind::GridLost).unwrap(), None);
     }
 
     #[test]

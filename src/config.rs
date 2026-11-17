@@ -1,5 +1,5 @@
 use anyhow::Context;
-use chrono::NaiveDate;
+use chrono::{NaiveDate, NaiveTime};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 
@@ -89,6 +89,19 @@ pub struct AlertsConfig {
     pub outage_runtime: bool,
     /// Runtime (minutes) below which the outage alert fires (1..=600).
     pub outage_runtime_min: u32,
+    /// Each evening, alert if the battery could not carry a typical night to sunrise.
+    pub evening_check: bool,
+    /// Local time ("HH:MM") of the evening check.
+    pub evening_check_at: String,
+    /// Each morning, send a summary of yesterday.
+    pub daily_summary: bool,
+    /// Local time ("HH:MM") of the daily summary.
+    pub daily_summary_at: String,
+}
+
+/// Parses a local wall-clock time "HH:MM" (24 h).
+pub fn parse_hhmm(s: &str) -> Option<NaiveTime> {
+    NaiveTime::parse_from_str(s, "%H:%M").ok()
 }
 
 impl Default for AlertsConfig {
@@ -102,6 +115,10 @@ impl Default for AlertsConfig {
             comms_lost_after_s: 60,
             outage_runtime: true,
             outage_runtime_min: 60,
+            evening_check: true,
+            evening_check_at: "21:00".into(),
+            daily_summary: true,
+            daily_summary_at: "07:00".into(),
         }
     }
 }
@@ -233,6 +250,15 @@ impl Config {
             "invalid config: alerts.outage_runtime_min must be in 1..=600 (got {})",
             cfg.alerts.outage_runtime_min
         );
+        for (key, value) in [
+            ("evening_check_at", &cfg.alerts.evening_check_at),
+            ("daily_summary_at", &cfg.alerts.daily_summary_at),
+        ] {
+            anyhow::ensure!(
+                parse_hhmm(value).is_some(),
+                "invalid config: alerts.{key} must be a local time \"HH:MM\" (got \"{value}\")"
+            );
+        }
         let sys = &cfg.system;
         anyhow::ensure!(sys.inverter_w > 0.0, "invalid config: system.inverter_w must be > 0");
         anyhow::ensure!(
@@ -325,6 +351,24 @@ mod tests {
         let e = format!("{:#}", load_str("[alerts]\noutage_runtime_min = 0").unwrap_err());
         assert!(e.contains("alerts.outage_runtime_min"), "{e}");
         assert!(load_str("[alerts]\noutage_runtime_min = 601").is_err());
+    }
+
+    #[test]
+    fn scheduled_alert_defaults_and_validation() {
+        let c: Config = toml::from_str("").unwrap();
+        assert!(c.alerts.evening_check && c.alerts.daily_summary);
+        assert_eq!((c.alerts.evening_check_at.as_str(), c.alerts.daily_summary_at.as_str()), ("21:00", "07:00"));
+        let c = load_str("[alerts]\nevening_check = false\nevening_check_at = \"20:30\"\ndaily_summary_at = \"06:05\"").unwrap();
+        assert!(!c.alerts.evening_check);
+        assert_eq!((c.alerts.evening_check_at.as_str(), c.alerts.daily_summary_at.as_str()), ("20:30", "06:05"));
+        for bad in ["24:00", "9pm", "", "21:60", "21:00:00"] {
+            let e = format!("{:#}", load_str(&format!("[alerts]\nevening_check_at = \"{bad}\"")).unwrap_err());
+            assert!(e.contains("alerts.evening_check_at"), "{bad}: {e}");
+        }
+        let e = format!("{:#}", load_str("[alerts]\ndaily_summary_at = \"7\"").unwrap_err());
+        assert!(e.contains("alerts.daily_summary_at"), "{e}");
+        assert_eq!(parse_hhmm("05:20"), NaiveTime::from_hms_opt(5, 20, 0));
+        assert_eq!(parse_hhmm("5:20"), NaiveTime::from_hms_opt(5, 20, 0));
     }
 
     const TARIFF: &str = "[[tariff]]\nfrom = \"2026-07-01\"\nvat = 0.15\nfixed_monthly = 210.0\n\
