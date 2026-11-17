@@ -14,7 +14,8 @@ const SCHEMA_VERSION: i64 = 2;
 /// Grid voltage below this is a sag, above `SWELL_V` a swell (230 V ± 10%, NRS 048).
 pub const SAG_V: f32 = 207.0;
 pub const SWELL_V: f32 = 253.0;
-/// Sags and swells returned per range, the most recent first kept.
+/// Sags and swells listed per range (the most recent kept); one more is
+/// returned so the UI can tell "exactly 200" from "more than 200".
 const MAX_EVENTS: usize = 200;
 
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize)]
@@ -33,12 +34,20 @@ pub struct Health {
     /// Grid-connected samples only.
     pub grid_v: Option<MinMax>,
     pub grid_hz: Option<MinMax>,
-    /// (sample ts, grid_v_min) for samples dipping below `SAG_V`, oldest first.
+    /// (sample ts, grid_v_min) for samples dipping below `SAG_V`, oldest
+    /// first: the most recent 201 at most (201 means more than 200).
     pub sags: Vec<(i64, f32)>,
-    /// (sample ts, grid_v_max) for samples rising above `SWELL_V`, oldest first.
+    /// (sample ts, grid_v_max) for samples rising above `SWELL_V`, as `sags`.
     pub swells: Vec<(i64, f32)>,
     /// Every fault bit seen in the range.
     pub fault_bits: u64,
+    /// Grid-connected samples in the range.
+    pub connected_samples: i64,
+    /// Of those, samples with grid extremes (stored after migration 2); sags
+    /// and swells can only be seen in these.
+    pub extremes_samples: i64,
+    /// The first sample in the range with grid extremes.
+    pub extremes_since: Option<i64>,
 }
 
 #[derive(Clone)]
@@ -295,7 +304,10 @@ impl Store {
              MIN(CASE WHEN grid_connected = 1 THEN COALESCE(grid_v_min, grid_v) END), \
              MAX(CASE WHEN grid_connected = 1 THEN COALESCE(grid_v_max, grid_v) END), \
              MIN(CASE WHEN grid_connected = 1 THEN COALESCE(grid_hz_min, grid_hz) END), \
-             MAX(CASE WHEN grid_connected = 1 THEN COALESCE(grid_hz_max, grid_hz) END) \
+             MAX(CASE WHEN grid_connected = 1 THEN COALESCE(grid_hz_max, grid_hz) END), \
+             COALESCE(SUM(grid_connected = 1), 0), \
+             COUNT(CASE WHEN grid_connected = 1 THEN grid_v_min END), \
+             MIN(CASE WHEN grid_v_min IS NOT NULL THEN ts END) \
              FROM samples WHERE ts >= ?1 AND ts <= ?2",
             params![from, to],
             |r| {
@@ -306,6 +318,9 @@ impl Store {
                     radiator_temp_c: mm(r, 6)?,
                     grid_v: mm(r, 8)?,
                     grid_hz: mm(r, 10)?,
+                    connected_samples: r.get(12)?,
+                    extremes_samples: r.get(13)?,
+                    extremes_since: r.get(14)?,
                     ..Health::default()
                 })
             },
@@ -316,7 +331,7 @@ impl Store {
                  ORDER BY ts DESC LIMIT ?3"
             ))?;
             let mut v = stmt
-                .query_map(params![from, to, MAX_EVENTS as i64], |r| {
+                .query_map(params![from, to, MAX_EVENTS as i64 + 1], |r| {
                     Ok((r.get::<_, i64>(0)?, r.get::<_, f64>(1)? as f32))
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -774,17 +789,34 @@ mod tests {
         assert!((hz.min - 49.9).abs() < 1e-4 && (hz.max - 50.2).abs() < 1e-4, "{hz:?}");
         assert_eq!(h.fault_bits, 5);
         assert_eq!(h.dc_temp_c, Some(MinMax { min: 40.0, max: 40.0 }));
+        // rows 30 and 60 have extremes; 90 (old) and 120 (off grid) don't
+        assert_eq!((h.extremes_samples, h.connected_samples, h.extremes_since), (2, 3, Some(30)));
     }
 
     #[test]
-    fn store_health_keeps_the_latest_200_sags() {
+    fn store_health_old_rows_have_no_extremes() {
+        let (_d, store) = open_tmp();
+        for ts in [30, 60] {
+            store
+                .insert_sample(&Sample { grid_v_min: None, grid_v_max: None, grid_hz_min: None, grid_hz_max: None, ..sample(ts) })
+                .unwrap();
+        }
+        let h = store.health(0, 100).unwrap();
+        assert_eq!((h.extremes_samples, h.connected_samples, h.extremes_since), (0, 2, None));
+        assert!(h.sags.is_empty() && h.swells.is_empty());
+        assert!(h.grid_v.is_some(), "falls back to grid_v");
+    }
+
+    #[test]
+    fn store_health_returns_one_past_200_sags() {
         let (_d, store) = open_tmp();
         for i in 0..250 {
             store.insert_sample(&Sample { grid_v_min: Some(200.0), ..sample(i * 30) }).unwrap();
         }
         let h = store.health(0, 250 * 30).unwrap();
-        assert_eq!(h.sags.len(), 200);
-        assert_eq!(h.sags.first().unwrap().0, 50 * 30);
+        // 201 = "more than 200"
+        assert_eq!(h.sags.len(), 201);
+        assert_eq!(h.sags.first().unwrap().0, 49 * 30);
         assert_eq!(h.sags.last().unwrap().0, 249 * 30);
     }
 

@@ -234,10 +234,16 @@ export interface Health {
   /** grid-connected samples only */
   grid_v: MinMax | null
   grid_hz: MinMax | null
-  /** [sample ts (unix s), grid_v_min] below 207 V, oldest first, at most the 200 most recent */
+  /** [sample ts (unix s), grid_v_min] below 207 V, oldest first: the most recent 201 at most (201 = more than 200) */
   sags: [number, number][]
-  /** [sample ts (unix s), grid_v_max] above 253 V, oldest first, at most the 200 most recent */
+  /** [sample ts (unix s), grid_v_max] above 253 V, as sags */
   swells: [number, number][]
   /** OR of every sample's fault bits in the range */
   fault_bits: number
+  /** grid-connected samples in the range */
+  connected_samples: number
+  /** of those, samples with grid extremes (recorded after migration 2); sags/swells are seen only in these */
+  extremes_samples: number
+  /** first sample (unix s) in the range with grid extremes */
+  extremes_since: number | null
 }

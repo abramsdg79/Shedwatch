@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte'
   import { api } from '../lib/api'
-  import { clockDrift, driftText, faultCodes, faultHex, sparkSegments, stateName } from '../lib/health'
+  import { MAX_EVENTS, clockDrift, driftText, eventCount, extremesPartialSince, faultCodes, faultHex, sparkSegments, stateName } from '../lib/health'
   import { live } from '../lib/live.svelte'
   import { clock } from '../lib/runtime'
   import type { Health, MinMax, Sample, SettingsSnapshot } from '../lib/types'
@@ -94,6 +94,11 @@
       : [],
   )
   const empty = $derived(health !== null && health.battery_v === null)
+  const partialSince = $derived(health ? extremesPartialSince(health) : null)
+  const sinceText = (ts: number) => {
+    const d = new Date(ts * 1000)
+    return `${d.toLocaleDateString(undefined, { weekday: 'short' })} ${d.getDate()} ${clock(ts * 1000)}`
+  }
 
   const when = (ts: number) => {
     const ms = ts * 1000
@@ -101,7 +106,6 @@
     const d = new Date(ms)
     return `${d.toLocaleDateString(undefined, { weekday: 'short' })} ${d.getDate()} ${clock(ms)}`
   }
-  const count = (n: number) => (n >= 200 ? '200+' : String(n))
 
   // 24 h sparklines; grid voltage only while connected (0 V off grid would flatten the line)
   const W = 300
@@ -209,7 +213,8 @@
       {#each [{ name: 'Sags', rule: 'below 207 V', list: health.sags }, { name: 'Swells', rule: 'above 253 V', list: health.swells }] as q (q.name)}
         <div class="q">
           <p>
-            <b>{q.name}</b> <span class="muted">{q.rule}</span>: <b class:bad={q.list.length > 0}>{count(q.list.length)}</b>
+            <b>{q.name}</b> <span class="muted">{q.rule}</span>:
+            <b class:bad={q.list.length > 0}>{eventCount(q.list.length, health.extremes_samples)}</b>
           </p>
           {#if q.list.length}
             <ul>
@@ -217,12 +222,19 @@
                 <li><span class="mono">{when(ts)}</span> {v.toFixed(0)} V</li>
               {/each}
               {#if q.list.length > LIST_MAX}
-                <li class="muted">and {q.list.length - LIST_MAX}{q.list.length >= 200 ? '+' : ''} earlier</li>
+                <li class="muted">
+                  and {q.list.length > MAX_EVENTS ? `${MAX_EVENTS - LIST_MAX}+` : q.list.length - LIST_MAX} earlier
+                </li>
               {/if}
             </ul>
           {/if}
         </div>
       {/each}
+      {#if health.extremes_samples === 0}
+        <p class="note muted">No grid extremes recorded in this period yet (older data has none).</p>
+      {:else if partialSince !== null}
+        <p class="note muted">Grid extremes recorded since {sinceText(partialSince)}.</p>
+      {/if}
       <p class="faults">
         <b>Faults seen</b>:
         {#if health.fault_bits > 0}
@@ -433,8 +445,12 @@
     color: var(--muted);
     margin-right: 4px;
   }
-  .faults {
+  .faults,
+  .note {
     grid-column: 1 / -1;
+  }
+  .note {
+    font-size: 0.8125rem;
   }
   .sparks {
     list-style: none;

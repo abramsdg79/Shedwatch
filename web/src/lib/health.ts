@@ -94,3 +94,22 @@ export function sparkSegments(
 export function faultHex(bits: number): string {
   return `0x${(Number.isFinite(bits) && bits > 0 ? BigInt(Math.trunc(bits)) : 0n).toString(16).toUpperCase()}`
 }
+
+/** Sags/swells listed by the backend at most (it sends one more to mean "more"). */
+export const MAX_EVENTS = 200
+
+/** A sag/swell count: "—" when no sample in the range has grid extremes, "200+" past the cap. */
+export function eventCount(n: number, extremesSamples: number): string {
+  if (extremesSamples <= 0) return '—'
+  return n > MAX_EVENTS ? `${MAX_EVENTS}+` : String(n)
+}
+
+/** First ts with grid extremes when only part of the range has them, else null. */
+export function extremesPartialSince(h: {
+  connected_samples: number
+  extremes_samples: number
+  extremes_since: number | null
+}): number | null {
+  if (h.extremes_samples <= 0 || h.extremes_samples >= h.connected_samples) return null
+  return h.extremes_since
+}

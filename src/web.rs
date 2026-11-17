@@ -425,6 +425,7 @@ mod tests {
         assert_eq!(v["swells"], json!([]));
         assert_eq!(v["fault_bits"], 3);
         assert_eq!(v["battery_temp_c"], json!({ "min": 25.0, "max": 25.0 }));
+        assert_eq!((v["extremes_samples"].clone(), v["connected_samples"].clone(), v["extremes_since"].clone()), (json!(1), json!(2), json!(30)));
     }
 
     #[tokio::test]

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { clockDrift, driftText, faultCodes, sparkSegments, stateName } from './health'
+import { clockDrift, eventCount, extremesPartialSince, driftText, faultCodes, sparkSegments, stateName } from './health'
 
 describe('clockDrift', () => {
   it('reads the clock as local time, inverter minus real', () => {
@@ -77,5 +77,31 @@ describe('sparkSegments', () => {
   })
   it('is empty with no values', () => {
     expect(sparkSegments([[0, null]], 0, 1, 100, 20)).toEqual([])
+  })
+})
+
+describe('eventCount', () => {
+  it('is a dash with no extremes recorded', () => {
+    expect(eventCount(0, 0)).toBe('—')
+  })
+  it('counts, and says 200+ only past 200', () => {
+    expect(eventCount(0, 10)).toBe('0')
+    expect(eventCount(200, 10)).toBe('200')
+    expect(eventCount(201, 10)).toBe('200+')
+  })
+})
+
+describe('extremesPartialSince', () => {
+  const h = (connected: number, extremes: number, since: number | null) => ({
+    connected_samples: connected,
+    extremes_samples: extremes,
+    extremes_since: since,
+  })
+  it('is the first ts when only some samples have extremes', () => {
+    expect(extremesPartialSince(h(10, 4, 1234))).toBe(1234)
+  })
+  it('is null when all or none have them', () => {
+    expect(extremesPartialSince(h(10, 10, 5))).toBeNull()
+    expect(extremesPartialSince(h(10, 0, null))).toBeNull()
   })
 })
