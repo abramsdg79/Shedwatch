@@ -3,7 +3,7 @@
   import { power } from '../lib/format'
   import { live } from '../lib/live.svelte'
   import { nightsStore } from '../lib/nights.svelte'
-  import { clock, duration, hmm, meanSince, rollingMean, runtime, WINDOW_MS } from '../lib/runtime'
+  import { clock, drawEfficiency, duration, hmm, meanSince, rollingMean, runtime, WINDOW_MS } from '../lib/runtime'
   import type { Reading } from '../lib/types'
 
   interface Props {
@@ -32,10 +32,14 @@
     outage ? meanSince(live.dischargeBuf, now, WINDOW_MS, live.gridDownAt) : rollingMean(live.drawBuf, now, WINDOW_MS),
   )
 
-  const at = (w: number | null) =>
-    reading ? runtime({ soc: reading.battery_soc, floor: b.floor, capacityKwh: b.capacityKwh, efficiency, drawW: w, now }) : null
-  const current = $derived(at(drawW))
-  const typical = $derived(typicalW === null ? null : at(typicalW))
+  const at = (w: number | null, eff: number) =>
+    reading ? runtime({ soc: reading.battery_soc, floor: b.floor, capacityKwh: b.capacityKwh, efficiency: eff, drawW: w, now }) : null
+  // The outage draw is the battery's own discharge (battery_w), which already
+  // includes the conversion losses, so no efficiency is applied to it (that
+  // would count the losses twice). The load-based draws (now, and the typical
+  // night) are what the home uses, so they keep it.
+  const current = $derived(at(drawW, drawEfficiency(outage ? 'battery' : 'load', efficiency)))
+  const typical = $derived(typicalW === null ? null : at(typicalW, drawEfficiency('load', efficiency)))
 </script>
 
 <section class="runtime panel" class:outage aria-labelledby="runtime-h">
@@ -57,6 +61,10 @@
 
   {#if !reading || !current}
     <p class="muted">Waiting for a reading…</p>
+  {:else if current.state === 'no-capacity' && batteryStore.system === null}
+    <!-- no analysis fed yet: battery_kwh from config.toml is not known yet -->
+    <p class="soc"><span class="mono">{reading.battery_soc}%</span></p>
+    <p class="muted">Loading…</p>
   {:else if current.state === 'no-capacity'}
     <p class="soc"><span class="mono">{reading.battery_soc}%</span></p>
     <p class="muted">Set battery_kwh to see runtime (under [system] in config.toml, or in the night planner {plannerBelow ? 'below' : 'on the Battery tab'}).</p>
@@ -77,7 +85,7 @@
         <div>
           <dt>At a typical night ({#if typicalW !== null}<span class="mono">{power(typicalW)}</span>{', '}{/if}last 7 days)</dt>
           <dd>
-            {#if typical?.state === 'ok'}≈ {duration(typical.minutes!)}{:else if typicalW === null}<span class="faint">no complete night yet</span>{:else}–{/if}
+            {#if typical?.state === 'ok'}≈ {duration(typical.minutes!)}{:else if typicalW === null}<span class="faint">no complete night yet</span>{:else}—{/if}
           </dd>
         </div>
       </dl>
@@ -96,7 +104,7 @@
     </div>
     <p class="note">
       Estimates. Floor {b.floor}% {FLOOR_SOURCE[b.floorSource]}; {b.capacityKwh!.toFixed(1)} kWh {SOURCE[b.capacitySource!]};
-      {Math.round(efficiency * 100)}% efficiency; draw averaged over 5 min{outage ? ' (since the grid went down)' : ''}{typicalW !== null ? `; typical night = median night load over the last 7 days` : ''}.
+      {Math.round(efficiency * 100)}% efficiency{outage ? ' (not applied to the measured battery discharge, which includes its losses)' : ''}; draw averaged over 5 min{outage ? ' (since the grid went down)' : ''}{typicalW !== null ? `; typical night = median night load over the last 7 days` : ''}.
     </p>
   {/if}
 </section>

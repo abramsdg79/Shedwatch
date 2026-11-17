@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { duration, hmm, meanSince, pushWindow, rollingMean, runtime } from './runtime'
+import { drawEfficiency, duration, hmm, meanSince, pushWindow, rollingMean, runtime } from './runtime'
 
 const base = { soc: 87, floor: 20, capacityKwh: 11, efficiency: 0.92, drawW: 1400, now: 0 }
 
@@ -70,5 +70,14 @@ describe('formatting', () => {
   it('hmm is an h:mm clock', () => {
     expect(hmm(42 * 60_000)).toBe('0:42')
     expect(hmm((2 * 60 + 5) * 60_000 + 59_000)).toBe('2:05')
+  })
+})
+
+describe('drawEfficiency', () => {
+  it('applies the efficiency to a load-side draw (the battery must also cover its losses)', () => {
+    expect(drawEfficiency('load', 0.92)).toBe(0.92)
+  })
+  it('does not apply it again to a battery-side draw (battery_w already includes the losses)', () => {
+    expect(drawEfficiency('battery', 0.92)).toBe(1)
   })
 })

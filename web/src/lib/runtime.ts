@@ -43,6 +43,17 @@ export function runtime(i: RuntimeInput): Runtime {
   return { availableKwh, minutes, until: i.now + Math.round(minutes * 60_000), state: 'ok' }
 }
 
+/**
+ * The efficiency to apply to a draw. A load-side draw (what the home uses)
+ * takes more out of the battery than it gets, so the discharge efficiency
+ * applies. A battery-side draw (`battery_w`, e.g. the measured discharge
+ * during an outage) already includes those losses: applying it again would
+ * count them twice, so it is 1.
+ */
+export function drawEfficiency(side: 'load' | 'battery', efficiency: number): number {
+  return side === 'battery' ? 1 : efficiency
+}
+
 /** Mean of the `[ms, W]` samples in (now − window, now], or null if none. */
 export function rollingMean(buf: [number, number][], now: number, windowMs: number): number | null {
   let sum = 0
