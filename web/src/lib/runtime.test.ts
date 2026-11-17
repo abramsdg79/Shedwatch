@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { duration, hmm, pushWindow, rollingMean, runtime } from './runtime'
+import { duration, hmm, meanSince, pushWindow, rollingMean, runtime } from './runtime'
 
 const base = { soc: 87, floor: 20, capacityKwh: 11, efficiency: 0.92, drawW: 1400, now: 0 }
 
@@ -39,6 +39,17 @@ describe('rollingMean', () => {
   it('is null with nothing in the window', () => {
     expect(rollingMean([[0, 100]], 400_000, 300_000)).toBeNull()
     expect(rollingMean([], 0, 300_000)).toBeNull()
+  })
+})
+
+describe('meanSince (outage discharge)', () => {
+  const buf: [number, number][] = [[0, 0], [60_000, 0], [120_000, 1200], [180_000, 1400]]
+  it('averages only the samples since the grid went down', () => {
+    expect(meanSince(buf, 200_000, 300_000, 120_000)).toBe(1300)
+  })
+  it('falls back to the whole window with no samples since then (or no start known)', () => {
+    expect(meanSince(buf, 200_000, 300_000, 190_000)).toBe(650)
+    expect(meanSince(buf, 200_000, 300_000, null)).toBe(650)
   })
 })
 

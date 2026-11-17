@@ -3,8 +3,8 @@
   import RangePicker from '../components/RangePicker.svelte'
   import RuntimeCard from '../components/RuntimeCard.svelte'
   import RuntimeTable from '../components/RuntimeTable.svelte'
-  import { median, usableNights } from '../lib/analysis'
-  import { energyData, rangeText } from '../lib/energyData.svelte'
+  import { energyData } from '../lib/energyData.svelte'
+  import { nightsStore } from '../lib/nights.svelte'
   import { settingsStore } from '../lib/settings.svelte'
   import type { Reading } from '../lib/types'
 
@@ -15,9 +15,11 @@
   }
   let { reading, now, downSince }: Props = $props()
 
-  // the typical night here follows the chosen range, like the planner
-  const typicalW = $derived(median(usableNights(energyData.data?.nights ?? []).map((n) => n.avg_load_w)))
-  const typicalFrom = $derived(energyData.range.key === 'custom' ? rangeText(energyData.range) : `the ${rangeText(energyData.range).toLowerCase()}`)
+  // the runtime card's 7-day typical night, the same as on Live
+  $effect(() => {
+    nightsStore.start()
+    return () => nightsStore.stop()
+  })
 
   $effect(() => energyData.use())
   // the planner's shutdown floor and "now set" note read the inverter's settings
@@ -29,7 +31,7 @@
 
 <main>
   <div class="runtime">
-    <RuntimeCard {reading} {now} {downSince} {typicalW} {typicalFrom} />
+    <RuntimeCard {reading} {now} {downSince} plannerBelow />
     <RuntimeTable {reading} {now} />
   </div>
   <RangePicker />

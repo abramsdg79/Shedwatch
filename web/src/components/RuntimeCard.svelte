@@ -2,7 +2,8 @@
   import { batteryStore } from '../lib/battery.svelte'
   import { power } from '../lib/format'
   import { live } from '../lib/live.svelte'
-  import { clock, duration, hmm, rollingMean, runtime, WINDOW_MS } from '../lib/runtime'
+  import { nightsStore } from '../lib/nights.svelte'
+  import { clock, duration, hmm, meanSince, rollingMean, runtime, WINDOW_MS } from '../lib/runtime'
   import type { Reading } from '../lib/types'
 
   interface Props {
@@ -10,12 +11,13 @@
     now: number
     /** server ms the current outage began, when the grid is down */
     downSince: number | null
-    /** median night load (W) of recent usable nights, null when none */
-    typicalW: number | null
-    /** the nights the typical night comes from, e.g. "the last 7 days" */
-    typicalFrom: string
+    /** on the Battery tab, where the night planner is below */
+    plannerBelow?: boolean
   }
-  let { reading, now, downSince, typicalW, typicalFrom }: Props = $props()
+  let { reading, now, downSince, plannerBelow = false }: Props = $props()
+
+  // the same 7-day typical night on every tab (the views start nightsStore)
+  const typicalW = $derived(nightsStore.typicalW)
 
   const SOURCE = { input: 'entered in the night planner', config: 'from config.toml', estimate: 'estimated from discharge data' }
   const FLOOR_SOURCE = { input: 'entered in the night planner', inverter: 'read from the inverter', config: 'from config.toml' }
@@ -23,8 +25,12 @@
   const outage = $derived(reading !== null && !reading.grid_connected)
   const b = $derived(batteryStore.resolved)
   const efficiency = $derived(batteryStore.efficiency)
-  // During an outage, the battery's actual discharge; otherwise what it would supply if the grid failed now.
-  const drawW = $derived(rollingMean(outage ? live.dischargeBuf : live.drawBuf, now, WINDOW_MS))
+  // During an outage, the battery's actual discharge since the grid went down
+  // (idle or charging samples from before would dilute it); otherwise what it
+  // would supply if the grid failed now.
+  const drawW = $derived(
+    outage ? meanSince(live.dischargeBuf, now, WINDOW_MS, live.gridDownAt) : rollingMean(live.drawBuf, now, WINDOW_MS),
+  )
 
   const at = (w: number | null) =>
     reading ? runtime({ soc: reading.battery_soc, floor: b.floor, capacityKwh: b.capacityKwh, efficiency, drawW: w, now }) : null
@@ -53,7 +59,7 @@
     <p class="muted">Waiting for a reading…</p>
   {:else if current.state === 'no-capacity'}
     <p class="soc"><span class="mono">{reading.battery_soc}%</span></p>
-    <p class="muted">Set battery_kwh to see runtime (under [system] in config.toml, or in the night planner on the Battery tab).</p>
+    <p class="muted">Set battery_kwh to see runtime (under [system] in config.toml, or in the night planner {plannerBelow ? 'below' : 'on the Battery tab'}).</p>
   {:else}
     <p class="soc">
       <span class="mono">{reading.battery_soc}%</span>
@@ -69,7 +75,7 @@
           </dd>
         </div>
         <div>
-          <dt>At a typical night{#if typicalW !== null}{' '}<span class="mono">({power(typicalW)})</span>{/if}</dt>
+          <dt>At a typical night ({#if typicalW !== null}<span class="mono">{power(typicalW)}</span>{', '}{/if}last 7 days)</dt>
           <dd>
             {#if typical?.state === 'ok'}≈ {duration(typical.minutes!)}{:else if typicalW === null}<span class="faint">no complete night yet</span>{:else}–{/if}
           </dd>
@@ -90,7 +96,7 @@
     </div>
     <p class="note">
       Estimates. Floor {b.floor}% {FLOOR_SOURCE[b.floorSource]}; {b.capacityKwh!.toFixed(1)} kWh {SOURCE[b.capacitySource!]};
-      {Math.round(efficiency * 100)}% efficiency; draw averaged over 5 min{typicalW !== null ? `; typical night = median over ${typicalFrom}` : ''}.
+      {Math.round(efficiency * 100)}% efficiency; draw averaged over 5 min{outage ? ' (since the grid went down)' : ''}{typicalW !== null ? `; typical night = median night load over the last 7 days` : ''}.
     </p>
   {/if}
 </section>

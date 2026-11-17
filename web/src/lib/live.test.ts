@@ -2,12 +2,12 @@ import { describe, expect, it } from 'vitest'
 import { applyTick, retryDelay, shouldRecreate } from './live.svelte'
 import type { Reading, Tick } from './types'
 
-const empty = { tick: null, connected: false, lastTickAt: null, reading: null, readingAt: null, drawBuf: [], dischargeBuf: [] }
+const empty = { tick: null, connected: false, lastTickAt: null, reading: null, readingAt: null, drawBuf: [], dischargeBuf: [], gridDownAt: null }
 
 describe('applyTick', () => {
   it('records tick, connected and receive time', () => {
     const tick: Tick = { ts_ms: 1, reading: null, comms: { ok: true, last_ok_ms: null, failing_since_ms: null, last_error: null } }
-    expect(applyTick(empty, tick, 42)).toEqual({ tick, connected: true, lastTickAt: 42, reading: null, readingAt: null, drawBuf: [], dischargeBuf: [] })
+    expect(applyTick(empty, tick, 42)).toEqual({ tick, connected: true, lastTickAt: 42, reading: null, readingAt: null, drawBuf: [], dischargeBuf: [], gridDownAt: null })
   })
   it('keeps the last good reading through a failed poll', () => {
     const r = { ts_ms: 1 } as Reading
@@ -36,6 +36,21 @@ describe('runtime buffers', () => {
     expect(s.drawBuf).toHaveLength(1)
     s = applyTick(s, tick({ load_power_w: 1300 }), 300_001)
     expect(s.drawBuf).toEqual([[300_001, 1000]])
+  })
+})
+
+describe('gridDownAt', () => {
+  const comms = { ok: true, last_ok_ms: 1, failing_since_ms: null, last_error: null }
+  const tick = (grid_connected: boolean): Tick => ({ ts_ms: 1, comms, reading: { ts_ms: 1, grid_connected } as Reading })
+  it('is the receive time of the first tick seen with the grid down, cleared when it is back', () => {
+    let s = applyTick(empty, tick(true), 1000)
+    expect(s.gridDownAt).toBeNull()
+    s = applyTick(s, tick(false), 2000)
+    s = applyTick(s, { ...tick(false), reading: null, comms: { ...comms, ok: false } }, 3000)
+    s = applyTick(s, tick(false), 4000)
+    expect(s.gridDownAt).toBe(2000)
+    s = applyTick(s, tick(true), 5000)
+    expect(s.gridDownAt).toBeNull()
   })
 })
 

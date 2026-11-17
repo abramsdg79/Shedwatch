@@ -5,9 +5,8 @@
   import RuntimeCard from '../components/RuntimeCard.svelte'
   import Timeline from '../components/Timeline.svelte'
   import TodayTiles from '../components/TodayTiles.svelte'
-  import { dayEdges, median, usableNights } from '../lib/analysis'
   import { api } from '../lib/api'
-  import { batteryStore } from '../lib/battery.svelte'
+  import { nightsStore } from '../lib/nights.svelte'
   import { coalesce } from '../lib/coalesce'
   import { isLive, rangeBounds, rangeLabel, type Range } from '../lib/range'
   import { settingsStore } from '../lib/settings.svelte'
@@ -31,23 +30,10 @@
   const gridConnected = $derived(reading ? reading.grid_connected : null)
   const outage = $derived(gridConnected === false)
 
-  // The runtime card's "typical night": the median night load over the last
-  // 7 days, from its own analysis (not the Energy/Battery range), refreshed
-  // every 10 min. It also gives the battery store config and an estimate.
-  let typicalW = $state<number | null>(null)
-  const refreshNights = coalesce(async () => {
-    try {
-      const a = await api.energy(dayEdges({ key: '7d' }, Date.now()))
-      batteryStore.feed(a)
-      typicalW = median(usableNights(a.nights).map((n) => n.avg_load_w))
-    } catch (err) {
-      console.warn('could not load the 7-day analysis for the runtime card', err)
-    }
-  })
+  // the runtime card's 7-day typical night (also feeds the battery store)
   $effect(() => {
-    untrack(refreshNights)
-    const id = setInterval(refreshNights, 10 * 60_000)
-    return () => clearInterval(id)
+    nightsStore.start()
+    return () => nightsStore.stop()
   })
 
   // Events for the range shown in the timeline (outage bands + event log).
@@ -91,7 +77,7 @@
   <div class="side">
     <TodayTiles {reading} {now} />
     <div class="runtime" class:first={outage}>
-      <RuntimeCard {reading} {now} {downSince} {typicalW} typicalFrom="the last 7 days" />
+      <RuntimeCard {reading} {now} {downSince} />
     </div>
   </div>
 </main>

@@ -13,6 +13,8 @@ export interface LiveState {
   drawBuf: [number, number][]
   /** last 5 min of `[receive ms, max(0, battery_w)]`: the actual battery discharge */
   dischargeBuf: [number, number][]
+  /** receive time of the first good tick seen with the grid down; null while it is up (or unknown) */
+  gridDownAt: number | null
 }
 
 /** Pure state update for an incoming tick; `now` is the receive time in ms. */
@@ -28,6 +30,7 @@ export function applyTick(state: LiveState, tick: Tick, now: number): LiveState 
       ? pushWindow(state.drawBuf, now, Math.max(0, r.load_power_w - r.pv1_power_w - r.pv2_power_w), WINDOW_MS)
       : state.drawBuf,
     dischargeBuf: r ? pushWindow(state.dischargeBuf, now, Math.max(0, r.battery_power_w), WINDOW_MS) : state.dischargeBuf,
+    gridDownAt: r ? (r.grid_connected ? null : (state.gridDownAt ?? now)) : state.gridDownAt,
   }
 }
 
@@ -60,6 +63,7 @@ export const live = $state<LiveState>({
   readingAt: null,
   drawBuf: [],
   dischargeBuf: [],
+  gridDownAt: null,
 })
 
 let attempt = 0

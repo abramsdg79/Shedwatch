@@ -56,6 +56,20 @@ export function rollingMean(buf: [number, number][], now: number, windowMs: numb
   return n ? sum / n : null
 }
 
+/**
+ * The mean of the samples received since `sinceMs` (e.g. since the grid went
+ * down, so idle or charging samples from before do not dilute the outage
+ * discharge), within the window; the whole window's mean if there are none
+ * yet or `sinceMs` is unknown.
+ */
+export function meanSince(buf: [number, number][], now: number, windowMs: number, sinceMs: number | null): number | null {
+  if (sinceMs !== null) {
+    const since = rollingMean(buf.filter(([t]) => t >= sinceMs), now, windowMs)
+    if (since !== null) return since
+  }
+  return rollingMean(buf, now, windowMs)
+}
+
 /** `buf` plus `[t, w]`, without the samples at or before t − window. */
 export function pushWindow(buf: [number, number][], t: number, w: number, windowMs: number): [number, number][] {
   const keep = buf.filter(([s]) => s > t - windowMs)
