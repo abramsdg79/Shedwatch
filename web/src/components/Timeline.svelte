@@ -3,8 +3,9 @@
   import uPlot from 'uplot'
   import 'uplot/dist/uPlot.min.css'
   import { api } from '../lib/api'
+  import { energyTotals } from '../lib/energy'
   import { outagePeriods } from '../lib/flow'
-  import { axisPower, gridPower, power } from '../lib/format'
+  import { axisPower, gridPower, kwh, power } from '../lib/format'
   import { isLive, rangeBounds, rangeLabel, toLocalInput, validateCustom, type Range, type RangeKey } from '../lib/range'
   import { nextStep } from '../lib/reload'
   import { appendReading, fromSamples, stepFor, type Series } from '../lib/series'
@@ -392,6 +393,26 @@
     return !loading && !failed && (series?.t.length ?? 0) === 0
   })
   const outageCount = $derived(periods.length)
+
+  // ---- totals -------------------------------------------------------------
+
+  // Energy over the visible window (the zoom, else the whole range), from the
+  // inverter's own daily counters, so Today matches the tiles up top.
+  const totals = $derived.by(() => {
+    void version
+    const s = series
+    if (!s) return null
+    const w = zoom ?? fullX()
+    return energyTotals(s.t, s.kwh, w.min, w.max)
+  })
+  const TOTALS = [
+    { key: 'pv', label: 'Solar', colour: 'var(--pv)' },
+    { key: 'load', label: 'Home', colour: 'var(--load)' },
+    { key: 'import', label: 'Grid import', colour: 'var(--grid)' },
+    { key: 'export', label: 'Grid export', colour: 'var(--grid)' },
+    { key: 'charge', label: 'Battery charged', colour: 'var(--batt)' },
+    { key: 'discharge', label: 'Battery discharged', colour: 'var(--batt)' },
+  ] as const
 </script>
 
 <section class="timeline panel" aria-labelledby="timeline-h">
@@ -457,6 +478,16 @@
       <button type="button" class="reset" onclick={resetZoom}>Reset zoom</button>
     {/if}
   </footer>
+
+  <div class="totals" aria-label="Energy totals for {zoom ? 'the zoomed selection' : rangeLabel(range, Date.now())}">
+    {#each TOTALS as t (t.key)}
+      {@const [num, unit] = totals ? kwh(totals[t.key]).split(' ') : ['–', 'kWh']}
+      <div class="total" style:--c={t.colour}>
+        <div class="t-label">{t.label}{#if zoom}<span class="sel"> · selection</span>{/if}</div>
+        <div class="t-value mono"><span class="t-num">{num}</span> <span class="t-unit">{unit}</span></div>
+      </div>
+    {/each}
+  </div>
 </section>
 
 <style>
@@ -687,6 +718,63 @@
     border-radius: 8px;
     padding: 5px 10px;
     cursor: pointer;
+  }
+
+  .totals {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+    margin-top: 10px;
+    padding-top: 12px;
+    border-top: 1px solid var(--line);
+  }
+  @media (min-width: 560px) {
+    .totals { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  }
+  @media (min-width: 900px) {
+    .totals { grid-template-columns: repeat(6, minmax(0, 1fr)); }
+  }
+  .total {
+    position: relative;
+    border-radius: 10px;
+    padding: 9px 12px 10px;
+    background: var(--panel-2);
+    border: 1px solid var(--line);
+    overflow: hidden;
+    display: grid;
+    gap: 6px;
+  }
+  .total::before {
+    content: '';
+    position: absolute;
+    inset: 0 auto 0 0;
+    width: 3px;
+    background: var(--c);
+    opacity: 0.85;
+  }
+  .t-label {
+    font-size: 0.75rem;
+    color: var(--muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .sel {
+    color: var(--faint);
+  }
+  .t-value {
+    color: var(--c);
+    white-space: nowrap;
+  }
+  .t-num {
+    font-size: 1.125rem;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+  }
+  .t-unit {
+    font-size: 0.75rem;
+    font-weight: 500;
+    color: var(--muted);
   }
 
   button:focus-visible,

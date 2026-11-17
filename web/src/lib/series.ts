@@ -1,3 +1,4 @@
+import { countersOf, type Counters } from './energy'
 import type { Reading, Sample } from './types'
 
 /** Chart columns: x in unix seconds; null breaks a line. */
@@ -7,6 +8,8 @@ export interface Series {
   load: (number | null)[]
   grid: (number | null)[]
   soc: (number | null)[]
+  /** the inverter's daily kWh counters at each point (not plotted) */
+  kwh: (Counters | null)[]
   /** spacing the server returns for this range, in seconds */
   step: number
 }
@@ -20,20 +23,29 @@ export function stepFor(spanS: number, maxPoints = MAX_POINTS): number {
   return Math.ceil(Math.ceil((spanS + 1) / maxPoints) / RAW_S) * RAW_S
 }
 
-function push(s: Series, t: number, pv: number | null, load: number | null, grid: number | null, soc: number | null) {
+function push(
+  s: Series,
+  t: number,
+  pv: number | null,
+  load: number | null,
+  grid: number | null,
+  soc: number | null,
+  kwh: Counters | null,
+) {
   const last = s.t.at(-1)
   // Missing data (backend down, inverter silent) shows as a break, not a straight line.
-  if (last !== undefined && pv !== null && t - last > 3 * s.step) push(s, (last + t) / 2, null, null, null, null)
+  if (last !== undefined && pv !== null && t - last > 3 * s.step) push(s, (last + t) / 2, null, null, null, null, null)
   s.t.push(t)
   s.pv.push(pv)
   s.load.push(load)
   s.grid.push(grid)
   s.soc.push(soc)
+  s.kwh.push(kwh)
 }
 
 export function fromSamples(samples: Sample[], step: number): Series {
-  const s: Series = { t: [], pv: [], load: [], grid: [], soc: [], step }
-  for (const x of samples) push(s, x.ts, x.pv_w, x.load_w, x.grid_w, x.soc)
+  const s: Series = { t: [], pv: [], load: [], grid: [], soc: [], kwh: [], step }
+  for (const x of samples) push(s, x.ts, x.pv_w, x.load_w, x.grid_w, x.soc, countersOf(x))
   return s
 }
 
@@ -45,9 +57,9 @@ export function appendReading(s: Series, r: Reading, minT: number): boolean {
   const t = r.ts_ms / 1000
   const last = s.t.at(-1)
   if (last !== undefined && t <= last) return false
-  push(s, t, r.pv1_power_w + r.pv2_power_w, r.load_power_w, r.grid_power_w, r.battery_soc)
+  push(s, t, r.pv1_power_w + r.pv2_power_w, r.load_power_w, r.grid_power_w, r.battery_soc, countersOf(r))
   let cut = 0
   while (cut < s.t.length && s.t[cut] < minT) cut++
-  if (cut > 0) for (const col of [s.t, s.pv, s.load, s.grid, s.soc]) col.splice(0, cut)
+  if (cut > 0) for (const col of [s.t, s.pv, s.load, s.grid, s.soc, s.kwh]) col.splice(0, cut)
   return true
 }
