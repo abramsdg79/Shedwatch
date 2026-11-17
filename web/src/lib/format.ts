@@ -27,8 +27,3 @@ export function axisPower(splits: number[]): string[] {
   })
 }
 
-/** Grid power with its direction (positive is import). */
-export function gridPower(w: number): string {
-  if (Math.abs(w) < 20) return power(w)
-  return `${power(w)} ${w > 0 ? 'import' : 'export'}`
-}

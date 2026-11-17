@@ -5,7 +5,7 @@
   import { api } from '../lib/api'
   import { energyTotals } from '../lib/energy'
   import { outagePeriods } from '../lib/flow'
-  import { axisPower, gridPower, kwh, power } from '../lib/format'
+  import { axisPower, kwh, power } from '../lib/format'
   import { isLive, rangeBounds, rangeLabel, toLocalInput, validateCustom, type Range, type RangeKey } from '../lib/range'
   import { nextStep } from '../lib/reload'
   import { appendReading, fromSamples, stepFor, type Series } from '../lib/series'
@@ -382,7 +382,7 @@
       values: [
         pv === null ? '–' : power(pv),
         load === null ? '–' : power(load),
-        grid === null ? '–' : gridPower(grid),
+        grid === null ? '–' : power(grid),
         soc === null ? '–' : `${Math.round(soc)}%`,
       ],
     }
