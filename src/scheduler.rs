@@ -52,10 +52,10 @@ fn estimate_kwh(a: &Analysis) -> Option<f64> {
     a.capacity_estimate.as_ref().and_then(|c| believable_kwh(c.kwh))
 }
 
-/// SoC of the latest stored sample, if it is recent enough.
-fn latest_soc(store: &Store, now_ms: i64) -> anyhow::Result<Option<u8>> {
+/// SoC and grid state of the latest stored sample, if it is recent enough.
+fn latest_state(store: &Store, now_ms: i64) -> anyhow::Result<Option<(u8, bool)>> {
     let now_s = now_ms.div_euclid(1000);
-    Ok(store.history(now_s - MAX_SAMPLE_AGE_S, now_s, usize::MAX)?.last().map(|s| s.soc))
+    Ok(store.history(now_s - MAX_SAMPLE_AGE_S, now_s, usize::MAX)?.last().map(|s| (s.soc, s.grid_connected)))
 }
 
 /// Outcome of one evening run.
@@ -65,6 +65,8 @@ struct Evening {
     event: Option<Event>,
     /// Why no event was produced, for the log.
     note: Option<String>,
+    /// Not done for the day: try again next minute while still due.
+    retry: bool,
 }
 
 /// The evening analysis and backup check, without I/O beyond the store.
@@ -86,10 +88,15 @@ fn evening(
         out.note = Some("battery capacity unknown; staying silent".into());
         return Ok(out);
     };
-    let Some(soc) = latest_soc(store, now_ms)? else {
-        out.note = Some("no sample in the last 10 min; skipped".into());
+    let Some((soc, grid_connected)) = latest_state(store, now_ms)? else {
+        out.note = Some("no sample in the last 10 min; retrying".into());
+        out.retry = true;
         return Ok(out);
     };
+    if !grid_connected {
+        out.note = Some("grid down; runtime alert covers it".into());
+        return Ok(out);
+    }
     match evening_check(soc, p.floor, capacity, p.efficiency, &a.nights, now_ms) {
         Some((message, data)) => {
             out.event = Some(Event { id: None, ts_ms: now_ms, kind: EventKind::BackupShort, message, data });
@@ -207,8 +214,10 @@ pub async fn run(
             let Some(ev) = blocking("evening check", move || evening(&st, &sys, reg, check, now)).await else {
                 continue; // retried next minute while still due
             };
-            last_evening = Some(local_now.date());
             send_est(ev.capacity_estimate);
+            if !ev.retry {
+                last_evening = Some(local_now.date());
+            }
             if let Some(event) = ev.event {
                 tracing::info!("scheduler: evening check: {}", event.data["text"].as_str().unwrap_or(""));
                 let (st, e) = (store.clone(), event.clone());
@@ -278,15 +287,15 @@ mod tests {
     }
 
     #[test]
-    fn latest_soc_needs_a_recent_sample() {
+    fn latest_state_needs_a_recent_sample() {
         let (_d, store) = tmp();
         let now_s = 1_000_000;
-        assert_eq!(latest_soc(&store, now_s * 1000).unwrap(), None);
+        assert_eq!(latest_state(&store, now_s * 1000).unwrap(), None);
         store.insert_sample(&sample(now_s - 11 * 60, 70)).unwrap();
-        assert_eq!(latest_soc(&store, now_s * 1000).unwrap(), None);
+        assert_eq!(latest_state(&store, now_s * 1000).unwrap(), None);
         store.insert_sample(&sample(now_s - 5 * 60, 60)).unwrap();
         store.insert_sample(&sample(now_s - 60, 55)).unwrap();
-        assert_eq!(latest_soc(&store, now_s * 1000).unwrap(), Some(55));
+        assert_eq!(latest_state(&store, now_s * 1000).unwrap(), Some((55, true)));
     }
 
     #[test]
@@ -309,6 +318,35 @@ mod tests {
         // Unknown capacity is reported, not guessed.
         let ev = evening(&store, &SystemConfig::default(), None, true, now).unwrap();
         assert!(ev.note.unwrap().contains("capacity unknown"));
+    }
+
+    #[test]
+    fn evening_without_recent_sample_retries() {
+        let (_d, store) = tmp();
+        let sys = SystemConfig { battery_kwh: Some(11.0), ..SystemConfig::default() };
+        let now = now_ms();
+        store.insert_sample(&sample(now / 1000 - 11 * 60, 40)).unwrap();
+        let ev = evening(&store, &sys, Some(20), true, now).unwrap();
+        assert!(ev.event.is_none());
+        assert!(ev.retry, "{ev:?}");
+        // A recent sample: done for the day.
+        store.insert_sample(&sample(now / 1000 - 30, 40)).unwrap();
+        let ev = evening(&store, &sys, Some(20), true, now).unwrap();
+        assert!(!ev.retry, "{ev:?}");
+    }
+
+    #[test]
+    fn evening_skipped_while_grid_down() {
+        let (_d, store) = tmp();
+        let sys = SystemConfig { battery_kwh: Some(11.0), ..SystemConfig::default() };
+        let now = now_ms();
+        let mut s = sample(now / 1000 - 30, 25);
+        s.grid_connected = false;
+        store.insert_sample(&s).unwrap();
+        let ev = evening(&store, &sys, Some(20), true, now).unwrap();
+        assert!(ev.event.is_none());
+        assert!(!ev.retry);
+        assert_eq!(ev.note.as_deref(), Some("grid down; runtime alert covers it"));
     }
 
     #[tokio::test]
