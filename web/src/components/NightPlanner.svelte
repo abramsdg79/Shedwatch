@@ -1,18 +1,18 @@
 <script lang="ts">
-  import { batteryKwh, dataQuality, median, usableNights } from '../lib/analysis'
+  import { batteryKwh, median, usableNights } from '../lib/analysis'
   import { planFor } from '../lib/battery'
   import { batteryStore } from '../lib/battery.svelte'
   import { energyData, rangeText } from '../lib/energyData.svelte'
   import { settingsStore } from '../lib/settings.svelte'
   import { nightSettings } from '../lib/tou'
   import BarChart, { type Bar } from './BarChart.svelte'
+  import DataStatus from './DataStatus.svelte'
 
   // ---- data and the shared battery assumptions -----------------------------
 
   const data = $derived(energyData.data)
   const settings = $derived(settingsStore.snapshot?.settings ?? null)
   const inputs = $derived(batteryStore.inputs)
-  const quality = $derived(dataQuality(data?.days ?? []))
 
   const known = $derived(data ? batteryKwh(data) : null)
   const capacity = $derived(batteryStore.resolved.capacityKwh)
@@ -70,19 +70,9 @@
     <h2 id="planner-h">Night battery planner <span>{rangeText(energyData.range)}</span></h2>
   </header>
 
-  {#if data && !quality.enough}
-    <p class="warn" role="note">
-      <strong>Not enough data to be accurate yet.</strong>
-      {quality.full} full day{quality.full === 1 ? '' : 's'} recorded{quality.withData > quality.full ? ` (plus ${quality.withData - quality.full} part day${quality.withData - quality.full === 1 ? '' : 's'})` : ''}
-      and {nights.length} complete night{nights.length === 1 ? '' : 's'}. The figures and suggestions below will settle as more data comes in; give it at least {7} full days, ideally a few weeks with some grid outages.
-    </p>
-  {/if}
+  <DataStatus />
 
-  {#if energyData.failed && !data}
-    <p class="empty bad">Could not load the energy analysis. <button type="button" class="link" onclick={energyData.refresh}>Retry</button></p>
-  {:else if !data}
-    <p class="empty">Loading…</p>
-  {:else}
+  {#if data}
     <p class="lead">
       How much battery it takes to run the home from the evening, when solar stops covering it{eveningAt ? ` (typically ${eveningAt})` : ''},
       to the morning, when it takes over again{morningAt ? ` (typically ${morningAt})` : ''}.
@@ -227,33 +217,11 @@
     min-width: 0;
   }
 
-  .warn {
-    margin: 14px 0 0;
-    padding: 10px 12px;
-    border-radius: 10px;
-    font-size: 0.8125rem;
-    line-height: 1.45;
-    color: #fde68a;
-    background: rgb(245 158 11 / 0.1);
-    border: 1px solid rgb(245 158 11 / 0.4);
-  }
   .empty {
     margin: 14px 0 0;
     font-size: 0.875rem;
     color: var(--muted);
   }
-  .empty.bad {
-    color: #fca5a5;
-  }
-  .link {
-    font: inherit;
-    color: var(--text);
-    background: none;
-    border: 0;
-    text-decoration: underline;
-    cursor: pointer;
-  }
-
 
   .big {
     font-size: 1.5rem;
@@ -357,7 +325,6 @@
     font-size: 0.6875rem;
     color: var(--faint);
   }
-  button:focus-visible,
   input:focus-visible {
     outline: 2px solid var(--grid);
     outline-offset: 2px;

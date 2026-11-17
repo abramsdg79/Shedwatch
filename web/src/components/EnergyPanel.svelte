@@ -2,12 +2,10 @@
   import {
     METRICS,
     batteryVerdict,
-    dataQuality,
     dayEdges,
     inverterVerdict,
     solarVerdict,
     summarise,
-    usableNights,
     type Verdict,
     type View,
   } from '../lib/analysis'
@@ -15,6 +13,7 @@
   import { batteryStore } from '../lib/battery.svelte'
   import { energyData, rangeText } from '../lib/energyData.svelte'
   import BarChart, { type Bar } from './BarChart.svelte'
+  import DataStatus from './DataStatus.svelte'
 
   interface Props {
     view: View
@@ -29,7 +28,6 @@
   // ---- derived figures ----------------------------------------------------
 
   const days = $derived(data?.days ?? [])
-  const quality = $derived(dataQuality(days))
   const summary = $derived(summarise(days))
   const todayStart = $derived(dayEdges({ key: '7d' }, Date.now())[6])
 
@@ -74,7 +72,6 @@
   const fromGrid = $derived(days.reduce((a, d) => a + d.home_from_grid, 0))
 
   // the battery verdict uses the night planner's plan (Battery tab), under the shared assumptions
-  const nights = $derived(usableNights(data?.nights ?? []))
   const capacity = $derived(batteryStore.resolved.capacityKwh)
   const thePlan = $derived(planFor(data, batteryStore.resolved, batteryStore.inputs))
 
@@ -96,19 +93,9 @@
     {#if onclose}<button type="button" class="close" aria-label="Close energy panel" onclick={onclose}>×</button>{/if}
   </header>
 
-  {#if data && !quality.enough}
-    <p class="warn" role="note">
-      <strong>Not enough data to be accurate yet.</strong>
-      {quality.full} full day{quality.full === 1 ? '' : 's'} recorded{quality.withData > quality.full ? ` (plus ${quality.withData - quality.full} part day${quality.withData - quality.full === 1 ? '' : 's'})` : ''}
-      and {nights.length} complete night{nights.length === 1 ? '' : 's'}. The figures and suggestions below will settle as more data comes in; give it at least {7} full days, ideally a few weeks with some grid outages.
-    </p>
-  {/if}
+  <DataStatus />
 
-  {#if energyData.failed && !data}
-    <p class="empty bad">Could not load the energy analysis. <button type="button" class="link" onclick={energyData.refresh}>Retry</button></p>
-  {:else if !data}
-    <p class="empty">Loading…</p>
-  {:else}
+  {#if data}
     <div class="chips" role="group" aria-label="Chart">
       <button type="button" class="chip" aria-pressed={view === 'balance'} onclick={() => (view = 'balance')}>Balance</button>
       {#each METRICS as m (m.key)}
@@ -228,33 +215,6 @@
     color: var(--text);
   }
 
-
-  .warn {
-    margin: 14px 0 0;
-    padding: 10px 12px;
-    border-radius: 10px;
-    font-size: 0.8125rem;
-    line-height: 1.45;
-    color: #fde68a;
-    background: rgb(245 158 11 / 0.1);
-    border: 1px solid rgb(245 158 11 / 0.4);
-  }
-  .empty {
-    margin: 14px 0 0;
-    font-size: 0.875rem;
-    color: var(--muted);
-  }
-  .empty.bad {
-    color: #fca5a5;
-  }
-  .link {
-    font: inherit;
-    color: var(--text);
-    background: none;
-    border: 0;
-    text-decoration: underline;
-    cursor: pointer;
-  }
 
   .chips {
     display: flex;
