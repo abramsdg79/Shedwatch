@@ -15,6 +15,9 @@ sudo make install   # does not build; needs the release binary to exist
 ```
 Install creates the `sunsynk` user (in `dialout`), copies the binary, systemd unit and udev rule (giving `/dev/sunsynk`), and installs `/etc/sunsynk-monitor/config.toml` (mode 0640, root:sunsynk) only if it does not already exist.
 
+### Updating
+Once installed, `./deploy/update.sh` (as your normal user) runs the tests, builds, installs with sudo, restarts the service and checks it is serving again. Config and database are kept. `--skip-tests` skips the tests; `--pull` does `git pull --ff-only` first.
+
 ## Configure
 Edit `/etc/sunsynk-monitor/config.toml` (example: `deploy/config.example.toml`). Set `slave_id`, `baud` and the alert thresholds as needed.
 
