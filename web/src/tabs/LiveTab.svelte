@@ -2,9 +2,12 @@
   import { untrack } from 'svelte'
   import EventLog from '../components/EventLog.svelte'
   import PowerFlow from '../components/PowerFlow.svelte'
+  import RuntimeCard from '../components/RuntimeCard.svelte'
   import Timeline from '../components/Timeline.svelte'
   import TodayTiles from '../components/TodayTiles.svelte'
+  import { dayEdges, median, usableNights } from '../lib/analysis'
   import { api } from '../lib/api'
+  import { batteryStore } from '../lib/battery.svelte'
   import { coalesce } from '../lib/coalesce'
   import { isLive, rangeBounds, rangeLabel, type Range } from '../lib/range'
   import { settingsStore } from '../lib/settings.svelte'
@@ -14,8 +17,10 @@
     reading: Reading | null
     stale: boolean
     now: number
+    /** server ms the current outage began, when the grid is down */
+    downSince: number | null
   }
-  let { reading, stale, now }: Props = $props()
+  let { reading, stale, now, downSince }: Props = $props()
 
   // the runtime card (shutdown floor, register 217) reads the settings
   $effect(() => {
@@ -24,6 +29,26 @@
   })
 
   const gridConnected = $derived(reading ? reading.grid_connected : null)
+  const outage = $derived(gridConnected === false)
+
+  // The runtime card's "typical night": the median night load over the last
+  // 7 days, from its own analysis (not the Energy/Battery range), refreshed
+  // every 10 min. It also gives the battery store config and an estimate.
+  let typicalW = $state<number | null>(null)
+  const refreshNights = coalesce(async () => {
+    try {
+      const a = await api.energy(dayEdges({ key: '7d' }, Date.now()))
+      batteryStore.feed(a)
+      typicalW = median(usableNights(a.nights).map((n) => n.avg_load_w))
+    } catch (err) {
+      console.warn('could not load the 7-day analysis for the runtime card', err)
+    }
+  })
+  $effect(() => {
+    untrack(refreshNights)
+    const id = setInterval(refreshNights, 10 * 60_000)
+    return () => clearInterval(id)
+  })
 
   // Events for the range shown in the timeline (outage bands + event log).
   // Results are tagged with their range, so after a range change the old
@@ -63,7 +88,12 @@
 
 <main class="top">
   <PowerFlow {reading} {stale} />
-  <TodayTiles {reading} {now} />
+  <div class="side">
+    <TodayTiles {reading} {now} />
+    <div class="runtime" class:first={outage}>
+      <RuntimeCard {reading} {now} {downSince} {typicalW} typicalFrom="the last 7 days" />
+    </div>
+  </div>
 </main>
 <div class="lower">
   <Timeline bind:range events={rangeEvents} {reading} />
@@ -81,6 +111,14 @@
     display: grid;
     gap: 20px;
   }
+  /* Narrow: the tiles and the runtime card are items of .top, so during an
+     outage the card can move above the power flow. */
+  .side {
+    display: contents;
+  }
+  .runtime.first {
+    order: -1;
+  }
   .lower {
     display: grid;
     gap: 20px;
@@ -91,6 +129,12 @@
     .top {
       grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr);
       gap: 24px;
+    }
+    .side {
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+      min-width: 0;
     }
   }
   @media (min-width: 1100px) {

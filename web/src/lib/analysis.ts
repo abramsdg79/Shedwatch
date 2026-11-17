@@ -262,7 +262,7 @@ export function batteryVerdict(p: Plan | null, capacity: number | null, days: En
     return {
       tone: 'unknown',
       headline: 'Set the battery size to judge this',
-      detail: ['Add battery_kwh under [system] in config.toml, or enter it in the night planner', outage],
+      detail: ['Add battery_kwh under [system] in config.toml, or enter it in the night planner on the Battery tab', outage],
     }
   if (p.typicalPct === null) return { tone: 'unknown', headline: 'No complete night yet', detail: [outage] }
   const usable = 100 - p.floor

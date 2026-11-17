@@ -64,11 +64,11 @@
     {#snippet nav()}<TabBar active={route.tab} />{/snippet}
   </StatusBar>
   {#if route.tab === 'live'}
-    <LiveTab {reading} {stale} {now} />
+    <LiveTab {reading} {stale} {now} downSince={since} />
   {:else if route.tab === 'energy'}
     <EnergyTab />
   {:else if route.tab === 'battery'}
-    <BatteryTab />
+    <BatteryTab {reading} {now} downSince={since} />
   {:else}
     <InverterTab {now} />
   {/if}

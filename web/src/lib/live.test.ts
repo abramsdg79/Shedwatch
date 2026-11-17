@@ -2,12 +2,12 @@ import { describe, expect, it } from 'vitest'
 import { applyTick, retryDelay, shouldRecreate } from './live.svelte'
 import type { Reading, Tick } from './types'
 
-const empty = { tick: null, connected: false, lastTickAt: null, reading: null, readingAt: null }
+const empty = { tick: null, connected: false, lastTickAt: null, reading: null, readingAt: null, drawBuf: [], dischargeBuf: [] }
 
 describe('applyTick', () => {
   it('records tick, connected and receive time', () => {
     const tick: Tick = { ts_ms: 1, reading: null, comms: { ok: true, last_ok_ms: null, failing_since_ms: null, last_error: null } }
-    expect(applyTick(empty, tick, 42)).toEqual({ tick, connected: true, lastTickAt: 42, reading: null, readingAt: null })
+    expect(applyTick(empty, tick, 42)).toEqual({ tick, connected: true, lastTickAt: 42, reading: null, readingAt: null, drawBuf: [], dischargeBuf: [] })
   })
   it('keeps the last good reading through a failed poll', () => {
     const r = { ts_ms: 1 } as Reading
@@ -15,6 +15,27 @@ describe('applyTick', () => {
     const bad: Tick = { ts_ms: 2, reading: null, comms: { ok: false, last_ok_ms: 1, failing_since_ms: 2, last_error: 'timeout' } }
     const s = applyTick(applyTick(empty, ok, 100), bad, 1100)
     expect(s).toMatchObject({ tick: bad, lastTickAt: 1100, reading: r, readingAt: 100 })
+  })
+})
+
+describe('runtime buffers', () => {
+  const comms = { ok: true, last_ok_ms: 1, failing_since_ms: null, last_error: null }
+  const tick = (o: Partial<Reading>): Tick => ({
+    ts_ms: 1, comms,
+    reading: { ts_ms: 1, load_power_w: 900, pv1_power_w: 200, pv2_power_w: 100, battery_power_w: 600, ...o } as Reading,
+  })
+  it('records max(0, load - pv) and max(0, battery_w) on each good tick', () => {
+    let s = applyTick(empty, tick({}), 1000)
+    s = applyTick(s, tick({ pv1_power_w: 2000, battery_power_w: -800 }), 2000)
+    expect(s.drawBuf).toEqual([[1000, 600], [2000, 0]])
+    expect(s.dischargeBuf).toEqual([[1000, 600], [2000, 0]])
+  })
+  it('skips failed polls and keeps only the last 5 minutes', () => {
+    let s = applyTick(empty, tick({}), 0)
+    s = applyTick(s, { ...tick({}), reading: null, comms: { ...comms, ok: false } }, 1000)
+    expect(s.drawBuf).toHaveLength(1)
+    s = applyTick(s, tick({ load_power_w: 1300 }), 300_001)
+    expect(s.drawBuf).toEqual([[300_001, 1000]])
   })
 })
 

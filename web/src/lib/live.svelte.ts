@@ -1,3 +1,4 @@
+import { pushWindow, WINDOW_MS } from './runtime'
 import type { Reading, Tick } from './types'
 
 export interface LiveState {
@@ -8,17 +9,25 @@ export interface LiveState {
   reading: Reading | null
   /** Receive time of `reading`. */
   readingAt: number | null
+  /** last 5 min of `[receive ms, max(0, load − pv)]`: what the battery would supply if the grid failed now */
+  drawBuf: [number, number][]
+  /** last 5 min of `[receive ms, max(0, battery_w)]`: the actual battery discharge */
+  dischargeBuf: [number, number][]
 }
 
 /** Pure state update for an incoming tick; `now` is the receive time in ms. */
 export function applyTick(state: LiveState, tick: Tick, now: number): LiveState {
-  const good = tick.comms.ok && tick.reading !== null
+  const r = tick.comms.ok ? tick.reading : null
   return {
     tick,
     connected: true,
     lastTickAt: now,
-    reading: good ? tick.reading : state.reading,
-    readingAt: good ? now : state.readingAt,
+    reading: r ?? state.reading,
+    readingAt: r ? now : state.readingAt,
+    drawBuf: r
+      ? pushWindow(state.drawBuf, now, Math.max(0, r.load_power_w - r.pv1_power_w - r.pv2_power_w), WINDOW_MS)
+      : state.drawBuf,
+    dischargeBuf: r ? pushWindow(state.dischargeBuf, now, Math.max(0, r.battery_power_w), WINDOW_MS) : state.dischargeBuf,
   }
 }
 
@@ -43,7 +52,15 @@ export function shouldRecreate(readyState: number, silentMs: number): boolean {
   return readyState === 2 /* EventSource.CLOSED */ || silentMs > SILENCE_MS
 }
 
-export const live = $state<LiveState>({ tick: null, connected: false, lastTickAt: null, reading: null, readingAt: null })
+export const live = $state<LiveState>({
+  tick: null,
+  connected: false,
+  lastTickAt: null,
+  reading: null,
+  readingAt: null,
+  drawBuf: [],
+  dischargeBuf: [],
+})
 
 let attempt = 0
 
