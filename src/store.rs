@@ -464,10 +464,19 @@ impl Store {
         let mut out = Vec::new();
         for row in rows {
             let (id, ts_ms, kind, message, data) = row?;
+            // An unknown kind (e.g. written by a newer build before a rollback)
+            // must not hide the rest of the range.
+            let kind = match serde_json::from_value::<EventKind>(serde_json::Value::String(kind.clone())) {
+                Ok(k) => k,
+                Err(_) => {
+                    tracing::warn!(id, kind = %kind, "store: skipping event with unknown kind");
+                    continue;
+                }
+            };
             out.push(Event {
                 id: Some(id),
                 ts_ms,
-                kind: serde_json::from_value::<EventKind>(serde_json::Value::String(kind))?,
+                kind,
                 message,
                 data: serde_json::from_str(&data)?,
             });
@@ -541,6 +550,26 @@ mod tests {
         assert_eq!(store.last_event_ms(EventKind::BackupShort).unwrap(), Some(9_000));
         assert_eq!(store.last_event_ms(EventKind::DailySummary).unwrap(), Some(12_000));
         assert_eq!(store.last_event_ms(EventKind::GridLost).unwrap(), None);
+    }
+
+    #[test]
+    fn events_skip_unknown_kind() {
+        let (_d, store) = open_tmp();
+        let ev = |ts_ms, kind| Event { id: None, ts_ms, kind, message: "m".into(), data: json!({}) };
+        store.insert_event(&ev(1_000, EventKind::GridLost)).unwrap();
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO events (ts_ms, kind, message, data) VALUES (2000, 'from_the_future', 'x', '{}')",
+                [],
+            )
+            .unwrap();
+        store.insert_event(&ev(3_000, EventKind::GridRestored)).unwrap();
+        let got = store.events(0, 5_000).unwrap();
+        let kinds: Vec<_> = got.iter().map(|e| e.kind).collect();
+        assert_eq!(kinds, vec![EventKind::GridLost, EventKind::GridRestored]);
     }
 
     #[test]
