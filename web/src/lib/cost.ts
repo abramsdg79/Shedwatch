@@ -70,9 +70,12 @@ export function fixedCharges(days: { start: number }[], tariffs: Tariff[]): numb
   return sum
 }
 
-/** Energy cost incl. VAT of the month-to-date daily mean × days in the month. */
-export function monthProjection(mtdKwh: number, daysElapsed: number, daysInMonth: number, t: Tariff): number {
-  if (daysElapsed <= 0) return 0
+/**
+ * Energy cost incl. VAT of the month-to-date daily mean × days in the month;
+ * null when no time has elapsed yet (no mean to project from).
+ */
+export function monthProjection(mtdKwh: number, daysElapsed: number, daysInMonth: number, t: Tariff): number | null {
+  if (daysElapsed <= 0) return null
   return throughBlocks(0, (mtdKwh / daysElapsed) * daysInMonth, t) * (1 + t.vat)
 }
 
@@ -115,7 +118,8 @@ export interface CostView {
     mtd: number
     /** fixed charges for the month's days with data */
     fixedMtd: number
-    projection: number
+    /** null when no time has elapsed this month yet */
+    projection: number | null
     /** the whole month's fixed charges */
     fixedMonth: number
   } | null

@@ -63,7 +63,7 @@
       <p class="month">
         <b>This month</b> ({monthName}): <span class="mono">{rand(view.month.mtd)}</span> for {kwh(view.month.mtdKwh)} so far
         + <span class="mono">{rand(view.month.fixedMtd)}</span> fixed for the days recorded ·
-        estimate for the whole month <span class="mono">≈ {rand(view.month.projection)}</span> + <span class="mono">{rand(view.month.fixedMonth)}</span> fixed,
+        estimate for the whole month <span class="mono">{view.month.projection === null ? '—' : `≈ ${rand(view.month.projection)}`}</span> + <span class="mono">{rand(view.month.fixedMonth)}</span> fixed,
         from the daily average over the {view.month.elapsedDays.toFixed(1)} days since recording began this month{view.month.elapsedDays < 7 ? ', so a rough estimate for now' : ''}.
       </p>
     {/if}

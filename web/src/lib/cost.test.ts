@@ -86,7 +86,7 @@ describe('monthProjection', () => {
   it('prices the daily mean times days in the month through the blocks', () => {
     // 15 kWh/day over 30 days = 450 kWh
     expect(monthProjection(150, 10, 30, t)).toBeCloseTo((350 * 2.9046 + 100 * 3.3318) * 1.15)
-    expect(monthProjection(0, 0, 30, t)).toBe(0)
+    expect(monthProjection(0, 0, 30, t)).toBeNull() // nothing elapsed yet: no projection, not R0
   })
 })
 
@@ -121,7 +121,7 @@ describe('costView', () => {
     expect(v.month!.mtdKwh).toBe(360)
     expect(v.month!.elapsedDays).toBeCloseTo(4.5)
     // 360 kWh over 4.5 days since 1 Nov → 80/day × 30
-    expect(v.month!.projection).toBeCloseTo(monthProjection(360, 4.5, 30, t))
+    expect(v.month!.projection).toBeCloseTo(monthProjection(360, 4.5, 30, t)!)
     expect(v.month!.fixedMtd).toBeCloseTo(5 * 7 * 1.15)
     expect(v.month!.fixedMonth).toBeCloseTo(210 * 1.15)
     expect(v.marginal).toBeCloseTo(3.3318 * 1.15)
@@ -142,7 +142,7 @@ describe('costView', () => {
     const days = [day('2026-11-03', 0, 0, 0), day('2026-11-04', 30, 30, 0.5), day('2026-11-05', 10, 10, 0.25)]
     const v = costView([], days, [t], now)!
     expect(v.month!.elapsedDays).toBeCloseTo(1.5)
-    expect(v.month!.projection).toBeCloseTo(monthProjection(40, 1.5, 30, t))
+    expect(v.month!.projection).toBeCloseTo(monthProjection(40, 1.5, 30, t)!)
   })
 
   it('charges fixed only for days with data', () => {
