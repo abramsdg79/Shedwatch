@@ -11,6 +11,8 @@ use crate::config::SystemConfig;
 
 /// Each stored sample covers this many seconds.
 pub const SLOT_S: i64 = 30;
+/// An hour needs at least half its 30 s slots to get a mean.
+const HOUR_MIN_SAMPLES: u32 = 60;
 /// Solar above this counts as daylight.
 const DAYLIGHT_W: f64 = 50.0;
 /// Solar at or above this share of the home's draw counts as covering it. With
@@ -77,6 +79,8 @@ pub struct Day {
     pub outage_min: f64,
     /// Largest SoC drop across one outage that day.
     pub outage_soc_drop: u8,
+    /// Mean home load (W) per hour slot `[start + h*3600, +3600)`; None under 50% coverage.
+    pub load_hourly: Vec<Option<f64>>,
 }
 
 #[derive(Serialize, Debug, Clone, PartialEq)]
@@ -143,6 +147,7 @@ pub fn analyse(samples: &[Sample], edges: &[i64], system: &SystemConfig) -> Anal
     let mut days: Vec<Day> = (0..n_days)
         .map(|i| Day { start: edges[i], end: edges[i + 1], ..Default::default() })
         .collect();
+    let mut hourly = vec![[(0.0f64, 0u32); 24]; n_days];
     // Index range of each day's samples.
     let mut ranges = vec![(0usize, 0usize); n_days];
     let day_of = |ts: i64| -> Option<usize> {
@@ -185,6 +190,12 @@ pub fn analyse(samples: &[Sample], edges: &[i64], system: &SystemConfig) -> Anal
         let d = &mut days[di];
         let (pv, load, grid, batt) = (s.pv_w as f64, s.load_w as f64, s.grid_w as f64, s.battery_w as f64);
         d.coverage += 1.0;
+        let h = ((s.ts - d.start) / 3600) as usize;
+        if h < 24 {
+            let c = &mut hourly[di][h];
+            c.0 += s.load_w as f64;
+            c.1 += 1;
+        }
 
         // Counters: rises since the previous sample; a drop is the daily reset.
         if let Some(p) = prev {
@@ -255,7 +266,8 @@ pub fn analyse(samples: &[Sample], edges: &[i64], system: &SystemConfig) -> Anal
 
     end_run(&mut run);
 
-    for d in &mut days {
+    for (d, hs) in days.iter_mut().zip(&hourly) {
+        d.load_hourly = hs.iter().map(|&(sum, n)| (n >= HOUR_MIN_SAMPLES).then(|| sum / f64::from(n))).collect();
         let slots = ((d.end - d.start) / SLOT_S).max(1) as f64;
         d.coverage = (d.coverage / slots).min(1.0);
     }
@@ -398,6 +410,18 @@ mod tests {
     /// Full days of 30 s samples from `f(ts)`.
     fn days(n: i64, f: impl Fn(i64) -> Sample) -> Vec<Sample> {
         (0..n * DAY / SLOT_S).map(|k| f(k * SLOT_S)).collect()
+    }
+
+    #[test]
+    fn load_hourly_means_and_gaps() {
+        let mut v: Vec<Sample> = (0..120).map(|k| s(k * SLOT_S, 0.0, 500.0, 0.0, 0.0, 90)).collect();
+        v.extend((0..30).map(|k| s(3600 + k * SLOT_S, 0.0, 900.0, 0.0, 0.0, 90)));
+        let a = analyse(&v, &[0, DAY], &sys());
+        let h = &a.days[0].load_hourly;
+        assert_eq!(h.len(), 24);
+        assert_eq!(h[0], Some(500.0));
+        assert_eq!(h[1], None);
+        assert_eq!(h[2], None);
     }
 
     #[test]

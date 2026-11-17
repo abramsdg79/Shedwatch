@@ -8,7 +8,7 @@ const day = (o: Partial<EnergyDay> = {}): EnergyDay => ({
   home_from_solar: 4, home_from_battery: 1, home_from_grid: 5,
   import_daylight: 2, import_dark: 4, peak_load_w: 2000, peak_load_ts: null, heavy_min: 0,
   peak_pv_w: 1500, soc_min: 90, soc_max: 100, daylight_min: 600, full_daylight_min: 100,
-  outage_min: 0, outage_soc_drop: 0, ...o,
+  outage_min: 0, outage_soc_drop: 0, load_hourly: Array(24).fill(null), ...o,
 })
 
 /** A night from 18:00 to 06:00 using `kwh` evenly. */

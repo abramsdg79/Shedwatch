@@ -126,6 +126,8 @@ export interface EnergyDay {
   full_daylight_min: number
   outage_min: number
   outage_soc_drop: number
+  /** mean home load (W) per hour of the day, null where there is too little data */
+  load_hourly: (number | null)[]
 }
 
 export interface EnergyNight {

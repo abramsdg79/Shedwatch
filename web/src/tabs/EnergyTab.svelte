@@ -1,5 +1,6 @@
 <script lang="ts">
   import EnergyPanel from '../components/EnergyPanel.svelte'
+  import LoadHeatmap from '../components/LoadHeatmap.svelte'
   import RangePicker from '../components/RangePicker.svelte'
   import { energyData } from '../lib/energyData.svelte'
   import { go, route } from '../lib/route.svelte'
@@ -16,6 +17,9 @@
 <main>
   <RangePicker />
   <EnergyPanel bind:view={() => route.metric, (metric) => go({ metric })} />
+  {#if energyData.data?.days.length}
+    <LoadHeatmap days={energyData.data.days} />
+  {/if}
 </main>
 
 <style>
