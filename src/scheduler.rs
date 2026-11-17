@@ -1,20 +1,22 @@
 //! Runs the scheduled alerts: once a minute it checks whether a report is
 //! due and, if so, analyses recent stored data and stores and sends the event.
-//! It also keeps the battery capacity estimate up to date for the alert task.
+//! The daily summary covers yesterday. It also keeps the battery capacity
+//! estimate up to date for the alert task.
 
 use std::time::Duration;
 
-use chrono::{Local, NaiveDate, NaiveTime, TimeZone};
+use chrono::{Datelike, Local, NaiveDate, NaiveTime, TimeZone};
 use tokio::sync::watch;
 
 use crate::alerts::battery_params;
 use crate::clock::now_ms;
-use crate::config::{Config, SystemConfig, parse_hhmm};
+use crate::config::{Config, SystemConfig, Tariff, parse_hhmm};
+use crate::cost::price_days;
 use crate::discord::DiscordHandle;
 use crate::energy::{Analysis, analyse};
 use crate::event::{Event, EventKind};
 use crate::poller::SettingsSnapshot;
-use crate::reports::{due, evening_check, local_midnights};
+use crate::reports::{MIN_NIGHT_COVERAGE, daily_summary, due, evening_check, local_midnights};
 use crate::store::Store;
 
 const WAKE: Duration = Duration::from_secs(60);
@@ -36,6 +38,11 @@ fn analyse_recent(store: &Store, system: &SystemConfig, now_ms: i64) -> anyhow::
     let edges = local_midnights(first, ANALYSIS_DAYS);
     let samples = store.history(edges[0] - SLOT_S, edges[ANALYSIS_DAYS] - 1, usize::MAX)?;
     Ok(analyse(&samples, &edges, system))
+}
+
+/// The capacity estimate in kWh; a non-positive estimate counts as unknown.
+fn estimate_kwh(a: &Analysis) -> Option<f64> {
+    a.capacity_estimate.as_ref().map(|c| c.kwh).filter(|&k| k > 0.0)
 }
 
 /// SoC of the latest stored sample, if it is recent enough.
@@ -62,7 +69,7 @@ fn evening(
     now_ms: i64,
 ) -> anyhow::Result<Evening> {
     let a = analyse_recent(store, system, now_ms)?;
-    let est = a.capacity_estimate.as_ref().map(|c| c.kwh);
+    let est = estimate_kwh(&a);
     let mut out = Evening { capacity_estimate: est, ..Default::default() };
     if !check {
         return Ok(out);
@@ -81,7 +88,7 @@ fn evening(
             out.event = Some(Event { id: None, ts_ms: now_ms, kind: EventKind::BackupShort, message, data });
         }
         None => {
-            let usable = a.nights.iter().filter(|n| n.coverage >= 0.8).count();
+            let usable = a.nights.iter().filter(|n| n.coverage >= MIN_NIGHT_COVERAGE).count();
             out.note = Some(if usable == 0 {
                 "no usable nights in the last week; silent".into()
             } else {
@@ -90,6 +97,29 @@ fn evening(
         }
     }
     Ok(out)
+}
+
+/// The daily summary event for the local day before `now_ms`. Analyses from
+/// the 1st of that day's month so the tariff blocks start in the right place.
+fn summary(store: &Store, system: &SystemConfig, tariffs: &[Tariff], now_ms: i64) -> anyhow::Result<Event> {
+    let today = local_day(now_ms).ok_or_else(|| anyhow::anyhow!("invalid time {now_ms}"))?;
+    let yesterday = today.pred_opt().ok_or_else(|| anyhow::anyhow!("no day before {today}"))?;
+    let first = yesterday.with_day(1).expect("day 1 exists");
+    let n_days = (today - first).num_days() as usize;
+    let edges = local_midnights(first, n_days);
+    let samples = store.history(edges[0] - SLOT_S, edges[n_days] - 1, usize::MAX)?;
+    let a = analyse(&samples, &edges, system);
+    let dates: Vec<NaiveDate> = first.iter_days().take(n_days).collect();
+    let priced = |kwh: fn(&crate::energy::Day) -> f64| {
+        let days: Vec<(NaiveDate, f64)> = dates.iter().zip(&a.days).map(|(&d, day)| (d, kwh(day))).collect();
+        price_days(&days, tariffs).last().copied().flatten()
+    };
+    let grid = priced(|d| d.totals.import);
+    let without = priced(|d| d.totals.load);
+    let day = a.days.last().ok_or_else(|| anyhow::anyhow!("no day analysed"))?;
+    let outages: Vec<_> = a.outages.iter().filter(|o| o.start >= day.start && o.start < day.end).cloned().collect();
+    let (message, data) = daily_summary(day, grid, without, &outages, yesterday);
+    Ok(Event { id: None, ts_ms: now_ms, kind: EventKind::DailySummary, message, data })
 }
 
 fn local_day(ts_ms: i64) -> Option<NaiveDate> {
@@ -124,6 +154,7 @@ pub async fn run(
     let system = cfg.system.clone();
     // Validated at load; the fallback only covers configs built in code.
     let evening_at = parse_hhmm(&cfg.alerts.evening_check_at).unwrap_or(NaiveTime::from_hms_opt(21, 0, 0).unwrap());
+    let summary_at = parse_hhmm(&cfg.alerts.daily_summary_at).unwrap_or(NaiveTime::from_hms_opt(7, 0, 0).unwrap());
     let send_est = |est: Option<f64>| {
         est_tx.send_if_modified(|cur| {
             let changed = *cur != est;
@@ -138,11 +169,17 @@ pub async fn run(
             .await
             .flatten()
             .and_then(local_day);
+    let st = store.clone();
+    let mut last_summary: Option<NaiveDate> =
+        blocking("reading last daily summary", move || st.last_event_ms(EventKind::DailySummary))
+            .await
+            .flatten()
+            .and_then(local_day);
 
     // The capacity estimate once at start.
     let (st, sys) = (store.clone(), system.clone());
     if let Some(a) = blocking("start-up analysis", move || analyse_recent(&st, &sys, now_ms())).await {
-        let est = a.capacity_estimate.map(|c| c.kwh);
+        let est = estimate_kwh(&a);
         tracing::info!("scheduler: capacity estimate {}", est.map_or("unknown".into(), |k| format!("{k:.1} kWh")));
         send_est(est);
     }
@@ -173,6 +210,17 @@ pub async fn run(
             } else if check {
                 tracing::info!("scheduler: evening check: {}", ev.note.as_deref().unwrap_or("silent"));
             }
+        }
+        if cfg.alerts.daily_summary && due(local_now, summary_at, last_summary) {
+            let (st, sys, tariffs) = (store.clone(), system.clone(), cfg.tariff.clone());
+            let Some(event) = blocking("daily summary", move || summary(&st, &sys, &tariffs, now)).await else {
+                continue; // retried next minute while still due
+            };
+            last_summary = Some(local_now.date());
+            tracing::info!("scheduler: daily summary: {}", event.data["text"].as_str().unwrap_or("").replace('\n', "; "));
+            let (st, e) = (store.clone(), event.clone());
+            blocking("storing daily summary event", move || st.insert_event(&e)).await;
+            discord.notify(event);
         }
     }
 }
@@ -266,5 +314,54 @@ mod tests {
         .expect("start-up estimate (none: empty store) sent");
         let _ = stop_tx.send(true);
         tokio::time::timeout(Duration::from_secs(5), task).await.unwrap().unwrap();
+    }
+
+    #[test]
+    fn summary_of_yesterday_without_data() {
+        let (_d, store) = tmp();
+        let now = now_ms();
+        let ev = summary(&store, &SystemConfig::default(), &[], now).unwrap();
+        assert_eq!(ev.kind, EventKind::DailySummary);
+        assert_eq!(ev.ts_ms, now);
+        let yesterday = local_day(now).unwrap().pred_opt().unwrap();
+        assert_eq!(ev.data["date"], yesterday.format("%Y-%m-%d").to_string());
+        assert_eq!(ev.data["text"], "No data recorded for this day.");
+    }
+
+    #[test]
+    fn summary_prices_yesterday_after_earlier_days_of_the_month() {
+        let (_d, store) = tmp();
+        // Noon on 3 Nov: yesterday is 2 Nov; 1 Nov's import sets the block position.
+        let noon = Local.from_local_datetime(&NaiveDate::from_ymd_opt(2026, 11, 3).unwrap().and_hms_opt(12, 0, 0).unwrap());
+        let now = noon.earliest().unwrap().timestamp_millis();
+        let edges = local_midnights(NaiveDate::from_ymd_opt(2026, 11, 1).unwrap(), 2);
+        // Daily import counters: 340 kWh on 1 Nov, then 20 kWh on 2 Nov (reset at midnight).
+        let put = |ts: i64, import: f32, connected: bool| {
+            let mut s = sample(ts, 50);
+            s.day_grid_import_kwh = import;
+            s.day_load_kwh = import;
+            s.grid_connected = connected;
+            store.insert_sample(&s).unwrap();
+        };
+        put(edges[0] - SLOT_S, 0.0, true);
+        put(edges[0] + 3600, 0.0, true);
+        put(edges[1] - 60, 340.0, true);
+        put(edges[1] + 60, 0.0, true);
+        put(edges[1] + 3600, 10.0, false);
+        put(edges[1] + 3630, 10.0, true);
+        put(edges[2] - 60, 20.0, true);
+        let t = Tariff {
+            from: NaiveDate::from_ymd_opt(2026, 7, 1).unwrap(),
+            vat: 0.15,
+            fixed_monthly: 0.0,
+            fixed_daily: 0.0,
+            blocks: vec![(350.0, 2.9046), (150.0, 3.3318), (0.0, 3.7964)],
+        };
+        let ev = summary(&store, &SystemConfig::default(), &[t], now).unwrap();
+        assert_eq!(ev.data["date"], "2026-11-02");
+        let cost = ev.data["cost"].as_f64().expect("priced");
+        let expect = (10.0 * 2.9046 + 10.0 * 3.3318) * 1.15;
+        assert!((cost - expect).abs() < 1e-6, "{cost} vs {expect}");
+        assert_eq!(ev.data["outages"], 1, "{}", ev.data);
     }
 }

@@ -22,6 +22,12 @@ pub fn format_duration(secs: i64) -> String {
     }
 }
 
+/// An estimated length of time in whole minutes: "≈ 45 min" or "≈ 1 h 18 min".
+pub fn approx_minutes(minutes: i64) -> String {
+    let m = minutes.max(0);
+    if m < 60 { format!("≈ {m} min") } else { format!("≈ {} h {} min", m / 60, m % 60) }
+}
+
 /// Local wall-clock "HH:MM" for a Unix timestamp in ms.
 pub fn local_hhmm(ts_ms: i64) -> String {
     chrono::Local
@@ -306,13 +312,9 @@ impl AlertEngine {
         self.runtime_fired = true;
         let minutes = minutes_f.floor() as i64;
         let until_ms = ts + (minutes_f * 60_000.0).round() as i64;
-        let left = if minutes >= 60 {
-            format!("{} h {} min", minutes / 60, minutes % 60)
-        } else {
-            format!("{minutes} min")
-        };
         let text = format!(
-            "Battery {soc}% · ≈ {left} left at {} · until about {}",
+            "Battery {soc}% · {} left at {} · until about {}",
+            approx_minutes(minutes),
             crate::discord::format_power(mean_w),
             local_hhmm(until_ms)
         );
@@ -679,6 +681,16 @@ mod tests {
         assert_eq!(format_duration(720), "12m");
         assert_eq!(format_duration(8880), "2h 28m");
         assert_eq!(format_duration(97200), "1d 3h");
+    }
+
+    #[test]
+    fn approx_minutes_cases() {
+        assert_eq!(approx_minutes(0), "≈ 0 min");
+        assert_eq!(approx_minutes(45), "≈ 45 min");
+        assert_eq!(approx_minutes(59), "≈ 59 min");
+        assert_eq!(approx_minutes(60), "≈ 1 h 0 min");
+        assert_eq!(approx_minutes(78), "≈ 1 h 18 min");
+        assert_eq!(approx_minutes(-3), "≈ 0 min");
     }
 
     fn cfg_soc(thresholds: Vec<u8>, h: u8) -> AlertEngine {
