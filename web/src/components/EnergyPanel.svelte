@@ -24,7 +24,8 @@
 
   interface Props {
     view: View
-    onclose: () => void
+    /** shows a close button when given */
+    onclose?: () => void
     /** the inverter's settings, when read */
     settings: InverterSettings | null
   }
@@ -249,7 +250,7 @@
           <button type="button" aria-pressed={activeTab === k} onclick={() => pick(k as '7d' | '30d' | 'custom')}>{l}</button>
         {/each}
       </div>
-      <button type="button" class="close" aria-label="Close energy panel" onclick={onclose}>×</button>
+      {#if onclose}<button type="button" class="close" aria-label="Close energy panel" onclick={onclose}>×</button>{/if}
     </div>
   </header>
 

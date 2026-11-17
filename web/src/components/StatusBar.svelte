@@ -1,4 +1,5 @@
 <script lang="ts">
+  import type { Snippet } from 'svelte'
   import { hms, type Comms } from '../lib/outage'
 
   interface Props {
@@ -10,8 +11,10 @@
     comms: Comms
     stale: boolean
     now: number
+    /** navigation shown at the end of the bar (its own row on narrow screens) */
+    nav?: Snippet
   }
-  let { name, gridConnected, downSince, comms, stale, now }: Props = $props()
+  let { name, gridConnected, downSince, comms, stale, now, nav }: Props = $props()
 
   // Announced only when it changes, not every second.
   const announce = $derived(
@@ -56,6 +59,7 @@
       <span class="live waiting">{comms.text}</span>
     {/if}
   </div>
+  {#if nav}<div class="nav">{@render nav()}</div>{/if}
   <span class="sr-only" role="status">{announce}</span>
 </header>
 
@@ -86,6 +90,15 @@
     font-size: 1.125rem;
     font-weight: 650;
     letter-spacing: -0.01em;
+  }
+  .nav {
+    margin-left: auto;
+  }
+  @media (max-width: 719px) {
+    .nav {
+      flex-basis: 100%;
+      margin-left: 0;
+    }
   }
   .state {
     display: flex;

@@ -1,16 +1,13 @@
 <script lang="ts">
-  import type { Metric, View } from '../lib/analysis'
   import { kwh } from '../lib/format'
+  import { go } from '../lib/route.svelte'
   import type { Reading } from '../lib/types'
 
   interface Props {
     reading: Reading | null
     now: number
-    /** what the Energy panel shows, null when it is closed */
-    selected: View | null
-    onselect: (m: Metric) => void
   }
-  let { reading, now, selected, onselect }: Props = $props()
+  let { reading, now }: Props = $props()
 
   const tiles = $derived([
     { key: 'pv', label: 'Solar', colour: 'var(--pv)', v: reading?.day_pv_kwh },
@@ -39,11 +36,10 @@
         type="button"
         class="tile panel"
         style:--c={t.colour}
-        aria-pressed={selected === t.key}
-        title={selected === t.key ? 'Close the daily history' : `Show daily ${t.label.toLowerCase()} history`}
-        onclick={() => onselect(t.key)}
+        title="Open in Energy: daily {t.label.toLowerCase()} history"
+        onclick={() => go({ tab: 'energy', metric: t.key })}
       >
-        <span class="label">{t.label} <span class="more" aria-hidden="true">{selected === t.key ? '▴' : '▾'}</span></span>
+        <span class="label">{t.label}</span>
         <span class="value mono"><span class="num">{num}</span> <span class="unit">{unit}</span></span>
       </button>
     {/each}
@@ -102,10 +98,6 @@
   .tile:hover {
     border-color: var(--line-strong);
   }
-  .tile[aria-pressed='true'] {
-    border-color: var(--c);
-    background: var(--panel-2);
-  }
   .tile:focus-visible {
     outline: 2px solid var(--grid);
     outline-offset: 2px;
@@ -115,16 +107,6 @@
     justify-content: space-between;
     font-size: 0.8125rem;
     color: var(--muted);
-  }
-  .more {
-    color: var(--faint);
-    font-size: 0.6875rem;
-    opacity: 0;
-    transition: opacity 0.15s;
-  }
-  .tile:hover .more,
-  .tile[aria-pressed='true'] .more {
-    opacity: 1;
   }
   .value {
     color: var(--c);
