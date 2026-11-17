@@ -16,13 +16,30 @@ sudo make install   # does not build; needs the release binary to exist
 Install creates the `sunsynk` user (in `dialout`), copies the binary, systemd unit and udev rule (giving `/dev/sunsynk`), and installs `/etc/sunsynk-monitor/config.toml` (mode 0640, root:sunsynk) only if it does not already exist.
 
 ### Updating
-Once installed, `./deploy/update.sh` (as your normal user) runs the tests, builds, installs with sudo, restarts the service and checks it is serving again. Config and database are kept. `--skip-tests` skips the tests; `--pull` does `git pull --ff-only` first.
+Once installed, `./deploy/update.sh` (as your normal user) runs the tests, builds, then with sudo stops the service, backs up the database, installs, starts the service again and checks it is serving. Config and database are kept. `--skip-tests` skips the tests; `--pull` does `git pull --ff-only` first.
+
+### Upgrading
+The database schema is migrated on the first start of a newer build, and the migration is one-way: an older build refuses a database at a newer schema (schema 2 adds the settings history and the grid min/max columns). So before installing, `update.sh` copies the database, and its `-wal`/`-shm` files if present, next to it as `sunsynk.db.bak-<rev>-<YYYYmmdd-HHMMSS>` (`sunsynk.db-wal.bak-…`, `sunsynk.db-shm.bak-…`), where `<rev>` is the build being installed. It reads the path from `[storage] path` in the config; set `SUNSYNK_DB` to override it. The backups are not cleaned up; delete old ones yourself.
+
+To roll back:
+1. `sudo systemctl stop sunsynk-monitor`
+2. Restore the backup from before the upgrade, removing the current `-wal`/`-shm` files first so they are not replayed onto it:
+   ```
+   cd /var/lib/sunsynk-monitor
+   sudo rm -f sunsynk.db-wal sunsynk.db-shm
+   sudo cp -p sunsynk.db.bak-<rev>-<stamp> sunsynk.db
+   # and, if they were backed up:
+   sudo cp -p sunsynk.db-wal.bak-<rev>-<stamp> sunsynk.db-wal
+   sudo cp -p sunsynk.db-shm.bak-<rev>-<stamp> sunsynk.db-shm
+   ```
+   Samples recorded since the upgrade are lost.
+3. Check out the older build, `make build`, `sudo make install`, then `sudo systemctl start sunsynk-monitor`.
 
 ## Configure
 Edit `/etc/sunsynk-monitor/config.toml` (example: `deploy/config.example.toml`). Set `slave_id`, `baud` and the alert thresholds as needed.
 
 ### System size
-The `[system]` section describes the inverter, battery and panels for the Energy panel (click any Today tile): daily history, an "is it big enough?" check and a night battery planner. Set `battery_kwh` to the usable battery size; until then it is estimated from discharges once there is enough to go on.
+The `[system]` section describes the inverter, battery and panels. The dashboard has four tabs: Live, Energy, Battery and Inverter. Clicking a Today tile on Live opens the Energy tab on that figure: daily history, an "is it big enough?" check, solar strings and the load heatmap, plus the cost card when a `[[tariff]]` is set (below). The Battery tab has the backup runtime, the night battery planner and the grid outage report; the Inverter tab has the health panel (with the inverter's clock), the system mode and time-of-use slots, and the settings history. Set `battery_kwh` to the usable battery size; until then it is estimated from discharges once there is enough to go on.
 
 ### Tariff
 Add a `[[tariff]]` section (there is a commented example at the end of `deploy/config.example.toml`) to see the Energy tab's cost card in rand, and what the night planner's battery use is worth. Without one the card shows kWh only.

@@ -2,8 +2,15 @@
 # Rebuild and redeploy sunsynk-monitor on this machine.
 #
 # Run as your normal user from anywhere in the repo:  ./deploy/update.sh
-# It builds and tests as you, then uses sudo only to install and restart.
-# Config (/etc/sunsynk-monitor) and the database (/var/lib/sunsynk-monitor) are kept.
+# It builds and tests as you, then uses sudo only to stop the service, back up
+# the database, install and start it again. Config (/etc/sunsynk-monitor) and
+# the database (/var/lib/sunsynk-monitor) are kept.
+#
+# Before installing, it copies the database (and its -wal/-shm files) next to
+# itself as <db>.bak-<rev>-<YYYYmmdd-HHMMSS>: a newer build may migrate the
+# schema one way, so that copy is what you restore to roll back (see README).
+# The database path is [storage] path in the config ($SUNSYNK_CONFIG, default
+# /etc/sunsynk-monitor/config.toml); set SUNSYNK_DB to override it.
 #
 # Options:
 #   --skip-tests   don't run the Rust and web test suites first
@@ -12,13 +19,15 @@ set -euo pipefail
 
 SERVICE=sunsynk-monitor
 URL=${SUNSYNK_URL:-http://localhost:8080}
+CONFIG=${SUNSYNK_CONFIG:-/etc/sunsynk-monitor/config.toml}
+DEFAULT_DB=/var/lib/sunsynk-monitor/sunsynk.db
 skip_tests=0
 pull=0
 for arg in "$@"; do
   case $arg in
     --skip-tests) skip_tests=1 ;;
     --pull) pull=1 ;;
-    -h|--help) sed -n '2,10p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,17p' "$0"; exit 0 ;;
     *) echo "unknown option: $arg" >&2; exit 2 ;;
   esac
 done
@@ -51,11 +60,49 @@ fi
 step "Building $rev"
 make build
 
+# The database path: SUNSYNK_DB, else [storage] path in the config (readable
+# by root and the sunsynk group only, hence sudo), else the default.
+db_path() {
+  if [[ -n "${SUNSYNK_DB:-}" ]]; then
+    echo "$SUNSYNK_DB"
+    return
+  fi
+  local p=""
+  if sudo test -r "$CONFIG"; then
+    p=$(sudo awk '
+      /^[[:space:]]*\[/ { in_storage = ($0 ~ /^[[:space:]]*\[storage\][[:space:]]*(#.*)?$/) ; next }
+      in_storage && /^[[:space:]]*path[[:space:]]*=/ {
+        sub(/^[^=]*=[[:space:]]*"/, ""); sub(/".*$/, ""); print; exit
+      }' "$CONFIG")
+  fi
+  echo "${p:-$DEFAULT_DB}"
+}
+
+step "Stopping $SERVICE (sudo)"
+sudo systemctl stop "$SERVICE"
+stopped=1
+trap 'if (( stopped )); then echo "Update failed with $SERVICE stopped; start it with: sudo systemctl start $SERVICE" >&2; fi' EXIT
+
+db=$(db_path)
+stamp=$(date +%Y%m%d-%H%M%S)
+step "Backing up $db"
+if sudo test -e "$db"; then
+  for f in "$db" "$db-wal" "$db-shm"; do
+    if sudo test -e "$f"; then
+      sudo cp -p "$f" "$f.bak-$rev-$stamp"
+      echo "  $f -> $f.bak-$rev-$stamp"
+    fi
+  done
+else
+  echo "  no database at $db yet; nothing to back up"
+fi
+
 step "Installing (sudo)"
 sudo make install
 
-step "Restarting $SERVICE"
-sudo systemctl restart "$SERVICE"
+step "Starting $SERVICE"
+sudo systemctl start "$SERVICE"
+stopped=0
 
 step "Checking it came back"
 for _ in $(seq 1 20); do
