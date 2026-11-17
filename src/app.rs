@@ -15,6 +15,7 @@ use crate::alerts::{AlertEngine, BatteryParams, battery_params};
 use crate::clock::now_ms;
 use crate::config::{Config, SystemConfig};
 use crate::discord::{DiscordHandle, DiscordNotifier};
+use crate::event::EventKind;
 use crate::poller::{Hub, SettingsSnapshot, Tick, run_poller};
 use crate::source::Source;
 use crate::store::Store;
@@ -235,6 +236,28 @@ async fn handle_tick(engine: &mut AlertEngine, t: &Tick, store: &Store, discord:
     }
 }
 
+/// The open outage's start (if any) and whether a `runtime_low` was already
+/// stored during it, so a restart mid-outage neither loses the outage start
+/// nor repeats the low-runtime alert.
+fn open_outage_state(store: &Store) -> (Option<i64>, bool) {
+    let open = match store.last_open_grid_lost_ms() {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::warn!("store: could not read open outage: {e:#}");
+            return (None, false);
+        }
+    };
+    let Some(start) = open else { return (None, false) };
+    let fired = match store.last_event_ms(EventKind::RuntimeLow) {
+        Ok(last) => last.is_some_and(|t| t >= start),
+        Err(e) => {
+            tracing::warn!("store: could not read last runtime alert: {e:#}");
+            false
+        }
+    };
+    (open, fired)
+}
+
 /// Starts all tasks and the HTTP server; returns once the listener is bound.
 pub async fn start(cfg: Config) -> anyhow::Result<RunningApp> {
     log_config(&cfg);
@@ -263,13 +286,7 @@ pub async fn start(cfg: Config) -> anyhow::Result<RunningApp> {
         cfg.poll.store_every_s,
         store.clone(),
     ));
-    let open_outage = match store.last_open_grid_lost_ms() {
-        Ok(v) => v,
-        Err(e) => {
-            tracing::warn!("store: could not read open outage: {e:#}");
-            None
-        }
-    };
+    let (open_outage, runtime_fired) = open_outage_state(&store);
     let settings_log = tokio::spawn(crate::settings_log::run(
         hub.settings.clone(),
         store.clone(),
@@ -288,7 +305,9 @@ pub async fn start(cfg: Config) -> anyhow::Result<RunningApp> {
     let alerts = tokio::spawn(alert_task(
         alert_rx,
         stop_rx,
-        AlertEngine::new(cfg.alerts.clone()).with_open_outage(open_outage),
+        AlertEngine::new(cfg.alerts.clone())
+            .with_open_outage(open_outage)
+            .with_runtime_fired(runtime_fired),
         BatteryInputs {
             system: cfg.system.clone(),
             settings: hub.settings.clone(),
@@ -362,6 +381,23 @@ async fn run_app(mut app: RunningApp, shutdown: impl Future<Output = ()>) -> any
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn open_outage_state_seeds_runtime_fired() {
+        use crate::event::Event;
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("t.db")).unwrap();
+        let ev = |ts_ms, kind| Event { id: None, ts_ms, kind, message: "m".into(), data: serde_json::json!({}) };
+        assert_eq!(open_outage_state(&store), (None, false));
+        // A runtime alert from an earlier outage does not count.
+        store.insert_event(&ev(1_000, EventKind::GridLost)).unwrap();
+        store.insert_event(&ev(2_000, EventKind::RuntimeLow)).unwrap();
+        store.insert_event(&ev(3_000, EventKind::GridRestored)).unwrap();
+        store.insert_event(&ev(10_000, EventKind::GridLost)).unwrap();
+        assert_eq!(open_outage_state(&store), (Some(10_000), false));
+        store.insert_event(&ev(20_000, EventKind::RuntimeLow)).unwrap();
+        assert_eq!(open_outage_state(&store), (Some(10_000), true));
+    }
 
     fn sim_cfg(dir: &std::path::Path) -> Config {
         let mut cfg = Config::default();

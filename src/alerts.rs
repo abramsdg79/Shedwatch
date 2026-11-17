@@ -103,6 +103,8 @@ pub struct AlertEngine {
     outage_start_ms: Option<i64>,
     /// Outage start recorded before a restart; used only if the first reading has the grid down.
     seeded_outage_ms: Option<i64>,
+    /// RuntimeLow already sent for the seeded outage; used only if the first reading has the grid down.
+    seeded_runtime_fired: bool,
     // soc: one armed flag per threshold; None until initialised
     soc_armed: Option<Vec<bool>>,
     // faults (confirmed code list; changes are debounced like the grid)
@@ -140,6 +142,7 @@ impl AlertEngine {
             grid_pending: None,
             outage_start_ms: None,
             seeded_outage_ms: None,
+            seeded_runtime_fired: false,
             soc_armed: None,
             faults: None,
             fault_pending: None,
@@ -156,6 +159,14 @@ impl AlertEngine {
     /// "restored" message covers the whole outage. Emits nothing at startup.
     pub fn with_open_outage(mut self, outage_start_ms: Option<i64>) -> Self {
         self.seeded_outage_ms = outage_start_ms;
+        self
+    }
+
+    /// Marks the seeded outage as already alerted for low runtime (a
+    /// `runtime_low` stored after it began), so a restart does not repeat it.
+    /// Applies only if the first reading has the grid down, like `with_open_outage`.
+    pub fn with_runtime_fired(mut self, fired: bool) -> Self {
+        self.seeded_runtime_fired = fired;
         self
     }
 
@@ -213,8 +224,10 @@ impl AlertEngine {
             self.grid = Some(r.grid_connected);
             if !r.grid_connected {
                 self.outage_start_ms = Some(self.seeded_outage_ms.unwrap_or(ts));
+                self.runtime_fired = self.seeded_outage_ms.is_some() && self.seeded_runtime_fired;
             }
             self.seeded_outage_ms = None;
+            self.seeded_runtime_fired = false;
             return;
         };
         if r.grid_connected == confirmed {
@@ -983,6 +996,35 @@ mod tests {
         assert_eq!(rl.len(), 1);
         assert_eq!(rl[0].data["minutes"], 0);
         assert!(rl[0].data["text"].as_str().unwrap().contains("Battery at shutdown level"));
+    }
+
+    #[test]
+    fn seeded_runtime_fired_suppresses_repeat_while_grid_down() {
+        let mut e = AlertEngine::new(AlertsConfig::default())
+            .with_open_outage(Some(T0 - 3_600_000))
+            .with_runtime_fired(true);
+        e.set_battery(batt(Some(11.0)));
+        let all: Vec<Event> = (0..400).flat_map(|t| e.on_tick(&otick(t, false, 25, 1000))).collect();
+        assert!(runtime(&all).is_empty(), "{all:?}");
+    }
+
+    #[test]
+    fn seeded_runtime_fired_does_not_cover_a_new_outage() {
+        let mut e = AlertEngine::new(AlertsConfig::default())
+            .with_open_outage(Some(T0 - 3_600_000))
+            .with_runtime_fired(true);
+        e.set_battery(batt(Some(11.0)));
+        // Grid back at start-up: the seed is dropped; a new outage alerts.
+        let all = outage(&mut e, 0..400, 25, 1000);
+        assert_eq!(runtime(&all).len(), 1, "{all:?}");
+    }
+
+    #[test]
+    fn unseeded_restart_during_outage_alerts() {
+        let mut e = AlertEngine::new(AlertsConfig::default()).with_open_outage(Some(T0 - 3_600_000));
+        e.set_battery(batt(Some(11.0)));
+        let all: Vec<Event> = (0..400).flat_map(|t| e.on_tick(&otick(t, false, 25, 1000))).collect();
+        assert_eq!(runtime(&all).len(), 1);
     }
 
     #[test]
