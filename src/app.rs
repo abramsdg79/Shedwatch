@@ -38,6 +38,7 @@ pub struct RunningApp {
     poller: JoinHandle<()>,
     aggregator: JoinHandle<()>,
     alerts: JoinHandle<()>,
+    settings_log: JoinHandle<()>,
 }
 
 impl RunningApp {
@@ -45,8 +46,8 @@ impl RunningApp {
         self.addr
     }
 
-    /// Resolves with a description when a core task (poller, aggregator or
-    /// alerts) ends or panics while the app is not shutting down.
+    /// Resolves with a description when a core task (poller, aggregator,
+    /// alerts or settings log) ends or panics while the app is not shutting down.
     async fn failed(&mut self) -> String {
         match self.failures.recv().await {
             Some(msg) => msg,
@@ -72,6 +73,7 @@ impl RunningApp {
         let _ = self.poller.await;
         let _ = self.aggregator.await;
         let _ = self.alerts.await;
+        let _ = self.settings_log.await;
         tracing::info!("shutdown complete");
     }
 }
@@ -233,6 +235,11 @@ pub async fn start(cfg: Config) -> anyhow::Result<RunningApp> {
             None
         }
     };
+    let settings_log = tokio::spawn(crate::settings_log::run(
+        hub.settings.clone(),
+        store.clone(),
+        stop_rx.clone(),
+    ));
     let alerts = tokio::spawn(alert_task(
         alert_rx,
         stop_rx,
@@ -247,8 +254,12 @@ pub async fn start(cfg: Config) -> anyhow::Result<RunningApp> {
         now_ms,
     ));
     let poller_abort = poller.abort_handle();
-    let (aggregator, alerts, poller) =
-        (sup("aggregator", aggregator), sup("alerts", alerts), sup("poller", poller));
+    let (aggregator, alerts, poller, settings_log) = (
+        sup("aggregator", aggregator),
+        sup("alerts", alerts),
+        sup("poller", poller),
+        sup("settings_log", settings_log),
+    );
 
     let app = router(AppState { hub_tx: hub.tx, latest: hub.latest, settings: hub.settings, store, system: cfg.system.clone() });
     let (http_stop, http_stop_rx) = oneshot::channel::<()>();
@@ -262,7 +273,19 @@ pub async fn start(cfg: Config) -> anyhow::Result<RunningApp> {
     });
     tracing::info!("listening on http://{addr}");
 
-    Ok(RunningApp { addr, stopping, poller_abort, failures, stop, http_stop, http, poller, aggregator, alerts })
+    Ok(RunningApp {
+        addr,
+        stopping,
+        poller_abort,
+        failures,
+        stop,
+        http_stop,
+        http,
+        poller,
+        aggregator,
+        alerts,
+        settings_log,
+    })
 }
 
 /// Runs until `shutdown` completes, then stops cleanly. If a core task dies

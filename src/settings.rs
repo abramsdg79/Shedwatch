@@ -7,6 +7,11 @@ use serde::Serialize;
 /// (start register, count): 217..=280 in one read.
 pub const SETTINGS_BLOCK: (u16, u16) = (217, 64);
 
+/// Registers in the block that change on their own (live values, not
+/// settings); the settings log ignores them when deciding whether anything
+/// changed. None known yet.
+pub const VOLATILE: &[u16] = &[];
+
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Slot {
     /// "HH:MM"

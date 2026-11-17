@@ -9,6 +9,7 @@ pub mod event;
 pub mod poller;
 pub mod reading;
 pub mod settings;
+pub mod settings_log;
 pub mod registers;
 pub mod source;
 pub mod store;

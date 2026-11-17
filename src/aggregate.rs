@@ -29,6 +29,13 @@ pub struct Sample {
     pub day_grid_export_kwh: f32,
     pub day_battery_charge_kwh: f32,
     pub day_battery_discharge_kwh: f32,
+    /// Grid voltage/frequency extremes over the window's grid-connected
+    /// readings; `None` when the grid was never connected (or for samples
+    /// stored before schema 2).
+    pub grid_v_min: Option<f32>,
+    pub grid_v_max: Option<f32>,
+    pub grid_hz_min: Option<f32>,
+    pub grid_hz_max: Option<f32>,
 }
 
 /// Running sums for the currently open window.
@@ -41,7 +48,17 @@ struct Window {
     grid: f64,
     battery: f64,
     inverter: f64,
+    /// (min, max) over grid-connected readings only.
+    grid_v: Option<(f32, f32)>,
+    grid_hz: Option<(f32, f32)>,
     latest: Reading,
+}
+
+fn widen(range: &mut Option<(f32, f32)>, v: f32) {
+    *range = Some(match *range {
+        Some((lo, hi)) => (lo.min(v), hi.max(v)),
+        None => (v, v),
+    });
 }
 
 impl Window {
@@ -55,6 +72,8 @@ impl Window {
             grid: 0.0,
             battery: 0.0,
             inverter: 0.0,
+            grid_v: None,
+            grid_hz: None,
             latest: r.clone(),
         };
         w.add(r);
@@ -69,6 +88,10 @@ impl Window {
         self.grid += f64::from(r.grid_power_w);
         self.battery += f64::from(r.battery_power_w);
         self.inverter += f64::from(r.inverter_power_w);
+        if r.grid_connected {
+            widen(&mut self.grid_v, r.grid_voltage);
+            widen(&mut self.grid_hz, r.grid_frequency);
+        }
         self.latest = r.clone();
     }
 
@@ -102,6 +125,10 @@ impl Window {
             day_grid_export_kwh: r.day_grid_export_kwh,
             day_battery_charge_kwh: r.day_battery_charge_kwh,
             day_battery_discharge_kwh: r.day_battery_discharge_kwh,
+            grid_v_min: self.grid_v.map(|(lo, _)| lo),
+            grid_v_max: self.grid_v.map(|(_, hi)| hi),
+            grid_hz_min: self.grid_hz.map(|(lo, _)| lo),
+            grid_hz_max: self.grid_hz.map(|(_, hi)| hi),
         }
     }
 }
@@ -210,5 +237,32 @@ mod tests {
         assert_eq!(s.ts, 60);
         let s = a.push(&reading(31, 1000, 50)).unwrap();
         assert_eq!(s.ts, 30);
+    }
+
+    #[test]
+    fn aggregator_tracks_grid_min_max() {
+        let mut a = Aggregator::new(30);
+        let grid = |t: i64, v: f32, hz: f32, connected: bool| {
+            let mut r = reading(t, 1000, 50);
+            r.grid_connected = connected;
+            r.grid_voltage = v;
+            r.grid_frequency = hz;
+            r
+        };
+        a.push(&grid(0, 228.0, 50.0, true));
+        a.push(&grid(1, 231.0, 50.1, true));
+        a.push(&grid(2, 205.0, 49.9, true));
+        // Disconnected readings are left out even when the meter shows something.
+        a.push(&grid(3, 120.0, 45.0, false));
+        a.push(&grid(4, 260.0, 55.0, false));
+        let s = a.push(&grid(30, 0.0, 0.0, false)).expect("window closes");
+        assert_eq!((s.grid_v_min, s.grid_v_max), (Some(205.0), Some(231.0)));
+        assert_eq!((s.grid_hz_min, s.grid_hz_max), (Some(49.9), Some(50.1)));
+        // A window with no connected readings has no extremes.
+        let s = a.flush().unwrap();
+        assert_eq!(
+            (s.grid_v_min, s.grid_v_max, s.grid_hz_min, s.grid_hz_max),
+            (None, None, None, None)
+        );
     }
 }

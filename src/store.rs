@@ -3,13 +3,13 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, anyhow};
-use rusqlite::{Connection, Row, params};
+use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use crate::aggregate::Sample;
 use crate::event::{Event, EventKind};
 
 const SAMPLE_SECS: i64 = 30;
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 
 #[derive(Clone)]
 pub struct Store {
@@ -44,10 +44,28 @@ CREATE TABLE events (
 CREATE INDEX events_ts_ms ON events(ts_ms);
 ";
 
+/// Grid voltage/frequency extremes per sample (NULL for samples stored before
+/// this migration) and a log of the inverter's settings block (registers
+/// 217..=280 as a JSON array), one row per change.
+const MIGRATION_2: &str = "
+ALTER TABLE samples ADD COLUMN grid_v_min REAL;
+ALTER TABLE samples ADD COLUMN grid_v_max REAL;
+ALTER TABLE samples ADD COLUMN grid_hz_min REAL;
+ALTER TABLE samples ADD COLUMN grid_hz_max REAL;
+CREATE TABLE settings_log (
+    ts_ms INTEGER PRIMARY KEY,
+    raw TEXT NOT NULL
+);
+";
+
 const RAW_COLS: &str = "ts, n, pv1_w, pv2_w, pv_w, load_w, grid_w, battery_w, inverter_w, soc, \
 battery_v, battery_temp_c, grid_v, grid_hz, grid_connected, inverter_state, dc_temp_c, \
 radiator_temp_c, fault_bits, day_pv_kwh, day_load_kwh, day_grid_import_kwh, \
-day_grid_export_kwh, day_battery_charge_kwh, day_battery_discharge_kwh";
+day_grid_export_kwh, day_battery_charge_kwh, day_battery_discharge_kwh, \
+grid_v_min, grid_v_max, grid_hz_min, grid_hz_max";
+
+/// Number of columns in RAW_COLS / BUCKET_COLS.
+const N_COLS: usize = 29;
 
 // Same column order as RAW_COLS, aggregated per bucket (fault_bits is OR-folded in Rust).
 const BUCKET_COLS: &str = "MAX(ts), SUM(n), AVG(pv1_w), AVG(pv2_w), AVG(pv_w), AVG(load_w), \
@@ -55,10 +73,12 @@ AVG(grid_w), AVG(battery_w), AVG(inverter_w), CAST(ROUND(AVG(soc)) AS INTEGER), 
 AVG(battery_temp_c), AVG(grid_v), AVG(grid_hz), MIN(grid_connected), MAX(inverter_state), \
 AVG(dc_temp_c), AVG(radiator_temp_c), 0, MAX(day_pv_kwh), MAX(day_load_kwh), \
 MAX(day_grid_import_kwh), MAX(day_grid_export_kwh), MAX(day_battery_charge_kwh), \
-MAX(day_battery_discharge_kwh)";
+MAX(day_battery_discharge_kwh), MIN(grid_v_min), MAX(grid_v_max), MIN(grid_hz_min), \
+MAX(grid_hz_max)";
 
 fn sample_from_row(r: &Row) -> rusqlite::Result<Sample> {
     let f = |i: usize| r.get::<_, f64>(i).map(|v| v as f32);
+    let opt = |i: usize| r.get::<_, Option<f64>>(i).map(|v| v.map(|v| v as f32));
     Ok(Sample {
         ts: r.get(0)?,
         n: r.get(1)?,
@@ -85,6 +105,10 @@ fn sample_from_row(r: &Row) -> rusqlite::Result<Sample> {
         day_grid_export_kwh: f(22)?,
         day_battery_charge_kwh: f(23)?,
         day_battery_discharge_kwh: f(24)?,
+        grid_v_min: opt(25)?,
+        grid_v_max: opt(26)?,
+        grid_hz_min: opt(27)?,
+        grid_hz_max: opt(28)?,
     })
 }
 
@@ -104,10 +128,13 @@ impl Store {
                 "database schema version {version} is newer than supported version {SCHEMA_VERSION}"
             );
         }
-        if version < 1 {
-            conn.execute_batch(&format!(
-                "BEGIN; {MIGRATION_1} PRAGMA user_version = 1; COMMIT;"
-            ))?;
+        for (to, migration) in [(1, MIGRATION_1), (2, MIGRATION_2)] {
+            if version < to {
+                conn.execute_batch(&format!(
+                    "BEGIN; {migration} PRAGMA user_version = {to}; COMMIT;"
+                ))
+                .with_context(|| format!("migrating database to schema {to}"))?;
+            }
         }
         Ok(Store {
             conn: Arc::new(Mutex::new(conn)),
@@ -122,7 +149,8 @@ impl Store {
         conn.execute(
             &format!(
                 "INSERT OR REPLACE INTO samples ({RAW_COLS}) VALUES \
-                 (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25)"
+                 (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,\
+                 ?26,?27,?28,?29)"
             ),
             params![
                 s.ts,
@@ -150,6 +178,10 @@ impl Store {
                 s.day_grid_export_kwh,
                 s.day_battery_charge_kwh,
                 s.day_battery_discharge_kwh,
+                s.grid_v_min,
+                s.grid_v_max,
+                s.grid_hz_min,
+                s.grid_hz_max,
             ],
         )?;
         Ok(())
@@ -196,7 +228,7 @@ impl Store {
         ))?;
         let mut rows: Vec<(i64, Sample)> = stmt
             .query_map(params![from, to, bucket], |r| {
-                Ok((r.get::<_, i64>(25)?, sample_from_row(r)?))
+                Ok((r.get::<_, i64>(N_COLS)?, sample_from_row(r)?))
             })?
             .collect::<rusqlite::Result<_>>()?;
         // SQLite has no bitwise-OR aggregate, so fold fault bits per bucket here.
@@ -214,6 +246,63 @@ impl Store {
             s.fault_bits = faults.get(b).copied().unwrap_or(0);
         }
         Ok(rows.into_iter().map(|(_, s)| s).collect())
+    }
+
+    /// The most recently logged settings block, if any.
+    pub fn latest_settings_raw(&self) -> anyhow::Result<Option<Vec<u16>>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow!("store lock poisoned"))?;
+        let raw = conn
+            .query_row(
+                "SELECT raw FROM settings_log ORDER BY ts_ms DESC LIMIT 1",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?;
+        raw.map(|s| serde_json::from_str(&s).context("decoding settings_log.raw"))
+            .transpose()
+    }
+
+    pub fn insert_settings_raw(&self, ts_ms: i64, raw: &[u16]) -> anyhow::Result<()> {
+        let json = serde_json::to_string(raw)?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow!("store lock poisoned"))?;
+        conn.execute(
+            "INSERT OR REPLACE INTO settings_log (ts_ms, raw) VALUES (?1, ?2)",
+            params![ts_ms, json],
+        )?;
+        Ok(())
+    }
+
+    /// Logged settings in `from_ms..=to_ms`, oldest first, preceded by the
+    /// newest row before `from_ms` (the settings in force at `from_ms`).
+    pub fn settings_history(
+        &self,
+        from_ms: i64,
+        to_ms: i64,
+    ) -> anyhow::Result<Vec<(i64, Vec<u16>)>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow!("store lock poisoned"))?;
+        let mut stmt = conn.prepare(
+            "SELECT ts_ms, raw FROM settings_log WHERE ts_ms <= ?2 AND ts_ms >= \
+             (SELECT COALESCE(MAX(ts_ms), ?1) FROM settings_log WHERE ts_ms < ?1) \
+             ORDER BY ts_ms",
+        )?;
+        let rows = stmt.query_map(params![from_ms, to_ms], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (ts, raw) = row?;
+            out.push((ts, serde_json::from_str(&raw).context("decoding settings_log.raw")?));
+        }
+        Ok(out)
     }
 
     /// Timestamp of the latest `grid_lost` with no later `grid_restored` and no later
@@ -301,6 +390,10 @@ mod tests {
             day_grid_export_kwh: 0.25,
             day_battery_charge_kwh: 1.0,
             day_battery_discharge_kwh: 0.75,
+            grid_v_min: Some(228.5),
+            grid_v_max: Some(231.25),
+            grid_hz_min: Some(49.95),
+            grid_hz_max: Some(50.05),
         }
     }
 
@@ -501,5 +594,76 @@ mod tests {
             })
             .unwrap();
         assert_eq!(store.last_open_grid_lost_ms().unwrap(), Some(100_000));
+    }
+
+    #[test]
+    fn migration_2_adds_columns_and_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db.sqlite");
+        {
+            // A database as schema 1 left it, with one sample in it.
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(&format!("BEGIN; {MIGRATION_1} PRAGMA user_version = 1; COMMIT;"))
+                .unwrap();
+            conn.execute(
+                "INSERT INTO samples VALUES (30,6,1,2,3,4,5,6,7,55,52.4,25.5,230.1,50.01,1,2,40,35,0,\
+                 1.5,2.5,0.5,0.25,1.0,0.75)",
+                [],
+            )
+            .unwrap();
+        }
+        let store = Store::open(&path).unwrap();
+        let rows = store.history(0, 60, 500).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].soc, 55);
+        assert_eq!(
+            (rows[0].grid_v_min, rows[0].grid_v_max, rows[0].grid_hz_min, rows[0].grid_hz_max),
+            (None, None, None, None)
+        );
+        let version: i64 = store
+            .conn
+            .lock()
+            .unwrap()
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 2);
+        store.insert_settings_raw(1000, &[1, 2, 3]).unwrap();
+        assert_eq!(store.latest_settings_raw().unwrap(), Some(vec![1, 2, 3]));
+        // Reopening a schema-2 database is a no-op.
+        drop(store);
+        assert_eq!(Store::open(&path).unwrap().history(0, 60, 500).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn settings_history_includes_baseline() {
+        let (_d, store) = open_tmp();
+        assert_eq!(store.latest_settings_raw().unwrap(), None);
+        for (ts, v) in [(1000, 1u16), (2000, 2), (3000, 3)] {
+            store.insert_settings_raw(ts, &[v, 0]).unwrap();
+        }
+        let h = store.settings_history(2500, 4000).unwrap();
+        assert_eq!(h, vec![(2000, vec![2, 0]), (3000, vec![3, 0])]);
+        assert_eq!(store.latest_settings_raw().unwrap(), Some(vec![3, 0]));
+        // No row before `from`: no baseline. Rows after `to` are left out.
+        assert_eq!(store.settings_history(0, 1500).unwrap(), vec![(1000, vec![1, 0])]);
+    }
+
+    #[test]
+    fn bucket_grid_extremes_are_min_max() {
+        let (_d, store) = open_tmp();
+        for (i, (lo, hi)) in [(Some(220.0), Some(235.0)), (None, None), (Some(205.0), Some(231.0))]
+            .into_iter()
+            .enumerate()
+        {
+            store
+                .insert_sample(&Sample {
+                    grid_v_min: lo,
+                    grid_v_max: hi,
+                    ..sample(i as i64 * 30)
+                })
+                .unwrap();
+        }
+        let rows = store.history(0, 90, 1).unwrap();
+        assert_eq!((rows[0].grid_v_min, rows[0].grid_v_max), (Some(205.0), Some(235.0)));
     }
 }

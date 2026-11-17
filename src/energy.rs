@@ -383,6 +383,7 @@ mod tests {
             dc_temp_c: 30.0, radiator_temp_c: 30.0, fault_bits: 0, day_pv_kwh: 0.0,
             day_load_kwh: 0.0, day_grid_import_kwh: 0.0, day_grid_export_kwh: 0.0,
             day_battery_charge_kwh: 0.0, day_battery_discharge_kwh: 0.0,
+            grid_v_min: None, grid_v_max: None, grid_hz_min: None, grid_hz_max: None,
         }
     }
 

@@ -71,6 +71,11 @@ export interface Sample {
   day_grid_export_kwh: number
   day_battery_charge_kwh: number
   day_battery_discharge_kwh: number
+  /** Grid extremes while connected; null for samples before schema 2 or with no grid. */
+  grid_v_min: number | null
+  grid_v_max: number | null
+  grid_hz_min: number | null
+  grid_hz_max: number | null
 }
 
 export type EventKind =
