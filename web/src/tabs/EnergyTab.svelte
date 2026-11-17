@@ -1,15 +1,21 @@
 <script lang="ts">
   import EnergyPanel from '../components/EnergyPanel.svelte'
+  import RangePicker from '../components/RangePicker.svelte'
+  import { energyData } from '../lib/energyData.svelte'
   import { go, route } from '../lib/route.svelte'
-  import { settingsStore } from '../lib/settings.svelte'
 
-  // the night planner (in the Energy panel until it moves to Battery) reads the settings
-  $effect(() => {
-    settingsStore.start()
-    return () => settingsStore.stop()
-  })
+  $effect(() => energyData.use())
 </script>
 
 <main>
-  <EnergyPanel bind:view={() => route.metric, (metric) => go({ metric })} settings={settingsStore.snapshot?.settings ?? null} />
+  <RangePicker />
+  <EnergyPanel bind:view={() => route.metric, (metric) => go({ metric })} />
 </main>
+
+<style>
+  main {
+    display: grid;
+    gap: 12px;
+    min-width: 0;
+  }
+</style>
