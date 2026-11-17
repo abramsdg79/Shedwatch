@@ -65,3 +65,11 @@ export function groupByDay(events: Event[], now: number): DayGroup[] {
   }
   return groups
 }
+
+/** The event's detail text (`data.text`), if it has one. */
+export function eventDetail(e: Event): string | null {
+  const d = e.data
+  if (typeof d !== 'object' || d === null) return null
+  const text = (d as { text?: unknown }).text
+  return typeof text === 'string' && text.trim() ? text : null
+}

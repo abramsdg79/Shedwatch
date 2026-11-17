@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { clock, eventStyle, eventText, groupByDay } from './eventlog'
+import { clock, eventDetail, eventStyle, eventText, groupByDay } from './eventlog'
 import type { Event, EventKind } from './types'
 
 const ev = (kind: EventKind, ts_ms: number, message = ''): Event => ({ id: ts_ms, ts_ms, kind, message, data: null })
@@ -54,4 +54,16 @@ describe('groupByDay', () => {
 
 describe('clock', () => {
   it('24 h hours and minutes', () => expect(clock(new Date(2026, 10, 13, 7, 5).getTime())).toBe('07:05'))
+})
+
+describe('eventDetail', () => {
+  it('returns data.text when it is a non-empty string', () => {
+    const e = ev('daily_summary', 1)
+    expect(eventDetail({ ...e, data: { text: 'Solar 10 kWh\nHome 8 kWh' } })).toBe('Solar 10 kWh\nHome 8 kWh')
+    expect(eventDetail({ ...e, data: { text: '' } })).toBeNull()
+    expect(eventDetail({ ...e, data: { text: 5 } })).toBeNull()
+    expect(eventDetail({ ...e, data: { soc: 20 } })).toBeNull()
+    expect(eventDetail({ ...e, data: null })).toBeNull()
+    expect(eventDetail({ ...e, data: 'text' })).toBeNull()
+  })
 })

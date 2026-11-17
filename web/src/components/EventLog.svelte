@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { clock, eventStyle, eventText, groupByDay } from '../lib/eventlog'
+  import { clock, eventDetail, eventStyle, eventText, groupByDay } from '../lib/eventlog'
   import type { Event } from '../lib/types'
 
   interface Props {
@@ -37,7 +37,8 @@
         <ol>
           {#each g.items as e (e.id ?? `${e.ts_ms}-${e.kind}`)}
             {@const st = eventStyle(e.kind)}
-            <li class={st.tone}>
+            {@const detail = eventDetail(e)}
+            <li class={[st.tone, detail && 'tall']}>
               <time class="mono" datetime={new Date(e.ts_ms).toISOString()}>{clock(e.ts_ms)}</time>
               <span class="icon" aria-hidden="true">
                 <svg viewBox="0 0 24 24">
@@ -55,7 +56,10 @@
                   {/if}
                 </svg>
               </span>
-              <span class="msg">{eventText(e.message)}</span>
+              <span class="msg">
+                {eventText(e.message)}
+                {#if detail}<span class="detail">{detail}</span>{/if}
+              </span>
             </li>
           {/each}
         </ol>
@@ -143,6 +147,16 @@
     padding: 6px 0;
     font-size: 0.875rem;
   }
+  /* With a detail block, line the time and icon up with the title, not the middle. */
+  li.tall {
+    align-items: start;
+  }
+  li.tall time {
+    padding-top: 2px;
+  }
+  li.tall .msg {
+    padding-top: 1px;
+  }
   time {
     font-size: 0.8125rem;
     color: var(--muted);
@@ -177,6 +191,17 @@
   }
   .msg {
     line-height: 1.35;
+    min-width: 0;
+  }
+  /* data.text: muted, under the title; keeps the summary's line breaks */
+  .detail {
+    display: block;
+    margin-top: 2px;
+    font-size: 0.8125rem;
+    line-height: 1.4;
+    color: var(--muted);
+    white-space: pre-line;
+    overflow-wrap: anywhere;
   }
   .empty {
     margin: 8px 10px 16px 0;
