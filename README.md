@@ -63,6 +63,8 @@ Alerts go to the Discord webhook. Thresholds and times live under `[alerts]` in 
 - Evening backup check: at `evening_check_at`, if the battery could not carry a typical night to sunrise (`evening_check`).
 - Daily summary: at `daily_summary_at`, yesterday's solar, home and grid energy, cost and saving (with a `[[tariff]]`), lowest SoC and outages (`daily_summary`).
 
+Set `[system] battery_kwh` so the alerts and the web UI use the same battery capacity; without it the alerts fall back to an estimate from the last 8 days of data, refreshed at start-up and at the evening check.
+
 To check that the webhook works, send one test message:
 ```
 sudo sunsynk-monitor --config /etc/sunsynk-monitor/config.toml test-alert

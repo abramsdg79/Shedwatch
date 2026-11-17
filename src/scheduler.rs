@@ -41,7 +41,7 @@ fn analyse_recent(store: &Store, system: &SystemConfig, now_ms: i64) -> anyhow::
 }
 
 /// Smallest believable battery capacity estimate (kWh); less counts as unknown.
-const MIN_ESTIMATE_KWH: f64 = 1.0;
+pub const MIN_ESTIMATE_KWH: f64 = 1.0;
 
 fn believable_kwh(k: f64) -> Option<f64> {
     (k >= MIN_ESTIMATE_KWH).then_some(k)

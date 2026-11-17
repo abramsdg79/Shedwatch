@@ -71,7 +71,7 @@ pub fn battery_params(
     estimate_kwh: Option<f64>,
 ) -> BatteryParams {
     BatteryParams {
-        capacity_kwh: sys.battery_kwh.or(estimate_kwh.filter(|k| *k >= 1.0)),
+        capacity_kwh: sys.battery_kwh.or(estimate_kwh.filter(|k| *k >= crate::scheduler::MIN_ESTIMATE_KWH)),
         floor: shutdown_soc_reg.filter(|v| *v <= MAX_SHUTDOWN_SOC).map_or(sys.shutdown_soc, |v| v as u8),
         efficiency: sys.efficiency,
     }

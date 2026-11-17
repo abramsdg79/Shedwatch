@@ -68,7 +68,7 @@ async fn test_alert(path: &std::path::Path) -> anyhow::Result<()> {
         id: None,
         ts_ms: sunsynk_monitor::clock::now_ms(),
         kind: EventKind::GridRestored,
-        message: "🔔 Test alert from sunsynk-monitor".into(),
+        message: format!("🔔 Test alert from sunsynk-monitor on {host}"),
         data: serde_json::json!({"text": host}),
     };
     sunsynk_monitor::discord::DiscordNotifier::send_once(&url, &e).await?;
