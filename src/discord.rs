@@ -15,7 +15,7 @@ const MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
 const MAX_TITLE_CHARS: usize = 256;
 
 /// Power like the UI: "870 W" below 1 kW, else "1.23 kW".
-fn format_power(w: f64) -> String {
+pub(crate) fn format_power(w: f64) -> String {
     if w.abs() < 1000.0 {
         format!("{} W", w.round() as i64)
     } else {

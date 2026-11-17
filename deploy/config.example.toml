@@ -26,6 +26,8 @@ soc_hysteresis = 5
 soc_notify_recovery = true
 faults = true
 comms_lost_after_s = 60
+outage_runtime = true     # during an outage, alert once when the battery runtime drops low
+outage_runtime_min = 60   # ...below this many minutes (1-600)
 
 # The installed hardware, for the Energy panel (click a Today tile).
 [system]

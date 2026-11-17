@@ -85,6 +85,10 @@ pub struct AlertsConfig {
     pub soc_notify_recovery: bool,
     pub faults: bool,
     pub comms_lost_after_s: u64,
+    /// During an outage, alert once when the estimated runtime drops low.
+    pub outage_runtime: bool,
+    /// Runtime (minutes) below which the outage alert fires (1..=600).
+    pub outage_runtime_min: u32,
 }
 
 impl Default for AlertsConfig {
@@ -96,6 +100,8 @@ impl Default for AlertsConfig {
             soc_notify_recovery: true,
             faults: true,
             comms_lost_after_s: 60,
+            outage_runtime: true,
+            outage_runtime_min: 60,
         }
     }
 }
@@ -222,6 +228,11 @@ impl Config {
             "invalid config: poll.store_every_s must be >= 1 (got {})",
             cfg.poll.store_every_s
         );
+        anyhow::ensure!(
+            (1..=600).contains(&cfg.alerts.outage_runtime_min),
+            "invalid config: alerts.outage_runtime_min must be in 1..=600 (got {})",
+            cfg.alerts.outage_runtime_min
+        );
         let sys = &cfg.system;
         anyhow::ensure!(sys.inverter_w > 0.0, "invalid config: system.inverter_w must be > 0");
         anyhow::ensure!(
@@ -300,6 +311,20 @@ mod tests {
         assert!(load_str("[system]\nbattery_kwh = 0").is_err());
         assert!(load_str("[system]\nefficiency = 1.2").is_err());
         assert!(load_str("[system]\nshutdown_soc = 95").is_err());
+    }
+
+    #[test]
+    fn outage_runtime_defaults_and_validation() {
+        let c: Config = toml::from_str("").unwrap();
+        assert!(c.alerts.outage_runtime);
+        assert_eq!(c.alerts.outage_runtime_min, 60);
+        let c = load_str("[alerts]\noutage_runtime = false\noutage_runtime_min = 600").unwrap();
+        assert!(!c.alerts.outage_runtime);
+        assert_eq!(c.alerts.outage_runtime_min, 600);
+        assert!(load_str("[alerts]\noutage_runtime_min = 1").is_ok());
+        let e = format!("{:#}", load_str("[alerts]\noutage_runtime_min = 0").unwrap_err());
+        assert!(e.contains("alerts.outage_runtime_min"), "{e}");
+        assert!(load_str("[alerts]\noutage_runtime_min = 601").is_err());
     }
 
     const TARIFF: &str = "[[tariff]]\nfrom = \"2026-07-01\"\nvat = 0.15\nfixed_monthly = 210.0\n\

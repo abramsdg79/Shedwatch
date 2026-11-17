@@ -11,11 +11,11 @@ use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
 use crate::aggregate::{Aggregator, Sample};
-use crate::alerts::AlertEngine;
+use crate::alerts::{AlertEngine, BatteryParams};
 use crate::clock::now_ms;
-use crate::config::Config;
+use crate::config::{Config, SystemConfig};
 use crate::discord::{DiscordHandle, DiscordNotifier};
-use crate::poller::{Hub, Tick, run_poller};
+use crate::poller::{Hub, SettingsSnapshot, Tick, run_poller};
 use crate::source::Source;
 use crate::store::Store;
 use crate::web::{AppState, router};
@@ -39,6 +39,9 @@ pub struct RunningApp {
     aggregator: JoinHandle<()>,
     alerts: JoinHandle<()>,
     settings_log: JoinHandle<()>,
+    /// Sender for the battery capacity estimate (kWh). Kept alive here so the
+    /// alert task's receiver stays open; nothing sends on it yet.
+    _capacity_est: watch::Sender<Option<f64>>,
 }
 
 impl RunningApp {
@@ -161,17 +164,61 @@ async fn aggregator_task(
     }
 }
 
+/// Battery parameters for the outage runtime estimate. Capacity: config
+/// `battery_kwh`, else the estimate. Floor: inverter register 217 from the
+/// latest settings, else config `shutdown_soc`.
+fn battery_params(sys: &SystemConfig, shutdown_soc_reg: Option<u16>, estimate_kwh: Option<f64>) -> BatteryParams {
+    BatteryParams {
+        capacity_kwh: sys.battery_kwh.or(estimate_kwh.filter(|k| *k > 0.0)),
+        floor: shutdown_soc_reg.map_or(sys.shutdown_soc, |v| v.min(100) as u8),
+        efficiency: sys.efficiency,
+    }
+}
+
+/// Inputs that change the battery parameters while running.
+struct BatteryInputs {
+    system: SystemConfig,
+    settings: watch::Receiver<Option<SettingsSnapshot>>,
+    capacity_est: watch::Receiver<Option<f64>>,
+}
+
+impl BatteryInputs {
+    fn current(&mut self) -> BatteryParams {
+        let reg = self.settings.borrow_and_update().as_ref().map(|s| s.settings.battery_shutdown_soc);
+        let est = *self.capacity_est.borrow_and_update();
+        battery_params(&self.system, reg, est)
+    }
+}
+
 async fn alert_task(
     mut rx: broadcast::Receiver<Tick>,
     mut stop: watch::Receiver<bool>,
     mut engine: AlertEngine,
+    mut battery: BatteryInputs,
     store: Store,
     discord: DiscordHandle,
 ) {
+    engine.set_battery(battery.current());
+    // A closed watch channel would make `changed()` return at once forever.
+    let (mut settings_open, mut est_open) = (true, true);
     loop {
         let tick = tokio::select! {
             r = rx.recv() => r,
             _ = stop.changed() => break,
+            r = battery.settings.changed(), if settings_open => {
+                match r {
+                    Ok(()) => engine.set_battery(battery.current()),
+                    Err(_) => settings_open = false,
+                }
+                continue;
+            }
+            r = battery.capacity_est.changed(), if est_open => {
+                match r {
+                    Ok(()) => engine.set_battery(battery.current()),
+                    Err(_) => est_open = false,
+                }
+                continue;
+            }
         };
         match tick {
             Ok(t) => handle_tick(&mut engine, &t, &store, &discord).await,
@@ -240,10 +287,17 @@ pub async fn start(cfg: Config) -> anyhow::Result<RunningApp> {
         store.clone(),
         stop_rx.clone(),
     ));
+    // Task 3's scheduler will send the capacity estimate; until then nothing does.
+    let (capacity_est, capacity_est_rx) = watch::channel::<Option<f64>>(None);
     let alerts = tokio::spawn(alert_task(
         alert_rx,
         stop_rx,
         AlertEngine::new(cfg.alerts.clone()).with_open_outage(open_outage),
+        BatteryInputs {
+            system: cfg.system.clone(),
+            settings: hub.settings.clone(),
+            capacity_est: capacity_est_rx,
+        },
         store.clone(),
         discord,
     ));
@@ -285,6 +339,7 @@ pub async fn start(cfg: Config) -> anyhow::Result<RunningApp> {
         aggregator,
         alerts,
         settings_log,
+        _capacity_est: capacity_est,
     })
 }
 
@@ -318,6 +373,18 @@ mod tests {
         cfg.storage.path = dir.join("t.db");
         cfg.http.bind = "127.0.0.1:0".into();
         cfg
+    }
+
+    #[test]
+    fn battery_params_prefer_config_and_register() {
+        let mut sys = SystemConfig::default();
+        let p = battery_params(&sys, None, None);
+        assert_eq!((p.capacity_kwh, p.floor, p.efficiency), (None, 20, 0.92));
+        let p = battery_params(&sys, Some(15), Some(9.5));
+        assert_eq!((p.capacity_kwh, p.floor), (Some(9.5), 15));
+        sys.battery_kwh = Some(10.6);
+        assert_eq!(battery_params(&sys, None, Some(9.5)).capacity_kwh, Some(10.6));
+        assert_eq!(battery_params(&SystemConfig::default(), None, Some(0.0)).capacity_kwh, None);
     }
 
     #[tokio::test]

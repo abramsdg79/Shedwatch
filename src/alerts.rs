@@ -1,3 +1,6 @@
+use std::collections::VecDeque;
+
+use chrono::TimeZone;
 use serde_json::json;
 
 use crate::config::AlertsConfig;
@@ -19,8 +22,34 @@ pub fn format_duration(secs: i64) -> String {
     }
 }
 
+/// Local wall-clock "HH:MM" for a Unix timestamp in ms.
+pub fn local_hhmm(ts_ms: i64) -> String {
+    chrono::Local
+        .timestamp_millis_opt(ts_ms)
+        .single()
+        .map_or_else(|| "--:--".to_string(), |d| d.format("%H:%M").to_string())
+}
+
+/// Window of battery draw used for the outage runtime estimate.
+const RUNTIME_WINDOW_MS: i64 = 5 * 60_000;
+/// Data needed in the window before estimating.
+const RUNTIME_MIN_DATA_MS: i64 = 60_000;
+/// Below this mean draw (W) the estimate is meaningless; stay silent.
+const RUNTIME_MIN_DRAW_W: f64 = 20.0;
+
 fn ev(ts_ms: i64, kind: EventKind, message: String, data: serde_json::Value) -> Event {
     Event { id: None, ts_ms, kind, message, data }
+}
+
+/// What the runtime estimate needs to know about the battery.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BatteryParams {
+    /// Usable energy at 100% (kWh); `None` when unknown.
+    pub capacity_kwh: Option<f64>,
+    /// SoC (%) at which the inverter cuts the battery.
+    pub floor: u8,
+    /// Share of battery energy that reaches the home (load-based estimates).
+    pub efficiency: f64,
 }
 
 /// A state change seen but not yet confirmed.
@@ -56,6 +85,13 @@ pub struct AlertEngine {
     fault_pending: Option<Pending<Vec<String>>>,
     // comms
     comms_lost_since_ms: Option<i64>,
+    // outage runtime
+    battery: BatteryParams,
+    /// (ts, max(0, battery W)) from good readings since the outage was confirmed.
+    runtime_window: VecDeque<(i64, f64)>,
+    /// RuntimeLow already sent for this outage.
+    runtime_fired: bool,
+    warned_no_capacity: bool,
 }
 
 impl AlertEngine {
@@ -83,6 +119,10 @@ impl AlertEngine {
             faults: None,
             fault_pending: None,
             comms_lost_since_ms: None,
+            battery: BatteryParams { capacity_kwh: None, floor: 20, efficiency: 1.0 },
+            runtime_window: VecDeque::new(),
+            runtime_fired: false,
+            warned_no_capacity: false,
         }
     }
 
@@ -92,6 +132,15 @@ impl AlertEngine {
     pub fn with_open_outage(mut self, outage_start_ms: Option<i64>) -> Self {
         self.seeded_outage_ms = outage_start_ms;
         self
+    }
+
+    /// Updates the battery capacity, floor and efficiency used by the outage
+    /// runtime estimate.
+    pub fn set_battery(&mut self, p: BatteryParams) {
+        if p.capacity_kwh.is_some() {
+            self.warned_no_capacity = false;
+        }
+        self.battery = p;
     }
 
     pub fn on_tick(&mut self, tick: &Tick) -> Vec<Event> {
@@ -112,6 +161,7 @@ impl AlertEngine {
                 self.last_good_ms = Some(ts);
                 self.check_comms_restored(ts, &mut events);
                 self.check_grid(ts, r, &mut events);
+                self.check_runtime(ts, r, &mut events);
                 self.check_soc(ts, r, &mut events);
                 self.check_faults(ts, r, &mut events);
             }
@@ -176,6 +226,89 @@ impl AlertEngine {
                 json!({ "soc": r.battery_soc, "load_w": r.load_power_w }),
             ));
         }
+    }
+
+    /// During a confirmed outage, alerts once when the runtime left at the
+    /// recent mean battery draw falls below `outage_runtime_min`. Re-arms when
+    /// the grid is confirmed back.
+    fn check_runtime(&mut self, ts: i64, r: &Reading, out: &mut Vec<Event>) {
+        if self.grid != Some(false) {
+            self.runtime_window.clear();
+            self.runtime_fired = false;
+            return;
+        }
+        self.runtime_window.push_back((ts, f64::from(r.battery_power_w.max(0))));
+        while self.runtime_window.front().is_some_and(|&(t, _)| ts - t > RUNTIME_WINDOW_MS) {
+            self.runtime_window.pop_front();
+        }
+        if !self.cfg.outage_runtime || self.runtime_fired {
+            return;
+        }
+        let Some(capacity) = self.battery.capacity_kwh else {
+            if !self.warned_no_capacity {
+                self.warned_no_capacity = true;
+                tracing::info!("outage runtime alert: battery capacity unknown; staying silent");
+            }
+            return;
+        };
+        let Some(&(first, _)) = self.runtime_window.front() else { return };
+        if ts - first < RUNTIME_MIN_DATA_MS {
+            return;
+        }
+        let n = self.runtime_window.len() as f64;
+        let mean_w = self.runtime_window.iter().map(|&(_, w)| w).sum::<f64>() / n;
+        let soc = r.battery_soc;
+        let floor = self.battery.floor;
+        if soc <= floor {
+            self.runtime_fired = true;
+            out.push(ev(
+                ts,
+                EventKind::RuntimeLow,
+                "🪫 Battery low on backup".to_string(),
+                json!({
+                    "soc": soc,
+                    "minutes": 0,
+                    "draw_w": mean_w.round() as i64,
+                    "until_ms": ts,
+                    "text": format!("Battery at shutdown level ({soc}%)"),
+                }),
+            ));
+            return;
+        }
+        if mean_w < RUNTIME_MIN_DRAW_W {
+            return;
+        }
+        // Battery-discharge draw already includes losses: efficiency 1.
+        let available_kwh = f64::from(soc - floor) / 100.0 * capacity;
+        let minutes_f = available_kwh / (mean_w / 1000.0) * 60.0;
+        if minutes_f >= f64::from(self.cfg.outage_runtime_min) {
+            return;
+        }
+        self.runtime_fired = true;
+        let minutes = minutes_f.floor() as i64;
+        let until_ms = ts + (minutes_f * 60_000.0).round() as i64;
+        let left = if minutes >= 60 {
+            format!("{} h {} min", minutes / 60, minutes % 60)
+        } else {
+            format!("{minutes} min")
+        };
+        let text = format!(
+            "Battery {soc}% · ≈ {left} left at {} · until about {}",
+            crate::discord::format_power(mean_w),
+            local_hhmm(until_ms)
+        );
+        out.push(ev(
+            ts,
+            EventKind::RuntimeLow,
+            "🪫 Battery low on backup".to_string(),
+            json!({
+                "soc": soc,
+                "minutes": minutes,
+                "draw_w": mean_w.round() as i64,
+                "until_ms": until_ms,
+                "text": text,
+            }),
+        ));
     }
 
     fn check_soc(&mut self, ts: i64, r: &Reading, out: &mut Vec<Event>) {
@@ -682,5 +815,123 @@ mod tests {
         }
         assert_eq!(evs[0].data["soc"], 77);
         assert!(evs[0].data["load_w"].is_number());
+    }
+
+    fn otick(t_s: i64, grid: bool, soc: u8, battery_w: i32) -> Tick {
+        let mut t = tick(t_s, grid, soc, 0);
+        t.reading.as_mut().unwrap().battery_power_w = battery_w;
+        t
+    }
+
+    fn batt(capacity_kwh: Option<f64>) -> BatteryParams {
+        BatteryParams { capacity_kwh, floor: 20, efficiency: 0.92 }
+    }
+
+    fn runtime(evs: &[Event]) -> Vec<&Event> {
+        evs.iter().filter(|e| e.kind == EventKind::RuntimeLow).collect()
+    }
+
+    /// Grid up 0..10, then down from 10 (confirmed down at t=14).
+    fn outage(e: &mut AlertEngine, secs: std::ops::Range<i64>, soc: u8, w: i32) -> Vec<Event> {
+        secs.flat_map(|t| e.on_tick(&otick(t, t < 10, soc, w))).collect()
+    }
+
+    #[test]
+    fn runtime_low_once_per_outage() {
+        let mut e = engine();
+        e.set_battery(batt(Some(11.0)));
+        let all = outage(&mut e, 0..400, 25, 1000);
+        let rl = runtime(&all);
+        assert_eq!(rl.len(), 1, "{all:?}");
+        let ev = rl[0];
+        assert_eq!(ev.message, "🪫 Battery low on backup");
+        // 0.55 kWh at 1 kW = 33 min
+        assert_eq!(ev.data["minutes"], 33);
+        assert_eq!(ev.data["soc"], 25);
+        assert_eq!(ev.data["draw_w"], 1000);
+        assert_eq!(ev.data["until_ms"], ev.ts_ms + 33 * 60_000);
+        let text = ev.data["text"].as_str().unwrap();
+        assert!(text.starts_with("Battery 25% · ≈ 33 min left at 1.00 kW · until about "), "{text}");
+        // Grid back, then down again: one more.
+        let mut all = vec![];
+        for t in 400..410 {
+            all.extend(e.on_tick(&otick(t, true, 25, 1000)));
+        }
+        assert!(runtime(&all).is_empty());
+        for t in 410..800 {
+            all.extend(e.on_tick(&otick(t, false, 25, 1000)));
+        }
+        assert_eq!(runtime(&all).len(), 1);
+    }
+
+    #[test]
+    fn runtime_low_silent_without_capacity() {
+        let mut e = engine();
+        e.set_battery(batt(None));
+        assert!(runtime(&outage(&mut e, 0..400, 25, 1000)).is_empty());
+    }
+
+    #[test]
+    fn runtime_low_silent_above_threshold() {
+        let mut e = engine();
+        e.set_battery(batt(Some(11.0)));
+        assert!(runtime(&outage(&mut e, 0..400, 90, 1000)).is_empty());
+    }
+
+    #[test]
+    fn runtime_low_waits_for_data() {
+        let mut e = engine();
+        e.set_battery(batt(Some(11.0)));
+        // Confirmed down at t=14; 59 s of samples by t=73.
+        assert!(runtime(&outage(&mut e, 0..74, 25, 1000)).is_empty());
+        assert_eq!(runtime(&outage(&mut e, 74..75, 25, 1000)).len(), 1);
+    }
+
+    #[test]
+    fn runtime_low_silent_when_draw_small_or_disabled() {
+        let mut e = engine();
+        e.set_battery(batt(Some(11.0)));
+        assert!(runtime(&outage(&mut e, 0..400, 25, 15)).is_empty());
+        let mut e = AlertEngine::new(AlertsConfig { outage_runtime: false, ..AlertsConfig::default() });
+        e.set_battery(batt(Some(11.0)));
+        assert!(runtime(&outage(&mut e, 0..400, 25, 1000)).is_empty());
+    }
+
+    #[test]
+    fn runtime_low_hours_and_charging_counts_as_zero() {
+        let mut e = engine();
+        e.set_battery(batt(Some(11.0)));
+        // 30% of 11 kWh = 3.3 kWh; half the samples charging (count as 0): ~8 h > 60 min.
+        let all: Vec<Event> =
+            (0..400).flat_map(|t| e.on_tick(&otick(t, t < 10, 50, if t % 2 == 0 { 800 } else { -800 }))).collect();
+        assert!(runtime(&all).is_empty());
+        let mut e = AlertEngine::new(AlertsConfig { outage_runtime_min: 600, ..AlertsConfig::default() });
+        e.set_battery(batt(Some(11.0)));
+        let all: Vec<Event> =
+            (0..400).flat_map(|t| e.on_tick(&otick(t, t < 10, 50, if t % 2 == 0 { 800 } else { -800 }))).collect();
+        let rl = runtime(&all);
+        assert_eq!(rl.len(), 1);
+        // Fires at t=74: 61 samples, 31 at 800 W -> mean 407 W; 3.3 kWh -> 487 min.
+        assert_eq!(rl[0].data["minutes"], 487);
+        let text = rl[0].data["text"].as_str().unwrap();
+        assert!(text.contains("≈ 8 h 7 min left at 407 W"), "{text}");
+    }
+
+    #[test]
+    fn runtime_low_at_floor_reports_shutdown_level() {
+        let mut e = engine();
+        e.set_battery(batt(Some(11.0)));
+        let rl_all = outage(&mut e, 0..400, 20, 0);
+        let rl = runtime(&rl_all);
+        assert_eq!(rl.len(), 1);
+        assert_eq!(rl[0].data["minutes"], 0);
+        assert!(rl[0].data["text"].as_str().unwrap().contains("Battery at shutdown level"));
+    }
+
+    #[test]
+    fn local_hhmm_shape() {
+        let s = local_hhmm(T0);
+        assert_eq!(s.len(), 5, "{s}");
+        assert_eq!(&s[2..3], ":");
     }
 }
