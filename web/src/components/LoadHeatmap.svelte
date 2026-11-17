@@ -81,7 +81,7 @@
       <div class="tip" style:left="{tipLeft}px" style:top="{tipTop}px">{tip}</div>
     {/if}
   </div>
-  <table class="sr-only">
+  <div class="sr-only"><table>
     <caption>Average home load in kW by hour of day</caption>
     <thead><tr><th>Day</th>{#each Array(24) as _, h (h)}<th>{hh(h)}</th>{/each}</tr></thead>
     <tbody>
@@ -89,7 +89,7 @@
         <tr><th scope="row">{row.name}</th>{#each row.values as v, h (h)}<td>{v == null ? 'no data' : kw(v)}</td>{/each}</tr>
       {/each}
     </tbody>
-  </table>
+  </table></div>
   <div class="legend">
     <span>0</span>
     {#each STEPS as _, i (i)}
@@ -127,9 +127,13 @@
     position: absolute;
     width: 1px;
     height: 1px;
+    padding: 0;
+    margin: -1px;
     overflow: hidden;
+    clip: rect(0 0 0 0);
     clip-path: inset(50%);
     white-space: nowrap;
+    border: 0;
   }
   rect.dim {
     opacity: 0.55;
