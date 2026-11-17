@@ -9,6 +9,7 @@ use crate::event::{Event, EventKind};
 const RED: u32 = 0xE74C3C;
 const GREEN: u32 = 0x2ECC71;
 const AMBER: u32 = 0xF39C12;
+const BLUE: u32 = 0x3498DB;
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
 
 const MAX_TITLE_CHARS: usize = 256;
@@ -54,6 +55,9 @@ fn description_for(e: &Event) -> Option<String> {
             let load = d["load_w"].as_f64()?;
             Some(format!("Battery {soc}% · home {}", format_power(load)))
         }
+        EventKind::RuntimeLow | EventKind::BackupShort | EventKind::DailySummary => {
+            d["text"].as_str().map(String::from)
+        }
         _ => None,
     }
 }
@@ -61,12 +65,16 @@ fn description_for(e: &Event) -> Option<String> {
 /// Build the Discord webhook body for an event.
 pub fn embed_for(e: &Event) -> Value {
     let color = match e.kind {
-        EventKind::GridLost | EventKind::FaultSet | EventKind::CommsLost => RED,
+        EventKind::GridLost
+        | EventKind::FaultSet
+        | EventKind::CommsLost
+        | EventKind::RuntimeLow => RED,
         EventKind::GridRestored
         | EventKind::FaultCleared
         | EventKind::CommsRestored
         | EventKind::SocAbove => GREEN,
-        EventKind::SocBelow => AMBER,
+        EventKind::SocBelow | EventKind::BackupShort => AMBER,
+        EventKind::DailySummary => BLUE,
     };
     let mut embed = json!({
         "title": truncate_title(&e.message),
@@ -142,6 +150,24 @@ impl RetryPolicy {
 }
 
 impl DiscordNotifier {
+    /// One POST with no queue or retry. A non-2xx status is an error carrying
+    /// the status and body. The URL (a secret) never appears in the error.
+    pub async fn send_once(webhook_url: &str, e: &Event) -> anyhow::Result<()> {
+        let client = reqwest::Client::builder().timeout(Duration::from_secs(10)).build()?;
+        let resp = client
+            .post(webhook_url)
+            .json(&embed_for(e))
+            .send()
+            .await
+            .map_err(|err| anyhow::anyhow!("request failed: {}", err.without_url()))?;
+        let status = resp.status();
+        if status.is_success() {
+            return Ok(());
+        }
+        let body = resp.text().await.unwrap_or_default();
+        anyhow::bail!("discord webhook returned {status}: {body}")
+    }
+
     pub fn spawn(webhook_url: Option<String>) -> DiscordHandle {
         Self::spawn_with_policy(webhook_url, RetryPolicy::PRODUCTION)
     }
@@ -216,6 +242,30 @@ mod tests {
 
     fn ev(kind: EventKind, msg: &str) -> Event {
         Event { id: None, ts_ms: 1_700_000_000_000, kind, message: msg.into(), data: json!({}) }
+    }
+
+    #[test]
+    fn new_kinds_colour_and_text_description() {
+        for (k, c) in [
+            (EventKind::RuntimeLow, 0xE74C3Cu32),
+            (EventKind::BackupShort, 0xF39C12),
+            (EventKind::DailySummary, 0x3498DB),
+        ] {
+            let v = embed_for(&ev_data(k, "t", json!({"text": "hello"})));
+            assert_eq!(v["embeds"][0]["color"], c, "{k:?}");
+            assert_eq!(v["embeds"][0]["description"], "hello", "{k:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn send_once_ok_and_error_status() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST")).respond_with(ResponseTemplate::new(204)).up_to_n_times(1).mount(&server).await;
+        Mock::given(method("POST")).respond_with(ResponseTemplate::new(400).set_body_string("bad hook")).mount(&server).await;
+        let e = ev(EventKind::GridRestored, "x");
+        DiscordNotifier::send_once(&server.uri(), &e).await.unwrap();
+        let err = DiscordNotifier::send_once(&server.uri(), &e).await.unwrap_err().to_string();
+        assert!(err.contains("400") && err.contains("bad hook"), "{err}");
     }
 
     #[test]

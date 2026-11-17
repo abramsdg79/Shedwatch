@@ -11,6 +11,9 @@ pub enum EventKind {
     FaultCleared,
     CommsLost,
     CommsRestored,
+    RuntimeLow,
+    BackupShort,
+    DailySummary,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

@@ -22,6 +22,8 @@ enum Cmd {
     Run,
     /// Read both register blocks once and print them with the decoded reading.
     Probe,
+    /// Send one test message to the configured Discord webhook.
+    TestAlert,
 }
 
 #[tokio::main]
@@ -36,6 +38,7 @@ async fn main() -> ExitCode {
     let result = match cli.command.unwrap_or(Cmd::Run) {
         Cmd::Run => run(&cli.config).await,
         Cmd::Probe => probe(&cli.config).await,
+        Cmd::TestAlert => test_alert(&cli.config).await,
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -49,6 +52,28 @@ async fn main() -> ExitCode {
 async fn run(path: &std::path::Path) -> anyhow::Result<()> {
     let cfg = Config::load(path)?;
     sunsynk_monitor::app::run(cfg, sunsynk_monitor::app::shutdown_signal()).await
+}
+
+async fn test_alert(path: &std::path::Path) -> anyhow::Result<()> {
+    use sunsynk_monitor::event::{Event, EventKind};
+    let cfg = Config::load(path)?;
+    let url = cfg
+        .discord
+        .webhook_url
+        .ok_or_else(|| anyhow::anyhow!("no Discord webhook configured (discord.webhook_url or SUNSYNK_DISCORD_WEBHOOK)"))?;
+    let host = std::fs::read_to_string("/proc/sys/kernel/hostname")
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|_| "unknown host".into());
+    let e = Event {
+        id: None,
+        ts_ms: sunsynk_monitor::clock::now_ms(),
+        kind: EventKind::GridRestored,
+        message: "🔔 Test alert from sunsynk-monitor".into(),
+        data: serde_json::json!({"text": host}),
+    };
+    sunsynk_monitor::discord::DiscordNotifier::send_once(&url, &e).await?;
+    println!("sent");
+    Ok(())
 }
 
 fn print_block(name: &str, start: u16, regs: &[u16]) {

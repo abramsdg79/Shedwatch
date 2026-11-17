@@ -87,6 +87,9 @@ export type EventKind =
   | 'fault_cleared'
   | 'comms_lost'
   | 'comms_restored'
+  | 'runtime_low'
+  | 'backup_short'
+  | 'daily_summary'
 
 export interface Event {
   id: number | null

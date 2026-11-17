@@ -14,6 +14,10 @@ describe('eventStyle', () => {
     expect(eventStyle('fault_cleared')).toEqual({ icon: 'fault', tone: 'good' })
     expect(eventStyle('comms_lost')).toEqual({ icon: 'comms', tone: 'warn' })
     expect(eventStyle('comms_restored')).toEqual({ icon: 'comms', tone: 'good' })
+    expect(eventStyle('runtime_low')).toEqual({ icon: 'battery', tone: 'bad' })
+    expect(eventStyle('backup_short')).toEqual({ icon: 'battery', tone: 'warn' })
+    expect(eventStyle('daily_summary').icon).toBe('summary')
+    expect(eventStyle('daily_summary').tone).toBe('good')
   })
 })
 
