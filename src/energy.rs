@@ -7,7 +7,7 @@
 use serde::Serialize;
 
 use crate::aggregate::Sample;
-use crate::config::SystemConfig;
+use crate::config::{SystemConfig, Tariff};
 
 /// Each stored sample covers this many seconds.
 pub const SLOT_S: i64 = 30;
@@ -150,6 +150,8 @@ pub struct Analysis {
     pub capacity_estimate: Option<CapacityEstimate>,
     pub outages: Vec<Outage>,
     pub system: SystemConfig,
+    /// Prepaid tariffs from config, sorted by `from`; priced in the browser.
+    pub tariffs: Vec<Tariff>,
 }
 
 /// `samples` sorted by ts, covering `edges[0] - SLOT_S ..= edges.last() - 1`
@@ -311,7 +313,7 @@ pub fn analyse(samples: &[Sample], edges: &[i64], system: &SystemConfig) -> Anal
 
     let outages = outages(samples, &down_runs, edges.last().copied().unwrap_or(0));
 
-    Analysis { days, nights, capacity_estimate, outages, system: system.clone() }
+    Analysis { days, nights, capacity_estimate, outages, system: system.clone(), tariffs: Vec::new() }
 }
 
 /// Merges disconnected runs less than `OUTAGE_MERGE_S` apart into outages.

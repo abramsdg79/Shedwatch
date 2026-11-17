@@ -7,6 +7,7 @@ const analysis: EnergyAnalysis = {
   nights: [night(1000), night(1600), night(1500), night(9000, 0.2)],
   capacity_estimate: { kwh: 9.5, from_drop_pct: 40 },
   outages: [],
+  tariffs: [],
   system: { inverter_w: 5000, battery_kwh: null, pv_kwp: null, shutdown_soc: 20, efficiency: 0.92 },
 }
 vi.mock('./api', () => ({ api: { energy: vi.fn(async () => analysis), settings: vi.fn(async () => null) } }))

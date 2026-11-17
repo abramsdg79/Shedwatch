@@ -34,3 +34,17 @@ inverter_w = 5000      # inverter continuous rating (W)
 # pv_kwp = 3.3         # solar array size, for reference
 shutdown_soc = 20      # SoC (%) where the inverter cuts the battery
 efficiency = 0.92      # share of battery energy that reaches the home after losses
+
+# Prepaid block tariff, for the cost card (Energy tab) and the night planner.
+# One [[tariff]] per period; each applies from its `from` date until the next
+# one (City Power changes rates each July, so add a new block then).
+# The example is City Power "Residential Prepaid High" (published excl. VAT).
+# Uncomment and check the figures against your own tariff:
+# [[tariff]]
+# from = "2026-07-01"          # local date this tariff applies from
+# vat = 0.15                   # added to every amount below; 0 if already incl.
+# fixed_monthly = 210.0        # R/month: service R70 + capacity R140
+# fixed_daily = 0.0            # R/day, if charged per day
+# # prepaid blocks per calendar month: [kWh in this block, R/kWh];
+# # the last block's size is ignored (unlimited)
+# blocks = [[350, 2.9046], [150, 3.3318], [0, 3.7964]]

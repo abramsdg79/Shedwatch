@@ -261,7 +261,7 @@ pub async fn start(cfg: Config) -> anyhow::Result<RunningApp> {
         sup("settings_log", settings_log),
     );
 
-    let app = router(AppState { hub_tx: hub.tx, latest: hub.latest, settings: hub.settings, store, system: cfg.system.clone() });
+    let app = router(AppState { hub_tx: hub.tx, latest: hub.latest, settings: hub.settings, store, system: cfg.system.clone(), tariffs: cfg.tariff.clone() });
     let (http_stop, http_stop_rx) = oneshot::channel::<()>();
     let http = tokio::spawn(async move {
         let served = axum::serve(listener, app).with_graceful_shutdown(async {

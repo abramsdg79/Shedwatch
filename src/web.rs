@@ -15,8 +15,8 @@ use tokio_stream::StreamExt;
 use tokio_stream::wrappers::BroadcastStream;
 
 use crate::clock::now_ms;
-use crate::config::SystemConfig;
-use crate::energy::{SLOT_S, analyse};
+use crate::config::{SystemConfig, Tariff};
+use crate::energy::{Analysis, SLOT_S, analyse};
 use crate::poller::{SettingsSnapshot, Tick};
 use crate::store::Store;
 
@@ -31,6 +31,8 @@ pub struct AppState {
     pub settings: watch::Receiver<Option<SettingsSnapshot>>,
     pub store: Store,
     pub system: SystemConfig,
+    /// Sorted by `from` (config load sorts them).
+    pub tariffs: Vec<Tariff>,
 }
 
 pub fn router(state: AppState) -> Router {
@@ -205,7 +207,7 @@ async fn energy(State(s): State<AppState>, q: Result<Query<EnergyQuery>, axum::e
     };
     let (from, to) = (edges[0] - SLOT_S, edges[edges.len() - 1] - 1);
     let res = tokio::task::spawn_blocking(move || {
-        s.store.history(from, to, usize::MAX).map(|v| analyse(&v, &edges, &s.system))
+        s.store.history(from, to, usize::MAX).map(|v| Analysis { tariffs: s.tariffs.clone(), ..analyse(&v, &edges, &s.system) })
     })
     .await;
     match res {
@@ -250,6 +252,7 @@ mod tests {
 
     struct Fx {
         app: Router,
+        state: AppState,
         store: Store,
         writer: HubWriter,
         _dir: tempfile::TempDir,
@@ -259,8 +262,16 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(&dir.path().join("t.db")).unwrap();
         let (hub, writer) = Hub::new();
-        let app = router(AppState { hub_tx: hub.tx, latest: hub.latest, settings: hub.settings, store: store.clone(), system: SystemConfig::default() });
-        Fx { app, store, writer, _dir: dir }
+        let state = AppState {
+            hub_tx: hub.tx,
+            latest: hub.latest,
+            settings: hub.settings,
+            store: store.clone(),
+            system: SystemConfig::default(),
+            tariffs: Vec::new(),
+        };
+        let app = router(state.clone());
+        Fx { app, state, store, writer, _dir: dir }
     }
 
     fn tick(ts_ms: i64) -> Tick {
@@ -341,6 +352,25 @@ mod tests {
         assert_eq!(v["days"][0]["start"], 0);
         assert_eq!(v["system"]["inverter_w"], 5000.0);
         assert!(v["nights"].as_array().unwrap().is_empty());
+        assert_eq!(v["tariffs"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn energy_includes_tariffs() {
+        let mut f = fx();
+        let t = crate::config::Tariff {
+            from: chrono::NaiveDate::from_ymd_opt(2026, 7, 1).unwrap(),
+            vat: 0.15,
+            fixed_monthly: 210.0,
+            fixed_daily: 0.0,
+            blocks: vec![(350.0, 2.9046), (0.0, 3.7964)],
+        };
+        f.app = router(AppState { tariffs: vec![t], ..f.state.clone() });
+        let (s, b) = get(f.app, "/api/energy?edges=0,86400").await;
+        assert_eq!(s, StatusCode::OK, "{b}");
+        let v: Value = serde_json::from_str(&b).unwrap();
+        assert_eq!(v["tariffs"][0]["from"], "2026-07-01");
+        assert_eq!(v["tariffs"][0]["blocks"], json!([[350.0, 2.9046], [0.0, 3.7964]]));
     }
 
     #[tokio::test]

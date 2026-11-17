@@ -24,6 +24,14 @@ Edit `/etc/sunsynk-monitor/config.toml` (example: `deploy/config.example.toml`).
 ### System size
 The `[system]` section describes the inverter, battery and panels for the Energy panel (click any Today tile): daily history, an "is it big enough?" check and a night battery planner. Set `battery_kwh` to the usable battery size; until then it is estimated from discharges once there is enough to go on.
 
+### Tariff
+Add a `[[tariff]]` section (there is a commented example at the end of `deploy/config.example.toml`) to see the Energy tab's cost card in rand, and what the night planner's battery use is worth. Without one the card shows kWh only.
+
+- `blocks` are the prepaid blocks per calendar month: `[kWh in this block, R/kWh]`, cheapest first. Each day's grid import is priced through them in date order, so the block reached carries across the month and starts again on the 1st. The last block's size is ignored (it has no limit).
+- `vat` is added to every amount (`0.15`, the default); set `0` if your figures already include VAT. `fixed_monthly` (prorated by days) and `fixed_daily` are shown separately and never counted in "saved", since you pay them either way.
+- `from` is the local date the tariff applies from; each day uses the latest tariff whose `from` is on or before it. City Power changes its rates each July, so when they do, add a second `[[tariff]]` with `from = "YYYY-07-01"` and the new figures, and keep the old one so earlier days stay priced at the old rates. Days before the first `from` are not priced.
+- The monitor prices energy as it is used. City Power counts the blocks against kWh *bought* in the month, so your token cost depends on when you buy; only what passes through the inverter is counted.
+
 ### Discord webhook
 Server Settings -> Integrations -> Webhooks -> New Webhook -> Copy Webhook URL. Uncomment and set `webhook_url` under `[discord]` (it is commented out in the example, so Discord is off until you do), or set the `SUNSYNK_DISCORD_WEBHOOK` environment variable instead (for example with `systemctl edit sunsynk-monitor`). The URL is a secret, hence the 0640 config.
 

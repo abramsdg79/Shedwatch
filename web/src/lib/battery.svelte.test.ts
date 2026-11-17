@@ -7,7 +7,7 @@ import type { EnergyAnalysis, SystemSpec } from './types'
 const sys = (o: Partial<SystemSpec> = {}): SystemSpec => ({
   inverter_w: 5000, battery_kwh: null, pv_kwp: null, shutdown_soc: 20, efficiency: 0.92, ...o,
 })
-const a = (est: EnergyAnalysis['capacity_estimate'], s = sys()): EnergyAnalysis => ({ days: [], nights: [], capacity_estimate: est, outages: [], system: s })
+const a = (est: EnergyAnalysis['capacity_estimate'], s = sys()): EnergyAnalysis => ({ days: [], nights: [], capacity_estimate: est, outages: [], system: s, tariffs: [] })
 
 describe('batteryStore.feed', () => {
   it('keeps the capacity estimate with the most evidence (largest drop), system from the latest feed', () => {

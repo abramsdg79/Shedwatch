@@ -1,6 +1,7 @@
 <script lang="ts">
   import { batteryKwh, median, usableNights } from '../lib/analysis'
   import { planFor } from '../lib/battery'
+  import { costView } from '../lib/cost'
   import { batteryStore } from '../lib/battery.svelte'
   import { energyData, rangeText } from '../lib/energyData.svelte'
   import { settingsStore } from '../lib/settings.svelte'
@@ -26,6 +27,8 @@
   const nightNeedKwh = $derived(median(nights.map((n) => n.need_kwh)))
   const worstNeedKwh = $derived(nights.length ? Math.max(...nights.map((n) => n.need_kwh)) : null)
   const avgNightLoad = $derived(median(nights.map((n) => n.avg_load_w)))
+  // the block rate this month's grid import has reached: what a kWh not bought is worth
+  const marginal = $derived(costView(energyData.leadDays, energyData.days, data?.tariffs ?? [], Date.now())?.marginal ?? null)
 
   const clock = (ts: number) => new Date(ts * 1000).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' })
   function medianClock(tss: number[]): string | null {
@@ -133,7 +136,7 @@
         <div class="answer">
           <span class="t-label">Grid energy moved to the battery</span>
           <span class="big mono">{(thePlan.avgSavedKwh ?? 0).toFixed(1)}<small> kWh a night</small></span>
-          <span class="t-sub">≈ {((thePlan.avgSavedKwh ?? 0) * 30).toFixed(0)} kWh a month; it must be put back by solar the next day to be a real saving</span>
+          <span class="t-sub">{marginal !== null ? `≈ R${((thePlan.avgSavedKwh ?? 0) * marginal).toFixed(2)} per night at this month's block rate (R${marginal.toFixed(2)}/kWh incl. VAT); ` : ''}≈ {((thePlan.avgSavedKwh ?? 0) * 30).toFixed(0)} kWh a month; it must be put back by solar the next day to be a real saving</span>
         </div>
       </div>
 

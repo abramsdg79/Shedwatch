@@ -1,4 +1,5 @@
 <script lang="ts">
+  import CostCard from '../components/CostCard.svelte'
   import EnergyPanel from '../components/EnergyPanel.svelte'
   import LoadHeatmap from '../components/LoadHeatmap.svelte'
   import RangePicker from '../components/RangePicker.svelte'
@@ -18,9 +19,10 @@
 <main>
   <RangePicker />
   <EnergyPanel bind:view={() => route.metric, (metric) => go({ metric })} />
-  {#if energyData.data?.days.length}
-    <SolarPanel days={energyData.data.days} />
-    <LoadHeatmap days={energyData.data.days} />
+  {#if energyData.days.length}
+    <CostCard />
+    <SolarPanel days={energyData.days} />
+    <LoadHeatmap days={energyData.days} />
   {/if}
 </main>
 

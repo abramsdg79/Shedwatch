@@ -1,7 +1,8 @@
 import { dayEdges, type EnergyRange } from './analysis'
 import { api } from './api'
 import { batteryStore } from './battery.svelte'
-import type { EnergyAnalysis } from './types'
+import { leadEdges } from './cost'
+import type { EnergyAnalysis, EnergyDay } from './types'
 
 const KEY = 'sunsynk.range'
 
@@ -34,12 +35,26 @@ export function rangeText(r: EnergyRange): string {
  * refreshes every 5 min (today's bar grows) unless the range is custom. The
  * teardown after the last cleanup waits one tick, so switching between the
  * two tabs keeps the data without a refetch.
+ *
+ * Cost pricing needs the days from the 1st of the range's first month (the
+ * block position carries across a month), so a range starting mid-month also
+ * fetches those lead days, as a separate request: `data` (and everything read
+ * from it) stays exactly the selected range, so lead days never shift the
+ * nights, outages, capacity estimate or solar envelope. Only cost reads
+ * `leadDays`.
  */
 class EnergyData {
   range = $state.raw<EnergyRange>(loadRange())
   data = $state.raw<EnergyAnalysis | null>(null)
+  /** Days of the range's first month before the range (empty if it starts on the 1st). */
+  leadDays = $state.raw<EnergyDay[]>([])
   loading = $state(true)
   failed = $state(false)
+
+  /** In-range days (never lead days). */
+  get days(): EnergyDay[] {
+    return this.data?.days ?? []
+  }
 
   #token = 0
   #users = 0
@@ -50,9 +65,12 @@ class EnergyData {
     const my = ++this.#token
     this.loading = true
     try {
-      const a = await api.energy(dayEdges(this.range, Date.now()))
+      const edges = dayEdges(this.range, Date.now())
+      const lead = edges.length ? leadEdges(edges[0]) : []
+      const [a, l] = await Promise.all([api.energy(edges), lead.length ? api.energy(lead) : null])
       if (my !== this.#token) return
       this.data = a
+      this.leadDays = l?.days ?? []
       this.failed = false
       batteryStore.feed(a)
     } catch (err) {

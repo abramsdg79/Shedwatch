@@ -50,6 +50,7 @@ describe('planFor', () => {
     nights: [night],
     capacity_estimate: null,
     outages: [],
+    tariffs: [],
     system: { inverter_w: 5000, battery_kwh: 10, pv_kwp: null, shutdown_soc: 20, efficiency: 0.9 },
   } satisfies EnergyAnalysis
   const inputs = { reserve: 2, start: 100 }

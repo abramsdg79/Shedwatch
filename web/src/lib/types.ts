@@ -175,12 +175,28 @@ export interface SystemSpec {
   efficiency: number
 }
 
+/** A prepaid block tariff from `[[tariff]]` in config.toml; amounts exclude VAT. */
+export interface Tariff {
+  /** local date (YYYY-MM-DD) it applies from */
+  from: string
+  /** added to every amount, e.g. 0.15 */
+  vat: number
+  /** R per month, prorated by days */
+  fixed_monthly: number
+  /** R per day */
+  fixed_daily: number
+  /** per calendar month: [kWh in this block, R/kWh]; the last block's size is ignored */
+  blocks: [number, number][]
+}
+
 export interface EnergyAnalysis {
   days: EnergyDay[]
   nights: EnergyNight[]
   capacity_estimate: { kwh: number; from_drop_pct: number } | null
   outages: EnergyOutage[]
   system: SystemSpec
+  /** sorted by `from`; empty when none is configured */
+  tariffs: Tariff[]
 }
 
 // GET /api/settings: the inverter's battery and System Mode settings (read-only)

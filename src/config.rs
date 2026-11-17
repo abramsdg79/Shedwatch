@@ -1,4 +1,5 @@
 use anyhow::Context;
+use chrono::NaiveDate;
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 
@@ -12,6 +13,8 @@ pub struct Config {
     pub discord: DiscordConfig,
     pub alerts: AlertsConfig,
     pub system: SystemConfig,
+    /// Prepaid block tariffs, one per period (TOML `[[tariff]]`), sorted by `from` after load.
+    pub tariff: Vec<Tariff>,
 }
 
 #[derive(Deserialize, Clone, Debug)]
@@ -119,6 +122,73 @@ impl Default for SystemConfig {
     }
 }
 
+/// A prepaid block tariff in force from a local date. Amounts exclude VAT.
+#[derive(Deserialize, serde::Serialize, Clone, Debug, PartialEq)]
+pub struct Tariff {
+    /// Local date this tariff applies from ("YYYY-MM-DD").
+    #[serde(with = "ymd")]
+    pub from: NaiveDate,
+    /// Added to every amount (0 if the amounts already include it).
+    #[serde(default = "default_vat")]
+    pub vat: f64,
+    /// R per month, prorated by days.
+    #[serde(default)]
+    pub fixed_monthly: f64,
+    /// R per day.
+    #[serde(default)]
+    pub fixed_daily: f64,
+    /// Per calendar month: (kWh in this block, R/kWh); the last block's size is ignored.
+    pub blocks: Vec<(f64, f64)>,
+}
+
+fn default_vat() -> f64 {
+    0.15
+}
+
+mod ymd {
+    use chrono::NaiveDate;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(d: &NaiveDate, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&d.format("%Y-%m-%d").to_string())
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<NaiveDate, D::Error> {
+        let text = String::deserialize(d)?;
+        NaiveDate::parse_from_str(&text, "%Y-%m-%d")
+            .map_err(|_| serde::de::Error::custom(format!("expected a date like \"2026-07-01\", got \"{text}\"")))
+    }
+}
+
+fn validate_tariffs(tariffs: &mut [Tariff]) -> anyhow::Result<()> {
+    for t in tariffs.iter() {
+        let at = t.from.format("%Y-%m-%d");
+        anyhow::ensure!(!t.blocks.is_empty(), "invalid config: tariff from {at}: blocks must not be empty");
+        anyhow::ensure!(
+            (0.0..1.0).contains(&t.vat),
+            "invalid config: tariff from {at}: vat must be in [0, 1) (got {})",
+            t.vat
+        );
+        anyhow::ensure!(
+            t.fixed_monthly >= 0.0 && t.fixed_daily >= 0.0,
+            "invalid config: tariff from {at}: fixed charges must be >= 0"
+        );
+        let last = t.blocks.len() - 1;
+        for (i, &(size, price)) in t.blocks.iter().enumerate() {
+            anyhow::ensure!(price >= 0.0, "invalid config: tariff from {at}: block prices must be >= 0");
+            anyhow::ensure!(
+                i == last || size > 0.0,
+                "invalid config: tariff from {at}: block sizes must be > 0 (except the last)"
+            );
+        }
+    }
+    tariffs.sort_by_key(|t| t.from);
+    if let Some(w) = tariffs.windows(2).find(|w| w[0].from == w[1].from) {
+        anyhow::bail!("invalid config: two tariffs from {}", w[0].from.format("%Y-%m-%d"));
+    }
+    Ok(())
+}
+
 impl Config {
     /// Load config from `path`; env `SUNSYNK_DISCORD_WEBHOOK` overrides `discord.webhook_url`.
     pub fn load(path: &Path) -> anyhow::Result<Config> {
@@ -163,6 +233,7 @@ impl Config {
             sys.efficiency > 0.5 && sys.efficiency <= 1.0,
             "invalid config: system.efficiency must be in (0.5, 1]"
         );
+        validate_tariffs(&mut cfg.tariff)?;
         if let Ok(url) = std::env::var("SUNSYNK_DISCORD_WEBHOOK") {
             if !url.is_empty() {
                 cfg.discord.webhook_url = Some(url);
@@ -229,6 +300,55 @@ mod tests {
         assert!(load_str("[system]\nbattery_kwh = 0").is_err());
         assert!(load_str("[system]\nefficiency = 1.2").is_err());
         assert!(load_str("[system]\nshutdown_soc = 95").is_err());
+    }
+
+    const TARIFF: &str = "[[tariff]]\nfrom = \"2026-07-01\"\nvat = 0.15\nfixed_monthly = 210.0\n\
+        blocks = [[350, 2.9046], [150, 3.3318], [0, 3.7964]]\n";
+
+    #[test]
+    fn parses_tariff_block() {
+        let c = load_str(TARIFF).unwrap();
+        assert_eq!(c.tariff.len(), 1);
+        let t = &c.tariff[0];
+        assert_eq!(t.from, NaiveDate::from_ymd_opt(2026, 7, 1).unwrap());
+        assert_eq!((t.vat, t.fixed_monthly, t.fixed_daily), (0.15, 210.0, 0.0));
+        assert_eq!(t.blocks, vec![(350.0, 2.9046), (150.0, 3.3318), (0.0, 3.7964)]);
+        let j = serde_json::to_value(t).unwrap();
+        assert_eq!(j["from"], "2026-07-01");
+        assert_eq!(j["blocks"][1][0], 150.0);
+        // vat defaults to 0.15, no tariff by default
+        let d = load_str("[[tariff]]\nfrom = \"2026-07-01\"\nblocks = [[0, 3.0]]").unwrap();
+        assert_eq!(d.tariff[0].vat, 0.15);
+        assert!(load_str("").unwrap().tariff.is_empty());
+    }
+
+    #[test]
+    fn example_config_tariff_parses() {
+        let text = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/deploy/config.example.toml")).unwrap();
+        assert!(load_str(&text).unwrap().tariff.is_empty(), "example tariff should be commented out");
+        let start = text.find("# [[tariff]]").expect("example has a commented [[tariff]]");
+        let uncommented: String =
+            text[start..].lines().map(|l| l.strip_prefix("# ").unwrap_or(l)).collect::<Vec<_>>().join("\n");
+        let c = load_str(&format!("{}\n{uncommented}", &text[..start])).unwrap();
+        assert_eq!(c.tariff[0].blocks, vec![(350.0, 2.9046), (150.0, 3.3318), (0.0, 3.7964)]);
+        assert_eq!(c.tariff[0].fixed_monthly, 210.0);
+    }
+
+    #[test]
+    fn tariff_validation() {
+        let e = format!("{:#}", load_str("[[tariff]]\nfrom = \"2026-07-01\"\nblocks = []").unwrap_err());
+        assert!(e.contains("blocks"), "{e}");
+        let e = format!("{:#}", load_str(&TARIFF.replace("vat = 0.15", "vat = 1.0")).unwrap_err());
+        assert!(e.contains("vat"), "{e}");
+        assert!(load_str(&TARIFF.replace("vat = 0.15", "vat = 0.0")).is_ok());
+        assert!(load_str(&TARIFF.replace("2.9046", "-1")).is_err());
+        assert!(load_str(&TARIFF.replace("[350,", "[0,")).is_err());
+        assert!(load_str(&TARIFF.replace("2026-07-01", "2026-13-01")).is_err());
+        let e = format!("{:#}", load_str(&format!("{TARIFF}{TARIFF}")).unwrap_err());
+        assert!(e.contains("two tariffs"), "{e}");
+        let later = TARIFF.replace("2026-07-01", "2027-07-01");
+        let c = load_str(&format!("{later}{TARIFF}")).unwrap();
+        assert_eq!(c.tariff[0].from, NaiveDate::from_ymd_opt(2026, 7, 1).unwrap(), "sorted by from");
     }
 
     #[test]
