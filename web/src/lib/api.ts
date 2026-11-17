@@ -1,4 +1,4 @@
-import type { EnergyAnalysis, Event, Sample, SettingsSnapshot, Tick } from './types'
+import type { EnergyAnalysis, Event, Health, Sample, SettingsSnapshot, Tick } from './types'
 
 async function getJson<T>(url: string): Promise<T> {
   const res = await fetch(url)
@@ -21,5 +21,7 @@ export const api = {
   /** Settings changes in fromMs..=toMs (unix ms), oldest first, led by the row before fromMs (the baseline). */
   settingsHistory: (fromMs: number, toMs: number) =>
     getJson<SettingsSnapshot[]>(`/api/settings/history?from=${fromMs}&to=${toMs}`),
+  /** from/to in unix seconds */
+  health: (from: number, to: number) => getJson<Health>(`/api/health?from=${from}&to=${to}`),
   energy: (edges: number[]) => getJson<EnergyAnalysis>(`/api/energy?edges=${edges.join(',')}`),
 }

@@ -81,5 +81,19 @@ async fn probe(path: &std::path::Path) -> anyhow::Result<()> {
         Ok(None) => {}
         Err(e) => eprintln!("settings: {e:#}"),
     }
+    let now = chrono::DateTime::from_timestamp_millis(sunsynk_monitor::clock::now_ms())
+        .map(|t| t.format("%Y-%m-%d %H:%M:%S UTC").to_string())
+        .unwrap_or_default();
+    if let Source::Modbus(m) = &mut src {
+        match m.read_clock_raw().await {
+            Ok(b) => print_block("clock", sunsynk_monitor::settings::CLOCK_BLOCK.0, &b),
+            Err(e) => eprintln!("clock registers: {e:#}"),
+        }
+    }
+    match src.read_clock().await {
+        Ok(Some(t)) => println!("inverter clock: {} (this machine: {now})", t.format("%Y-%m-%d %H:%M:%S")),
+        Ok(None) => println!("inverter clock: none or not a valid date"),
+        Err(e) => eprintln!("clock: {e:#}"),
+    }
     Ok(())
 }

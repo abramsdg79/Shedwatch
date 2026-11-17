@@ -28,7 +28,14 @@ pub struct Tick {
 pub struct SettingsSnapshot {
     pub ts_ms: i64,
     pub settings: Settings,
+    /// The inverter's own clock at `ts_ms`, "%Y-%m-%dT%H:%M:%S" in its local
+    /// time; `None` if it could not be read. Kept out of `settings.raw` so the
+    /// settings log never sees it tick.
+    pub clock: Option<String>,
 }
+
+/// Format of `SettingsSnapshot.clock`.
+pub const CLOCK_FORMAT: &str = "%Y-%m-%dT%H:%M:%S";
 
 pub struct Hub {
     pub tx: broadcast::Sender<Tick>,
@@ -150,7 +157,16 @@ pub async fn run_poller(
         if read_ok && !need_reconnect && Instant::now() >= next_settings {
             match source.read_settings().await {
                 Ok(Some(s)) => {
-                    writer.settings.send_replace(Some(SettingsSnapshot { ts_ms: now_ms(), settings: s }));
+                    let ts_ms = now_ms();
+                    // Right after the settings; a failure only hides the clock.
+                    let clock = match source.read_clock().await {
+                        Ok(c) => c.map(|t| t.format(CLOCK_FORMAT).to_string()),
+                        Err(e) => {
+                            tracing::warn!("reading inverter clock: {e:#}");
+                            None
+                        }
+                    };
+                    writer.settings.send_replace(Some(SettingsSnapshot { ts_ms, settings: s, clock }));
                     next_settings = Instant::now() + SETTINGS_EVERY;
                 }
                 Ok(None) => next_settings = Instant::now() + SETTINGS_RETRY,

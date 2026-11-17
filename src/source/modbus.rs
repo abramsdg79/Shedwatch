@@ -8,7 +8,7 @@ use tokio_serial::SerialStream;
 use crate::config::SerialConfig;
 use crate::reading::Reading;
 use crate::registers::{BLOCK1, BLOCK2, decode};
-use crate::settings::{SETTINGS_BLOCK, Settings};
+use crate::settings::{CLOCK_BLOCK, SETTINGS_BLOCK, Settings};
 
 const RECONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -96,6 +96,16 @@ impl ModbusSource {
     pub async fn read_settings(&mut self) -> anyhow::Result<Settings> {
         let b = self.read_block(SETTINGS_BLOCK).await?;
         crate::settings::decode(&b)
+    }
+
+    /// Read the inverter's clock (read-only); `None` if it holds no valid date.
+    pub async fn read_clock(&mut self) -> anyhow::Result<Option<chrono::NaiveDateTime>> {
+        Ok(crate::settings::decode_clock(&self.read_clock_raw().await?))
+    }
+
+    /// Registers 22..=24 as read (used by `probe`).
+    pub async fn read_clock_raw(&mut self) -> anyhow::Result<Vec<u16>> {
+        self.read_block(CLOCK_BLOCK).await
     }
 
     pub async fn read(&mut self) -> anyhow::Result<Reading> {

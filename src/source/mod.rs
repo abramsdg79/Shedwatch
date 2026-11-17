@@ -66,6 +66,17 @@ impl Source {
         }
     }
 
+    /// The inverter's clock (registers 22..=24), read-only; `None` where the
+    /// source has none or the registers hold no valid date.
+    pub async fn read_clock(&mut self) -> anyhow::Result<Option<chrono::NaiveDateTime>> {
+        match self {
+            Source::Modbus(m) => m.read_clock().await,
+            Source::Sim(s) => Ok(s.clock()),
+            #[cfg(test)]
+            Source::Scripted { .. } => Ok(None),
+        }
+    }
+
     pub async fn reconnect(&mut self) -> anyhow::Result<()> {
         match self {
             Source::Modbus(m) => m.reconnect().await,

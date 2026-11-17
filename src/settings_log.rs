@@ -88,7 +88,7 @@ mod tests {
         let task = tokio::spawn(run(rx, store.clone(), stop_rx));
         for (i, raw) in raws.iter().enumerate() {
             let settings = settings::decode(raw).unwrap();
-            tx.send_replace(Some(SettingsSnapshot { ts_ms: 1000 * (i as i64 + 1), settings }));
+            tx.send_replace(Some(SettingsSnapshot { ts_ms: 1000 * (i as i64 + 1), settings, clock: None }));
             // Let the logger see each value before the next replaces it.
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }

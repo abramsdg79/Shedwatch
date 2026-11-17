@@ -216,4 +216,28 @@ export interface InverterSettings {
 export interface SettingsSnapshot {
   ts_ms: number
   settings: InverterSettings
+  /** The inverter's own clock at ts_ms, "YYYY-MM-DDTHH:MM:SS" (its local time); null if unread. Absent in history rows. */
+  clock?: string | null
+}
+
+export interface MinMax {
+  min: number
+  max: number
+}
+
+// GET /api/health?from=&to= (unix s). A field is null when no sample has it.
+export interface Health {
+  battery_v: MinMax | null
+  battery_temp_c: MinMax | null
+  dc_temp_c: MinMax | null
+  radiator_temp_c: MinMax | null
+  /** grid-connected samples only */
+  grid_v: MinMax | null
+  grid_hz: MinMax | null
+  /** [sample ts (unix s), grid_v_min] below 207 V, oldest first, at most the 200 most recent */
+  sags: [number, number][]
+  /** [sample ts (unix s), grid_v_max] above 253 V, oldest first, at most the 200 most recent */
+  swells: [number, number][]
+  /** OR of every sample's fault bits in the range */
+  fault_bits: number
 }

@@ -11,6 +11,36 @@ use crate::event::{Event, EventKind};
 const SAMPLE_SECS: i64 = 30;
 const SCHEMA_VERSION: i64 = 2;
 
+/// Grid voltage below this is a sag, above `SWELL_V` a swell (230 V ± 10%, NRS 048).
+pub const SAG_V: f32 = 207.0;
+pub const SWELL_V: f32 = 253.0;
+/// Sags and swells returned per range, the most recent first kept.
+const MAX_EVENTS: usize = 200;
+
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize)]
+pub struct MinMax {
+    pub min: f32,
+    pub max: f32,
+}
+
+/// Extremes over a range of samples; a field is `None` when no sample has it.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize)]
+pub struct Health {
+    pub battery_v: Option<MinMax>,
+    pub battery_temp_c: Option<MinMax>,
+    pub dc_temp_c: Option<MinMax>,
+    pub radiator_temp_c: Option<MinMax>,
+    /// Grid-connected samples only.
+    pub grid_v: Option<MinMax>,
+    pub grid_hz: Option<MinMax>,
+    /// (sample ts, grid_v_min) for samples dipping below `SAG_V`, oldest first.
+    pub sags: Vec<(i64, f32)>,
+    /// (sample ts, grid_v_max) for samples rising above `SWELL_V`, oldest first.
+    pub swells: Vec<(i64, f32)>,
+    /// Every fault bit seen in the range.
+    pub fault_bits: u64,
+}
+
 #[derive(Clone)]
 pub struct Store {
     conn: Arc<Mutex<Connection>>,
@@ -246,6 +276,63 @@ impl Store {
             s.fault_bits = faults.get(b).copied().unwrap_or(0);
         }
         Ok(rows.into_iter().map(|(_, s)| s).collect())
+    }
+
+    /// Extremes, grid sags/swells and fault bits over samples in `from..=to` (unix s).
+    pub fn health(&self, from: i64, to: i64) -> anyhow::Result<Health> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow!("store lock poisoned"))?;
+        let mm = |r: &Row, i: usize| -> rusqlite::Result<Option<MinMax>> {
+            let lo = r.get::<_, Option<f64>>(i)?;
+            let hi = r.get::<_, Option<f64>>(i + 1)?;
+            Ok(lo.zip(hi).map(|(lo, hi)| MinMax { min: lo as f32, max: hi as f32 }))
+        };
+        let mut h = conn.query_row(
+            "SELECT MIN(battery_v), MAX(battery_v), MIN(battery_temp_c), MAX(battery_temp_c), \
+             MIN(dc_temp_c), MAX(dc_temp_c), MIN(radiator_temp_c), MAX(radiator_temp_c), \
+             MIN(CASE WHEN grid_connected = 1 THEN COALESCE(grid_v_min, grid_v) END), \
+             MAX(CASE WHEN grid_connected = 1 THEN COALESCE(grid_v_max, grid_v) END), \
+             MIN(CASE WHEN grid_connected = 1 THEN COALESCE(grid_hz_min, grid_hz) END), \
+             MAX(CASE WHEN grid_connected = 1 THEN COALESCE(grid_hz_max, grid_hz) END) \
+             FROM samples WHERE ts >= ?1 AND ts <= ?2",
+            params![from, to],
+            |r| {
+                Ok(Health {
+                    battery_v: mm(r, 0)?,
+                    battery_temp_c: mm(r, 2)?,
+                    dc_temp_c: mm(r, 4)?,
+                    radiator_temp_c: mm(r, 6)?,
+                    grid_v: mm(r, 8)?,
+                    grid_hz: mm(r, 10)?,
+                    ..Health::default()
+                })
+            },
+        )?;
+        let events = |col: &str, cond: &str| -> anyhow::Result<Vec<(i64, f32)>> {
+            let mut stmt = conn.prepare(&format!(
+                "SELECT ts, {col} FROM samples WHERE ts >= ?1 AND ts <= ?2 AND {col} {cond} \
+                 ORDER BY ts DESC LIMIT ?3"
+            ))?;
+            let mut v = stmt
+                .query_map(params![from, to, MAX_EVENTS as i64], |r| {
+                    Ok((r.get::<_, i64>(0)?, r.get::<_, f64>(1)? as f32))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            v.reverse();
+            Ok(v)
+        };
+        h.sags = events("grid_v_min", &format!("< {SAG_V}"))?;
+        h.swells = events("grid_v_max", &format!("> {SWELL_V}"))?;
+        // SQLite has no bitwise-OR aggregate.
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT fault_bits FROM samples WHERE ts >= ?1 AND ts <= ?2 AND fault_bits != 0",
+        )?;
+        for bits in stmt.query_map(params![from, to], |r| r.get::<_, i64>(0))? {
+            h.fault_bits |= bits? as u64;
+        }
+        Ok(h)
     }
 
     /// The most recently logged settings block, if any.
@@ -646,6 +733,59 @@ mod tests {
         assert_eq!(store.latest_settings_raw().unwrap(), Some(vec![3, 0]));
         // No row before `from`: no baseline. Rows after `to` are left out.
         assert_eq!(store.settings_history(0, 1500).unwrap(), vec![(1000, vec![1, 0])]);
+    }
+
+    #[test]
+    fn store_health_minmax_and_sags() {
+        let (_d, store) = open_tmp();
+        assert_eq!(store.health(0, 1000).unwrap(), Health::default());
+        let rows = [
+            // (ts, grid_v, v_min, v_max, connected, battery_v, fault_bits)
+            (30, 220.0, Some(205.0), Some(231.0), true, 51.0, 1u64),
+            (60, 232.0, Some(230.0), Some(255.5), true, 53.5, 4),
+            // stored before migration 2: no extremes, falls back to grid_v
+            (90, 200.0, None, None, true, 52.0, 0),
+            // off grid: left out of the grid extremes
+            (120, 0.0, None, None, false, 50.0, 0),
+            // outside the range
+            (2000, 100.0, Some(100.0), Some(300.0), true, 40.0, 8),
+        ];
+        for (ts, grid_v, lo, hi, connected, battery_v, fault_bits) in rows {
+            store
+                .insert_sample(&Sample {
+                    grid_v,
+                    grid_v_min: lo,
+                    grid_v_max: hi,
+                    grid_hz_min: lo.map(|_| 49.9),
+                    grid_hz_max: hi.map(|_| 50.2),
+                    grid_connected: connected,
+                    battery_v,
+                    fault_bits,
+                    ..sample(ts)
+                })
+                .unwrap();
+        }
+        let h = store.health(0, 1000).unwrap();
+        assert_eq!(h.grid_v, Some(MinMax { min: 200.0, max: 255.5 }));
+        assert_eq!(h.sags, vec![(30, 205.0)]);
+        assert_eq!(h.swells, vec![(60, 255.5)]);
+        assert_eq!(h.battery_v, Some(MinMax { min: 50.0, max: 53.5 }));
+        let hz = h.grid_hz.unwrap();
+        assert!((hz.min - 49.9).abs() < 1e-4 && (hz.max - 50.2).abs() < 1e-4, "{hz:?}");
+        assert_eq!(h.fault_bits, 5);
+        assert_eq!(h.dc_temp_c, Some(MinMax { min: 40.0, max: 40.0 }));
+    }
+
+    #[test]
+    fn store_health_keeps_the_latest_200_sags() {
+        let (_d, store) = open_tmp();
+        for i in 0..250 {
+            store.insert_sample(&Sample { grid_v_min: Some(200.0), ..sample(i * 30) }).unwrap();
+        }
+        let h = store.health(0, 250 * 30).unwrap();
+        assert_eq!(h.sags.len(), 200);
+        assert_eq!(h.sags.first().unwrap().0, 50 * 30);
+        assert_eq!(h.sags.last().unwrap().0, 249 * 30);
     }
 
     #[test]

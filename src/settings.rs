@@ -7,6 +7,11 @@ use serde::Serialize;
 /// (start register, count): 217..=280 in one read.
 pub const SETTINGS_BLOCK: (u16, u16) = (217, 64);
 
+/// (start register, count): the inverter's date and time, registers 22..=24
+/// (kellerza/sunsynk `single_phase.py`). Read separately from the settings so
+/// the ticking clock never reaches `Settings.raw` or the settings log.
+pub const CLOCK_BLOCK: (u16, u16) = (22, 3);
+
 /// Registers in the block that change on their own (live values, not
 /// settings); the settings log ignores them when deciding whether anything
 /// changed. None known yet.
@@ -96,6 +101,18 @@ pub fn decode(block: &[u16]) -> anyhow::Result<Settings> {
     })
 }
 
+/// The inverter's clock from registers 22..=24: year-2000 and month, day and
+/// hour, minute and second, one byte each (high byte first). `None` if the
+/// block is short or the date or time is impossible.
+pub fn decode_clock(b: &[u16]) -> Option<chrono::NaiveDateTime> {
+    let [ym, dh, ms] = b else { return None };
+    let bytes = |v: u16| (u32::from(v >> 8), u32::from(v & 0xFF));
+    let (year, month) = bytes(*ym);
+    let (day, hour) = bytes(*dh);
+    let (minute, second) = bytes(*ms);
+    chrono::NaiveDate::from_ymd_opt(2000 + year as i32, month, day)?.and_hms_opt(hour, minute, second)
+}
+
 /// Plausible settings for the simulator.
 pub fn simulated() -> Settings {
     let mut b = vec![0u16; SETTINGS_BLOCK.1 as usize];
@@ -170,6 +187,17 @@ mod tests {
         let mut b = vec![0u16; 64];
         b[(252 - 217) as usize] = 2460;
         assert!(decode(&b).is_err());
+    }
+
+    #[test]
+    fn decodes_the_clock() {
+        let t = decode_clock(&[0x1A0B, 0x110E, 0x2A05]).unwrap();
+        assert_eq!(t.format("%Y-%m-%d %H:%M:%S").to_string(), "2026-11-17 14:42:05");
+        // month 13, hour 24, second 60, short block
+        assert_eq!(decode_clock(&[0x1A0D, 0x110E, 0x2A05]), None);
+        assert_eq!(decode_clock(&[0x1A0B, 0x1118, 0x2A05]), None);
+        assert_eq!(decode_clock(&[0x1A0B, 0x110E, 0x2A3C]), None);
+        assert_eq!(decode_clock(&[0x1A0B, 0x110E]), None);
     }
 
     #[test]

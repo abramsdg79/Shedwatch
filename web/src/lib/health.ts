@@ -1,0 +1,96 @@
+/**
+ * Inverter clock drift (seconds, inverter minus real). `clock` is the
+ * inverter's "YYYY-MM-DDTHH:MM:SS" with no zone, read as the browser's local
+ * time; `snapshotMs` is when the backend read it. NaN if `clock` can't be read.
+ */
+export function clockDrift(clock: string, snapshotMs: number): number {
+  const m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})$/.exec(clock)
+  if (!m) return NaN
+  const [y, mo, d, h, mi, s] = m.slice(1).map(Number)
+  const t = new Date(y, mo - 1, d, h, mi, s).getTime()
+  return Math.round((t - snapshotMs) / 1000)
+}
+
+/** "9 min slow", "2 min fast", "2 h slow"; "on time" within ±60 s. */
+export function driftText(s: number): string {
+  if (Math.abs(s) <= 60) return 'on time'
+  const way = s < 0 ? 'slow' : 'fast'
+  const min = Math.round(Math.abs(s) / 60)
+  if (min < 120) return `${min} min ${way}`
+  return `${Math.round(min / 60)} h ${way}`
+}
+
+/**
+ * Fault codes F01..F64 by bit number, as the backend's `Reading::fault_codes`.
+ * No meaning is decoded: there is no published fault map we trust. Bits above
+ * 2^53 can't be told apart in a JSON number, so treat those as approximate.
+ */
+export function faultCodes(bits: number): string[] {
+  if (!Number.isFinite(bits) || bits <= 0) return []
+  const b = BigInt(Math.trunc(bits))
+  const out: string[] = []
+  for (let i = 0n; i < 64n; i++) {
+    if ((b >> i) & 1n) out.push(`F${String(Number(i) + 1).padStart(2, '0')}`)
+  }
+  return out
+}
+
+// Register 59 "Overall state" (kellerza/sunsynk single_phase.py).
+const STATES: Record<number, string> = {
+  0: 'Standby',
+  1: 'Self-test',
+  2: 'Normal',
+  3: 'Alarm',
+  4: 'Fault',
+}
+
+export function stateName(n: number): string {
+  return n in STATES ? `${STATES[n]} (${n})` : `State ${n}`
+}
+
+/**
+ * SVG polyline point lists for (x, y) pairs in a `w`×`h` box: x spans
+ * `x0..x1`, y spans the values' own min (bottom) to max (top). A null value
+ * or a step in x wider than `maxGap` starts a new segment, so gaps in the
+ * data are not bridged with a straight line.
+ */
+export function sparkSegments(
+  pts: [number, number | null][],
+  x0: number,
+  x1: number,
+  w: number,
+  h: number,
+  maxGap = Infinity,
+): string[] {
+  const ys = pts.map((p) => p[1]).filter((v): v is number => v !== null && Number.isFinite(v))
+  if (ys.length === 0) return []
+  const lo = Math.min(...ys)
+  const hi = Math.max(...ys)
+  const sx = (x: number) => (x1 === x0 ? 0 : ((x - x0) / (x1 - x0)) * w)
+  const sy = (y: number) => (hi === lo ? h / 2 : h - ((y - lo) / (hi - lo)) * h)
+  const r = (v: number) => Math.round(v * 10) / 10
+  const segs: string[][] = []
+  let cur: string[] = []
+  let lastX: number | null = null
+  for (const [x, y] of pts) {
+    if (y === null || !Number.isFinite(y)) {
+      if (cur.length) segs.push(cur)
+      cur = []
+      lastX = null
+      continue
+    }
+    if (lastX !== null && x - lastX > maxGap && cur.length) {
+      segs.push(cur)
+      cur = []
+    }
+    cur.push(`${r(sx(x))},${r(sy(y))}`)
+    lastX = x
+  }
+  if (cur.length) segs.push(cur)
+  return segs.map((s) => s.join(' '))
+}
+
+/** Fault bits as hex ("0x0" when none). */
+export function faultHex(bits: number): string {
+  return `0x${(Number.isFinite(bits) && bits > 0 ? BigInt(Math.trunc(bits)) : 0n).toString(16).toUpperCase()}`
+}

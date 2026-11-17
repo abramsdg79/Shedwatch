@@ -42,6 +42,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/energy", get(energy))
         .route("/api/settings", get(settings))
         .route("/api/settings/history", get(settings_history))
+        .route("/api/health", get(health))
         .route("/api/{*rest}", get(|| async { api_error(StatusCode::NOT_FOUND, "not found") }))
         .fallback(static_file)
         .with_state(state)
@@ -136,7 +137,7 @@ async fn settings_history(State(s): State<AppState>, q: Result<Query<MsRange>, a
         s.store.settings_history(q.from, q.to).map(|rows| {
             rows.into_iter()
                 .filter_map(|(ts_ms, raw)| match crate::settings::decode(&raw) {
-                    Ok(settings) => Some(SettingsSnapshot { ts_ms, settings }),
+                    Ok(settings) => Some(SettingsSnapshot { ts_ms, settings, clock: None }),
                     Err(e) => {
                         tracing::warn!("settings_log row {ts_ms}: {e}");
                         None
@@ -147,6 +148,27 @@ async fn settings_history(State(s): State<AppState>, q: Result<Query<MsRange>, a
     })
     .await;
     match res {
+        Ok(Ok(v)) => Json(v).into_response(),
+        Ok(Err(e)) => internal(e),
+        Err(e) => internal(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct SecRange {
+    from: i64,
+    to: i64,
+}
+
+/// Min/max per field, grid sags/swells and the fault bits seen over `from..=to` (unix s).
+async fn health(State(s): State<AppState>, q: Result<Query<SecRange>, axum::extract::rejection::QueryRejection>) -> Response {
+    let Ok(Query(q)) = q else {
+        return api_error(StatusCode::BAD_REQUEST, "from and to (unix s) are required");
+    };
+    if q.from >= q.to {
+        return api_error(StatusCode::BAD_REQUEST, "from must be less than to");
+    }
+    match tokio::task::spawn_blocking(move || s.store.health(q.from, q.to)).await {
         Ok(Ok(v)) => Json(v).into_response(),
         Ok(Err(e)) => internal(e),
         Err(e) => internal(e),
@@ -290,10 +312,11 @@ mod tests {
         let f = fx();
         let (s, b) = get(f.app.clone(), "/api/settings").await;
         assert_eq!((s, b.as_str()), (StatusCode::OK, "null"));
-        f.writer.settings.send_replace(Some(SettingsSnapshot { ts_ms: 5, settings: crate::settings::simulated() }));
+        f.writer.settings.send_replace(Some(SettingsSnapshot { ts_ms: 5, settings: crate::settings::simulated(), clock: Some("2026-11-17T14:42:05".into()) }));
         let (_, b) = get(f.app, "/api/settings").await;
         let v: Value = serde_json::from_str(&b).unwrap();
         assert_eq!(v["ts_ms"], 5);
+        assert_eq!(v["clock"], "2026-11-17T14:42:05");
         assert_eq!(v["settings"]["slots"].as_array().unwrap().len(), 6);
     }
 
@@ -378,6 +401,30 @@ mod tests {
             let (s, _) = get(f.app.clone(), &format!("/api/settings/history{q}")).await;
             assert_eq!(s, StatusCode::BAD_REQUEST, "{q}");
         }
+    }
+
+    #[tokio::test]
+    async fn health_rejects_bad_range() {
+        let f = fx();
+        for q in ["?from=100&to=50", "?from=10&to=10", "?from=abc&to=5", ""] {
+            let (s, _) = get(f.app.clone(), &format!("/api/health{q}")).await;
+            assert_eq!(s, StatusCode::BAD_REQUEST, "{q}");
+        }
+    }
+
+    #[tokio::test]
+    async fn health_returns_extremes_and_sags() {
+        let f = fx();
+        f.store.insert_sample(&Sample { grid_v_min: Some(200.0), grid_v_max: Some(240.0), fault_bits: 3, ..sample(30) }).unwrap();
+        f.store.insert_sample(&sample(60)).unwrap();
+        let (s, b) = get(f.app, "/api/health?from=0&to=100").await;
+        assert_eq!(s, StatusCode::OK, "{b}");
+        let v: Value = serde_json::from_str(&b).unwrap();
+        assert_eq!(v["grid_v"], json!({ "min": 200.0, "max": 240.0 }));
+        assert_eq!(v["sags"], json!([[30, 200.0]]));
+        assert_eq!(v["swells"], json!([]));
+        assert_eq!(v["fault_bits"], 3);
+        assert_eq!(v["battery_temp_c"], json!({ "min": 25.0, "max": 25.0 }));
     }
 
     #[tokio::test]

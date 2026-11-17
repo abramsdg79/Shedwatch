@@ -1,4 +1,5 @@
 <script lang="ts">
+  import HealthPanel from '../components/HealthPanel.svelte'
   import SettingsHistory from '../components/SettingsHistory.svelte'
   import SystemMode from '../components/SystemMode.svelte'
   import { settingsStore } from '../lib/settings.svelte'
@@ -16,6 +17,7 @@
 </script>
 
 <main>
+  <HealthPanel snapshot={settingsStore.snapshot} />
   <SystemMode snapshot={settingsStore.snapshot} loading={settingsStore.loading} {now} />
   <SettingsHistory />
 </main>

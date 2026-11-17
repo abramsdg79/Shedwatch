@@ -7,11 +7,42 @@ const CYCLE_S: f64 = 1200.0;
 /// Deterministic simulated inverter on a 20-minute cycle.
 pub struct SimSource {
     start: Instant,
+    /// The machine's offset from UTC in seconds, so the simulated inverter
+    /// clock reads local time like a real one.
+    utc_offset_s: i64,
+}
+
+/// The simulated inverter clock runs this many seconds slow.
+const SIM_CLOCK_SLOW_S: i64 = 180;
+
+/// Local time minus UTC, in seconds, from SQLite's `localtime` (chrono here
+/// has no time zone support); 0 if that fails.
+fn local_utc_offset_s() -> i64 {
+    rusqlite::Connection::open_in_memory()
+        .and_then(|c| {
+            c.query_row(
+                "SELECT CAST(strftime('%s', 'now', 'localtime') AS INTEGER) - CAST(strftime('%s', 'now') AS INTEGER)",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+        })
+        .unwrap_or(0)
 }
 
 impl SimSource {
     pub fn new() -> Self {
-        Self { start: Instant::now() }
+        Self { start: Instant::now(), utc_offset_s: local_utc_offset_s() }
+    }
+
+    /// The simulated inverter clock: local wall time, a few minutes slow.
+    pub fn clock(&self) -> Option<chrono::NaiveDateTime> {
+        Self::clock_at(crate::clock::now_ms(), self.utc_offset_s)
+    }
+
+    /// Pure: local time for `now_ms` at `utc_offset_s`, `SIM_CLOCK_SLOW_S` slow, whole seconds.
+    pub fn clock_at(now_ms: i64, utc_offset_s: i64) -> Option<chrono::NaiveDateTime> {
+        let secs = now_ms.div_euclid(1000) + utc_offset_s - SIM_CLOCK_SLOW_S;
+        chrono::DateTime::from_timestamp(secs, 0).map(|t| t.naive_utc())
     }
 
     pub fn read(&self) -> Reading {
@@ -76,6 +107,16 @@ impl Default for SimSource {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sim_clock_is_local_and_slow() {
+        // 2025-11-17 12:45:05.900 UTC at UTC+2 reads 14:42:05
+        let t = SimSource::clock_at(1_763_383_505_900, 7200).unwrap();
+        assert_eq!(t.format("%Y-%m-%dT%H:%M:%S").to_string(), "2025-11-17T14:42:05");
+        // and survives the register round trip
+        assert_eq!(crate::settings::decode_clock(&[0x190B, 0x110E, 0x2A05]), Some(t));
+        assert!(SimSource::new().clock().is_some());
+    }
 
     #[test]
     fn sim_grid_outage_window() {
