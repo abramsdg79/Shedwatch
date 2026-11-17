@@ -92,6 +92,10 @@ pub struct Night {
     pub need_kwh: f64,
     pub avg_load_w: f64,
     pub soc_start: Option<u8>,
+    /// Grid import over the night (kWh; export not netted off).
+    pub import_kwh: f64,
+    /// Lowest SoC over the night.
+    pub soc_min: Option<u8>,
     /// Cumulative battery need: [unix s, kWh], every 15 min.
     pub curve: Vec<(i64, f64)>,
 }
@@ -339,9 +343,11 @@ fn night(
     let window: Vec<&Sample> = samples[ra.0..rb.1].iter().filter(|s| s.ts > start && s.ts < end).collect();
     let mut shortfall = 0.0;
     let mut load_sum = 0.0;
+    let mut import = 0.0;
     let mut curve = vec![(start, 0.0)];
     for s in &window {
         shortfall += kwh((s.load_w as f64 - s.pv_w.max(0.0) as f64).max(0.0));
+        import += kwh(s.grid_w.max(0.0) as f64);
         load_sum += s.load_w.max(0.0) as f64;
         if s.ts - curve.last().map_or(start, |c| c.0) >= CURVE_STEP_S {
             curve.push((s.ts, shortfall / system.efficiency));
@@ -360,6 +366,8 @@ fn night(
         need_kwh: need,
         avg_load_w: if window.is_empty() { 0.0 } else { load_sum / window.len() as f64 },
         soc_start: Some(start_sample.soc),
+        import_kwh: import,
+        soc_min: window.iter().map(|s| s.soc).min(),
         curve,
     })
 }
@@ -463,6 +471,32 @@ mod tests {
         assert_eq!(n.curve.first().unwrap().1, 0.0);
         assert!((n.curve.last().unwrap().1 - n.need_kwh).abs() < 1e-9);
         assert!(n.curve.windows(2).all(|w| w[1].0 - w[0].0 <= CURVE_STEP_S + SLOT_S));
+    }
+
+    #[test]
+    fn night_import_and_soc_min_cover_only_the_night() {
+        let hour = |ts: i64| (ts % DAY) as f64 / 3600.0;
+        let v = days(2, |ts| {
+            let mut x = sunny(ts);
+            let h = hour(ts);
+            if h >= 20.0 || h < 4.0 {
+                x.grid_w = 200.0; // 8 h at 200 W overnight
+            }
+            if (12.0..13.0).contains(&h) {
+                x.grid_w = 1000.0; // midday import: outside the night
+                x.soc = 10; // midday low: outside the night
+            }
+            if ts == DAY + 3 * 3600 {
+                x.soc = 40;
+            }
+            if (1.0..2.0).contains(&h) {
+                x.grid_w = -500.0; // export does not count
+            }
+            x
+        });
+        let n = &analyse(&v, &[0, DAY, 2 * DAY], &sys()).nights[0];
+        assert!((n.import_kwh - 1.4).abs() < 1e-9, "{}", n.import_kwh);
+        assert_eq!(n.soc_min, Some(40));
     }
 
     #[test]

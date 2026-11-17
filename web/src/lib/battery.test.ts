@@ -44,7 +44,7 @@ describe('resolveBattery: shutdown floor', () => {
 })
 
 describe('planFor', () => {
-  const night: EnergyNight = { start: 0, end: 36_000, coverage: 1, shortfall_kwh: 0, need_kwh: 4, avg_load_w: 400, soc_start: 100, curve: [] }
+  const night: EnergyNight = { start: 0, end: 36_000, coverage: 1, shortfall_kwh: 0, need_kwh: 4, avg_load_w: 400, soc_start: 100, import_kwh: 0, soc_min: null, curve: [] }
   const a = {
     days: [],
     nights: [night],

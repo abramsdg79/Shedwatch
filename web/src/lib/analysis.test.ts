@@ -16,7 +16,7 @@ const night = (kwh: number, coverage = 1): EnergyNight => {
   const start = new Date(2026, 10, 16, 18).getTime() / 1000
   const end = start + 12 * 3600
   const curve: [number, number][] = Array.from({ length: 13 }, (_, h) => [start + h * 3600, (kwh * h) / 12])
-  return { start, end, coverage, shortfall_kwh: kwh, need_kwh: kwh, avg_load_w: (kwh / 12) * 1000, soc_start: 100, curve }
+  return { start, end, coverage, shortfall_kwh: kwh, need_kwh: kwh, avg_load_w: (kwh / 12) * 1000, soc_start: 100, import_kwh: 0, soc_min: null, curve }
 }
 
 const sys: SystemSpec = { inverter_w: 5000, battery_kwh: 10, pv_kwp: null, shutdown_soc: 20, efficiency: 1 }

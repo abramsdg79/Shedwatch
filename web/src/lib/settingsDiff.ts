@@ -1,5 +1,5 @@
 import { AUX_PORT, LOAD_LIMIT } from './tou'
-import type { EnergyDay, EnergyNight, InverterSettings } from './types'
+import type { EnergyNight, InverterSettings } from './types'
 
 /** First register of the settings block (`raw[0]`). */
 const FIRST_REG = 217
@@ -89,39 +89,30 @@ export function diffSettings(a: InverterSettings, b: InverterSettings): string[]
 }
 
 export interface NightFigures {
-  /** lowest SoC of the morning day (approx.) */
+  /** lowest SoC over the night */
   socMin: number | null
-  /** grid import in the dark on the days the night spans (approx.) */
+  /** grid import over the night (kWh) */
   gridKwh: number
 }
 
-/** Approximate figures for one night, from the per-day totals. */
-function figures(n: EnergyNight, days: EnergyDay[]): NightFigures {
-  const spanned = days.filter((d) => d.start < n.end && d.end > n.start)
-  const morning = days.find((d) => d.start <= n.end && n.end < d.end)
-  return {
-    socMin: morning?.soc_min ?? null,
-    gridKwh: spanned.reduce((a, d) => a + d.import_dark, 0),
-  }
-}
+const figures = (n: EnergyNight): NightFigures => ({ socMin: n.soc_min, gridKwh: n.import_kwh })
 
 /** Nights averaged for the "before" figures. */
 const BEFORE_NIGHTS = 7
 
 /**
- * The first night that starts after a change at `changeMs`, with its
- * approximate lowest SoC and grid import, next to the average of up to 7
- * nights that had ended by the change. Null when no night has started since.
+ * The first night that starts after a change at `changeMs`, with its lowest
+ * SoC and grid import, next to the average of up to 7 nights that had ended
+ * by the change. Null when no night has started since.
  */
 export function nightAfter(
   changeMs: number,
   nights: EnergyNight[],
-  days: EnergyDay[],
 ): ({ night: EnergyNight; before: NightFigures | null } & NightFigures) | null {
   const sorted = [...nights].sort((x, y) => x.start - y.start)
   const night = sorted.find((n) => n.start * 1000 > changeMs)
   if (!night) return null
-  const prior = sorted.filter((n) => n.end * 1000 <= changeMs).slice(-BEFORE_NIGHTS).map((n) => figures(n, days))
+  const prior = sorted.filter((n) => n.end * 1000 <= changeMs).slice(-BEFORE_NIGHTS).map(figures)
   let before: NightFigures | null = null
   if (prior.length) {
     const socs = prior.map((p) => p.socMin).filter((v): v is number => v !== null)
@@ -130,5 +121,5 @@ export function nightAfter(
       gridKwh: prior.reduce((a, p) => a + p.gridKwh, 0) / prior.length,
     }
   }
-  return { night, ...figures(night, days), before }
+  return { night, ...figures(night), before }
 }

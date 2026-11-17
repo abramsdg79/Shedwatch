@@ -73,7 +73,7 @@
   {:else}
     <ol>
       {#each changes as c (c.ts)}
-        {@const n = energy ? nightAfter(c.ts, energy.nights, energy.days) : null}
+        {@const n = energy ? nightAfter(c.ts, energy.nights) : null}
         <li>
           <p class="when"><b>{date(c.ts)}</b> <span class="mono">{clock(c.ts)}</span></p>
           <ul class="lines">
@@ -89,8 +89,7 @@
               <span class="muted">No night has started since</span>
             {:else}
               <span>
-                {date(n.night.start * 1000)}: lowest SoC <b>{soc(n.socMin)}</b> · grid at night (approx.)
-                <b>{kwh(n.gridKwh)}</b>
+                {date(n.night.start * 1000)}: lowest SoC <b>{soc(n.socMin)}</b> · grid at night <b>{kwh(n.gridKwh)}</b>
               </span>
               {#if n.before}
                 <span class="before">
@@ -103,8 +102,8 @@
       {/each}
     </ol>
     <p class="foot">
-      Night figures are approx.: lowest SoC is the low of the morning day, and grid at night is the grid import in the
-      dark on the days the night spans.
+      Night after: from the evening (when solar stops covering the home) to the next morning. Lowest SoC and grid
+      import are over that night; "before" is the average of up to 7 nights that had ended by the change.
     </p>
   {/if}
 </section>
@@ -183,6 +182,7 @@
   }
   .after b {
     font-weight: 600;
+    white-space: nowrap;
   }
   .after .muted {
     font-size: 0.8125rem;

@@ -136,6 +136,10 @@ export interface EnergyNight {
   need_kwh: number
   avg_load_w: number
   soc_start: number | null
+  /** grid import over the night (kWh) */
+  import_kwh: number
+  /** lowest SoC over the night */
+  soc_min: number | null
   /** [unix s, cumulative battery kWh] */
   curve: [number, number][]
 }

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { diffSettings, nightAfter } from './settingsDiff'
-import type { EnergyDay, EnergyNight, InverterSettings, TouSlot } from './types'
+import type { EnergyNight, InverterSettings, TouSlot } from './types'
 
 const hhmm = (v: number) => `${String(Math.floor(v / 100)).padStart(2, '0')}:${String(v % 100).padStart(2, '0')}`
 
@@ -93,39 +93,35 @@ describe('diffSettings', () => {
 
 const H = 3600
 const DAY = 86_400
-const day = (i: number, importDark: number, socMin: number | null): EnergyDay =>
-  ({ start: i * DAY, end: (i + 1) * DAY, import_dark: importDark, soc_min: socMin }) as EnergyDay
 /** Night from 16:30 on day i to 07:30 on day i + 1. */
-const night = (i: number): EnergyNight => ({ start: i * DAY + 16.5 * H, end: (i + 1) * DAY + 7.5 * H }) as EnergyNight
+const night = (i: number, importKwh: number, socMin: number | null): EnergyNight =>
+  ({ start: i * DAY + 16.5 * H, end: (i + 1) * DAY + 7.5 * H, import_kwh: importKwh, soc_min: socMin }) as EnergyNight
 
 describe('nightAfter', () => {
-  const days = [day(0, 1, 40), day(1, 2, 30), day(2, 3, 20), day(3, 4, 50)]
-  const nights = [night(0), night(1), night(2)]
+  const nights = [night(0, 1, 40), night(1, 2, 30), night(2, 3.5, 20)]
 
   it('picks the night starting after a 20:00 change', () => {
-    const r = nightAfter((1 * DAY + 20 * H) * 1000, nights, days)
+    const r = nightAfter((1 * DAY + 20 * H) * 1000, nights)
     expect(r?.night).toBe(nights[2])
-    // days 2 and 3 (approx.), SoC low of the morning day (day 3)
-    expect(r?.gridKwh).toBe(7)
-    expect(r?.socMin).toBe(50)
-    // only night 0 had ended by then (night 1 was under way): days 0 and 1, SoC low of day 1
-    expect(r?.before).toEqual({ socMin: 30, gridKwh: 3 })
+    expect(r?.gridKwh).toBe(3.5)
+    expect(r?.socMin).toBe(20)
+    // only night 0 had ended by then (night 1 was under way)
+    expect(r?.before).toEqual({ socMin: 40, gridKwh: 1 })
   })
 
-  it('null when no night has started since', () => expect(nightAfter((2 * DAY + 20 * H) * 1000, nights, days)).toBeNull())
+  it('null when no night has started since', () => expect(nightAfter((2 * DAY + 20 * H) * 1000, nights)).toBeNull())
 
   it('no before figures without an earlier night', () => {
-    const r = nightAfter(10 * H * 1000, nights, days)
+    const r = nightAfter(10 * H * 1000, nights)
     expect(r?.night).toBe(nights[0])
     expect(r?.before).toBeNull()
   })
 
-  it('averages at most 7 earlier nights', () => {
-    const ds = Array.from({ length: 12 }, (_, i) => day(i, i < 3 ? 100 : 1, i < 3 ? 0 : 50))
-    const ns = Array.from({ length: 11 }, (_, i) => night(i))
-    const r = nightAfter((10 * DAY + 12 * H) * 1000, ns, ds)
+  it('averages at most 7 earlier nights, SoC over the nights that have one', () => {
+    const ns = Array.from({ length: 11 }, (_, i) => night(i, i < 3 ? 100 : 2, i < 3 ? 0 : i === 9 ? null : 50))
+    const r = nightAfter((10 * DAY + 12 * H) * 1000, ns)
     expect(r?.night).toBe(ns[10])
-    // nights 3..9: days 3..10, all 1 kWh and 50%
+    // nights 3..9
     expect(r?.before).toEqual({ socMin: 50, gridKwh: 2 })
   })
 })
