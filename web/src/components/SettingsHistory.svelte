@@ -14,23 +14,32 @@
 
   let rows = $state.raw<SettingsSnapshot[] | null>(null)
   let energy = $state.raw<EnergyAnalysis | null>(null)
+  /** the history itself could not be loaded: nothing to list */
   let failed = $state(false)
+  /** only the nights for "Night after" could not be loaded: the list still shows */
+  let energyFailed = $state(false)
   let from = $state(0)
 
   async function load() {
     const now = Date.now()
     from = now - WINDOW_DAYS * DAY_MS
+    let r: SettingsSnapshot[]
     try {
-      const r = await api.settingsHistory(from, now)
-      rows = r
-      const firstChange = r.length > 1 ? r[1].ts_ms : null
-      if (firstChange !== null) {
-        const edges = dayEdges({ key: 'custom', from: isoDate(firstChange - LEAD_DAYS * DAY_MS), to: isoDate(now) }, now)
-        energy = await api.energy(edges)
-      }
+      r = await api.settingsHistory(from, now)
     } catch (err) {
       console.warn('could not load the settings history', err)
       failed = true
+      return
+    }
+    rows = r
+    const firstChange = r.length > 1 ? r[1].ts_ms : null
+    if (firstChange === null) return
+    try {
+      const edges = dayEdges({ key: 'custom', from: isoDate(firstChange - LEAD_DAYS * DAY_MS), to: isoDate(now) }, now)
+      energy = await api.energy(edges)
+    } catch (err) {
+      console.warn('could not load the nights after the settings changes', err)
+      energyFailed = true
     }
   }
 
@@ -50,7 +59,7 @@
   const date = (ms: number) =>
     new Date(ms).toLocaleDateString(undefined, { weekday: 'short', day: 'numeric', month: 'short' })
   const kwh = (v: number) => `${v.toFixed(1)} kWh`
-  const soc = (v: number | null) => (v === null ? '–' : `${Math.round(v)}%`)
+  const soc = (v: number | null) => (v === null ? '—' : `${Math.round(v)}%`)
 </script>
 
 <section class="hist panel" aria-labelledby="hist-h">
@@ -83,7 +92,9 @@
           </ul>
           <div class="after">
             <span class="k">Night after</span>
-            {#if !energy}
+            {#if energyFailed}
+              <span class="muted">Could not load</span>
+            {:else if !energy}
               <span class="muted">Loading…</span>
             {:else if !n}
               <span class="muted">No night has started since</span>
