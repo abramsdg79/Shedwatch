@@ -11,7 +11,7 @@
   import { coalesce } from './lib/coalesce'
   import { isStale } from './lib/flow'
   import { live } from './lib/live.svelte'
-  import { downSince, updatedText } from './lib/outage'
+  import { commsState, downSince } from './lib/outage'
   import { isLive, rangeBounds, rangeLabel, type Range } from './lib/range'
   import type { Metric, View } from './lib/analysis'
   import type { Event, SettingsSnapshot } from './lib/types'
@@ -118,7 +118,7 @@
     name="Sunsynk 5K"
     {gridConnected}
     downSince={since}
-    updated={updatedText(live.tick, live.lastTickAt, live.readingAt, now)}
+    comms={commsState(live.tick, live.lastTickAt, live.readingAt, now)}
     {stale}
     {now}
   />

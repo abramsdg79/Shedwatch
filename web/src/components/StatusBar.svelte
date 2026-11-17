@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { hms } from '../lib/outage'
+  import { hms, type Comms } from '../lib/outage'
 
   interface Props {
     name: string
@@ -7,11 +7,11 @@
     gridConnected: boolean | null
     /** server ms the current outage began, when the grid is down */
     downSince: number | null
-    updated: string
+    comms: Comms
     stale: boolean
     now: number
   }
-  let { name, gridConnected, downSince, updated, stale, now }: Props = $props()
+  let { name, gridConnected, downSince, comms, stale, now }: Props = $props()
 
   // Announced only when it changes, not every second.
   const announce = $derived(
@@ -45,13 +45,15 @@
     {:else}
       <span class="pill unknown"><span class="dot"></span>Grid status unknown</span>
     {/if}
-    {#if stale}
+    {#if comms.state === 'stale'}
       <span class="pill warn">
         <svg class="warn-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1.8 15 14H1z" /><path d="M8 6.2v3.6M8 11.6v.1" /></svg>
-        <span class="mono">{updated}</span>
+        <span class="mono">{comms.text}</span>
       </span>
+    {:else if comms.state === 'live'}
+      <span class="live" title={comms.title}><span class="live-dot"></span>{comms.text}</span>
     {:else}
-      <span class="updated mono">{updated}</span>
+      <span class="live waiting">{comms.text}</span>
     {/if}
   </div>
   <span class="sr-only" role="status">{announce}</span>
@@ -135,12 +137,26 @@
     color: var(--muted);
     border-color: var(--line);
   }
-  .updated {
-    /* fixed width so the pill does not shift as the counter grows */
-    min-width: 15ch;
+  .live {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
     font-size: 0.75rem;
     color: var(--muted);
-    transition: color 0.3s;
+  }
+  .live.waiting {
+    color: var(--faint);
+  }
+  .live-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--batt);
+    box-shadow: 0 0 0 0 rgb(34 197 94 / 0.5);
+    animation: live 2s ease-out infinite;
+  }
+  @keyframes live {
+    to { box-shadow: 0 0 0 5px rgb(34 197 94 / 0); }
   }
   .warn {
     color: #fcd34d;
@@ -161,6 +177,7 @@
     to { box-shadow: 0 0 0 7px rgb(239 68 68 / 0); }
   }
   @media (prefers-reduced-motion: reduce) {
-    .down .dot { animation: none; }
+    .down .dot,
+    .live-dot { animation: none; }
   }
 </style>

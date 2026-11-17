@@ -27,17 +27,28 @@ export function hms(ms: number): string {
   return `${pad(Math.floor(s / 3600))}:${pad(Math.floor((s % 3600) / 60))}:${pad(s % 60)}`
 }
 
+export type Comms =
+  | { state: 'waiting'; text: string }
+  | { state: 'live'; text: string; title: string }
+  | { state: 'stale'; text: string }
+
 /**
- * Freshness line for the status bar, timed from the last good reading
- * (`readingAt`, client ms). Once that is stale it becomes the stale warning
- * instead, since ticks may still arrive while the inverter is not answering.
+ * Comms indicator for the status bar, timed from the last good reading
+ * (`readingAt`, client ms): a quiet "Live" while readings are fresh, and the
+ * stale warning with the data's age once they are not (ticks may still arrive
+ * while the inverter is not answering).
  */
-export function updatedText(tick: Tick | null, lastTickAt: number | null, readingAt: number | null, now: number): string {
-  if (!tick || lastTickAt === null) return 'Waiting for data'
+export function commsState(tick: Tick | null, lastTickAt: number | null, readingAt: number | null, now: number): Comms {
+  if (!tick || lastTickAt === null) return { state: 'waiting', text: 'Connecting…' }
   if (readingAt !== null) {
     const age = ago(now - readingAt)
-    return isStale(readingAt, now) ? `Data stale · last reading ${age}` : `Updated ${age}`
+    return isStale(readingAt, now)
+      ? { state: 'stale', text: `Data stale · last reading ${age}` }
+      : { state: 'live', text: 'Live', title: `Last reading ${age}` }
   }
   const lastOk = tick.comms.last_ok_ms
-  return lastOk === null ? 'No inverter reading yet' : `Data stale · inverter last read ${ago(now - lastOk)}`
+  return {
+    state: 'stale',
+    text: lastOk === null ? 'No inverter reading yet' : `Data stale · inverter last read ${ago(now - lastOk)}`,
+  }
 }
