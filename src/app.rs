@@ -401,6 +401,19 @@ pub async fn start(cfg: Config) -> anyhow::Result<RunningApp> {
         &rows,
         crate::config::env_var("SHEDWATCH_DISCORD_WEBHOOK", "SUNSYNK_DISCORD_WEBHOOK"),
     );
+    // An invalid section of the file is fine only if the app replaced it.
+    for (section, err) in &cfg.section_errors {
+        let replaced = match section.as_str() {
+            "system" => sources.system,
+            "alerts" => sources.alerts,
+            _ => sources.tariff,
+        } == crate::overrides::Source::App;
+        if replaced {
+            tracing::warn!("config file [{section}] is invalid ({err}); using the settings saved in the app");
+        } else {
+            anyhow::bail!("{err}");
+        }
+    }
     log_config(&cfg);
     tracing::info!(?sources, "settings sources");
     let source = Source::from_config_lenient(&cfg.serial);

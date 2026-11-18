@@ -18,6 +18,11 @@ pub struct Config {
     /// The resolved system (totals derived from the parts).
     #[serde(skip)]
     pub system: SystemConfig,
+    /// Sections of the file that failed validation (section, message), left
+    /// at their defaults by `load_lenient`; settings saved in the app may
+    /// replace them at start-up.
+    #[serde(skip)]
+    pub section_errors: Vec<(String, String)>,
     /// Prepaid block tariffs, one per period (TOML `[[tariff]]`), sorted by `from` after load.
     pub tariff: Vec<Tariff>,
 }
@@ -400,8 +405,21 @@ pub fn env_var(new: &str, old: &str) -> Option<String> {
 
 impl Config {
     /// Load config from `path`; env `SHEDWATCH_DISCORD_WEBHOOK` (or the old
-    /// `SUNSYNK_DISCORD_WEBHOOK`) overrides `discord.webhook_url`.
+    /// `SUNSYNK_DISCORD_WEBHOOK`) overrides `discord.webhook_url`. Any invalid
+    /// section is an error.
     pub fn load(path: &Path) -> anyhow::Result<Config> {
+        let cfg = Self::load_lenient(path)?;
+        if let Some((_, e)) = cfg.section_errors.first() {
+            anyhow::bail!("{e}");
+        }
+        Ok(cfg)
+    }
+
+    /// Like `load`, but an invalid `[system]`, `[alerts]` or `[tariff]` is
+    /// recorded in `section_errors` and left at its defaults, so settings saved
+    /// in the app can stand in for it (the monitor decides at start-up).
+    /// Start-up settings (serial, poll, http, storage) are still strict.
+    pub fn load_lenient(path: &Path) -> anyhow::Result<Config> {
         let text = std::fs::read_to_string(path)
             .with_context(|| format!("reading config file {}", path.display()))?;
         let mut cfg: Config = toml::from_str(&text).map_err(|e| {
@@ -434,9 +452,22 @@ impl Config {
             crate::energy::SLOT_S,
             cfg.poll.store_every_s
         );
-        validate_alerts(&cfg.alerts)?;
-        cfg.system = cfg.system_spec.resolve()?;
-        validate_tariffs(&mut cfg.tariff)?;
+        if let Err(e) = validate_alerts(&cfg.alerts) {
+            cfg.section_errors.push(("alerts".into(), format!("{e:#}")));
+            cfg.alerts = AlertsConfig::default();
+        }
+        match cfg.system_spec.resolve() {
+            Ok(sys) => cfg.system = sys,
+            Err(e) => {
+                cfg.section_errors.push(("system".into(), format!("{e:#}")));
+                cfg.system_spec = SystemSpec::default();
+                cfg.system = SystemConfig::default();
+            }
+        }
+        if let Err(e) = validate_tariffs(&mut cfg.tariff) {
+            cfg.section_errors.push(("tariff".into(), format!("{e:#}")));
+            cfg.tariff = Vec::new();
+        }
         if let Some(url) = env_var("SHEDWATCH_DISCORD_WEBHOOK", "SUNSYNK_DISCORD_WEBHOOK") {
             cfg.discord.webhook_url = Some(url);
         }
@@ -448,6 +479,25 @@ impl Config {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn lenient_load_collects_invalid_sections() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("c.toml");
+        std::fs::write(&p, "[alerts]\nevening_check_at = \"25:00\"\n[[system.battery]]\nkwh = -1\n").unwrap();
+        let c = Config::load_lenient(&p).unwrap();
+        let sections: Vec<&str> = c.section_errors.iter().map(|(s, _)| s.as_str()).collect();
+        assert_eq!(sections, vec!["alerts", "system"]);
+        assert!(c.section_errors[0].1.contains("evening_check_at"), "{:?}", c.section_errors);
+        assert_eq!(c.alerts, AlertsConfig::default(), "an invalid section falls back to defaults");
+        assert_eq!(c.system, SystemConfig::default());
+        // The strict load still refuses it, with the same message.
+        let e = format!("{:#}", Config::load(&p).unwrap_err());
+        assert!(e.contains("evening_check_at"), "{e}");
+        // Start-up settings stay strict even when lenient.
+        std::fs::write(&p, "[poll]\ninterval_ms = 0\n").unwrap();
+        assert!(Config::load_lenient(&p).is_err());
+    }
 
     #[test]
     fn env_prefers_new_name_and_falls_back_to_old() {

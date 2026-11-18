@@ -132,3 +132,26 @@ async fn login_lockout_is_per_device() {
     assert_eq!(login(b.clone(), "rightpass1").await, 200, "another device can still log in");
     tokio::time::timeout(Duration::from_secs(10), running.shutdown()).await.unwrap();
 }
+
+fn lenient_cfg(dir: &std::path::Path, alerts: &str) -> Config {
+    let p = dir.join("c.toml");
+    std::fs::write(&p, format!("[serial]\nport = \"simulate\"\n[http]\nbind = \"127.0.0.1:0\"\n[storage]\npath = \"{}\"\n[alerts]\n{alerts}\n", dir.join("t.db").display())).unwrap();
+    Config::load_lenient(&p).unwrap()
+}
+
+#[tokio::test]
+async fn invalid_file_section_is_fine_when_the_app_replaces_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = shedwatch::store::Store::open(&dir.path().join("t.db")).unwrap();
+    store.put_override("alerts", r#"{"evening_check_at":"21:30"}"#, 1).unwrap();
+    drop(store);
+    let running = app::start(lenient_cfg(dir.path(), "evening_check_at = \"25:00\"")).await.expect("starts on the app's alerts");
+    tokio::time::timeout(Duration::from_secs(10), running.shutdown()).await.unwrap();
+}
+
+#[tokio::test]
+async fn invalid_file_section_without_a_replacement_stops_start_up() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = app::start(lenient_cfg(dir.path(), "evening_check_at = \"25:00\"")).await.err().expect("refuses to start");
+    assert!(format!("{e:#}").contains("evening_check_at"), "{e:#}");
+}

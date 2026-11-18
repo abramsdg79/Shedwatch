@@ -55,7 +55,9 @@ async fn main() -> ExitCode {
 }
 
 async fn run(path: &std::path::Path) -> anyhow::Result<()> {
-    let cfg = Config::load(path)?;
+    // Lenient: an invalid [system]/[alerts]/[tariff] may be replaced by
+    // settings saved in the app; start-up checks that.
+    let cfg = Config::load_lenient(path)?;
     shedwatch::app::run(cfg, shedwatch::app::shutdown_signal()).await
 }
 
