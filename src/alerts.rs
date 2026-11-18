@@ -248,12 +248,13 @@ impl AlertEngine {
         self.grid_pending = None;
         self.grid = Some(r.grid_connected);
         if r.grid_connected {
-            let outage_s = (first_seen - self.outage_start_ms.take().unwrap_or(first_seen)) / 1000;
+            let start_ms = self.outage_start_ms.take().unwrap_or(first_seen);
+            let outage_s = (first_seen - start_ms) / 1000;
             out.push(ev(
                 ts,
                 EventKind::GridRestored,
                 format!("✅ Grid restored after {}", format_duration(outage_s)),
-                json!({ "outage_s": outage_s }),
+                json!({ "outage_s": outage_s, "start_ms": start_ms, "end_ms": first_seen }),
             ));
         } else {
             self.outage_start_ms = Some(first_seen);
@@ -534,6 +535,8 @@ mod tests {
         assert_eq!(kinds(&all), vec![EventKind::GridLost, EventKind::GridRestored]);
         assert!(all[1].message.contains("2h 28m"), "{}", all[1].message);
         assert_eq!(all[1].data["outage_s"], 8881);
+        assert_eq!(all[1].data["start_ms"], T0 + 100_000);
+        assert_eq!(all[1].data["end_ms"], T0 + 8_981_000);
     }
 
     #[test]
@@ -829,6 +832,8 @@ mod tests {
         assert_eq!(kinds(&all), vec![EventKind::GridRestored]);
         // outage began 3600 s before T0; restore first seen at t=10 s
         assert_eq!(all[0].data["outage_s"], 3610);
+        assert_eq!(all[0].data["start_ms"], T0 - 3_600_000);
+        assert_eq!(all[0].data["end_ms"], T0 + 10_000);
     }
 
     #[test]
