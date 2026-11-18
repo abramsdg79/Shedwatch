@@ -12,6 +12,9 @@
 # The database path is [storage] path in the config ($SHEDWATCH_CONFIG, default
 # /etc/shedwatch/config.toml); set SHEDWATCH_DB to override it.
 #
+# The first run after the rename to Shedwatch also moves an existing
+# sunsynk-monitor install over (deploy/migrate-from-sunsynk-monitor.sh).
+#
 # Options:
 #   --skip-tests   don't run the Rust and web test suites first
 #   --pull         git pull --ff-only before building
@@ -27,7 +30,7 @@ for arg in "$@"; do
   case $arg in
     --skip-tests) skip_tests=1 ;;
     --pull) pull=1 ;;
-    -h|--help) sed -n '2,17p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,20p' "$0"; exit 0 ;;
     *) echo "unknown option: $arg" >&2; exit 2 ;;
   esac
 done
@@ -79,8 +82,17 @@ db_path() {
   echo "${p:-$DEFAULT_DB}"
 }
 
+# One-off: an install from before the rename (sunsynk-monitor) is moved over
+# first, so its config and database carry on under the new name.
+if [[ -e /etc/systemd/system/sunsynk-monitor.service ]]; then
+  step "Migrating sunsynk-monitor to $SERVICE (sudo)"
+  sudo ./deploy/migrate-from-sunsynk-monitor.sh
+fi
+
 step "Stopping $SERVICE (sudo)"
-sudo systemctl stop "$SERVICE"
+if systemctl cat "$SERVICE" >/dev/null 2>&1; then
+  sudo systemctl stop "$SERVICE"
+fi
 stopped=1
 trap 'if (( stopped )); then echo "Update failed with $SERVICE stopped; start it with: sudo systemctl start $SERVICE" >&2; fi' EXIT
 
@@ -102,6 +114,7 @@ step "Installing (sudo)"
 sudo make install
 
 step "Starting $SERVICE"
+sudo systemctl enable "$SERVICE"
 sudo systemctl start "$SERVICE"
 stopped=0
 
