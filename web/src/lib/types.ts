@@ -215,10 +215,61 @@ export interface SystemInfo extends SystemSpec {
   solar: SolarPart[]
 }
 
+/** `[system]` as entered (Settings): totals null = worked out from the parts. */
+export interface SystemSettings {
+  name: string | null
+  inverter_w: number | null
+  battery_kwh: number | null
+  pv_kwp: number | null
+  shutdown_soc: number | null
+  efficiency: number | null
+  inverter: InverterPart[]
+  battery: BatteryPart[]
+  solar: SolarPart[]
+}
+
+export interface AlertsSettings {
+  grid_debounce_s: number
+  soc_thresholds: number[]
+  soc_hysteresis: number
+  soc_notify_recovery: boolean
+  faults: boolean
+  comms_lost_after_s: number
+  outage_runtime: boolean
+  outage_runtime_min: number
+  evening_check: boolean
+  evening_check_at: string
+  daily_summary: boolean
+  daily_summary_at: string
+}
+
+export type SettingsSource = 'file' | 'app' | 'env'
+export type SettingsSection = 'system' | 'discord' | 'alerts' | 'tariff'
+
+// GET /api/config (needs the Settings login); never includes the webhook
+export interface ConfigResponse {
+  system: SystemSettings
+  alerts: AlertsSettings
+  tariff: Tariff[]
+  discord: { configured: boolean; source: SettingsSource }
+  sources: Record<SettingsSection, SettingsSource>
+  file_only: {
+    serial_port: string
+    baud: number
+    slave_id: number
+    poll_interval_ms: number
+    store_every_s: number
+    http_bind: string
+    storage_path: string
+  }
+}
+
 // GET /api/info
 export interface Info {
   name: string
   version: string
+  /** when this monitor process started (changes on restart) */
+  started_ms: number
   system: SystemInfo
 }
 

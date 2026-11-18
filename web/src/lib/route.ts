@@ -1,11 +1,12 @@
 import { METRICS, type View } from './analysis'
 
-export type Tab = 'live' | 'energy' | 'battery' | 'inverter'
+export type Tab = 'live' | 'energy' | 'battery' | 'inverter' | 'settings'
 export const TABS: { key: Tab; label: string }[] = [
   { key: 'live', label: 'Live' },
   { key: 'energy', label: 'Energy' },
   { key: 'battery', label: 'Battery' },
   { key: 'inverter', label: 'Inverter' },
+  { key: 'settings', label: 'Settings' },
 ]
 
 export interface Route {

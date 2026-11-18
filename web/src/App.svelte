@@ -14,6 +14,7 @@
   import EnergyTab from './tabs/EnergyTab.svelte'
   import InverterTab from './tabs/InverterTab.svelte'
   import LiveTab from './tabs/LiveTab.svelte'
+  import SettingsTab from './tabs/SettingsTab.svelte'
 
   infoStore.load()
   const appName = $derived(infoStore.info?.name ?? 'Shedwatch')
@@ -76,8 +77,10 @@
     <EnergyTab />
   {:else if route.tab === 'battery'}
     <BatteryTab {reading} {now} downSince={since} />
-  {:else}
+  {:else if route.tab === 'inverter'}
     <InverterTab {now} />
+  {:else}
+    <SettingsTab />
   {/if}
 </div>
 

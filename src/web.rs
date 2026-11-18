@@ -52,6 +52,7 @@ pub struct AppState {
 }
 
 pub fn router(state: AppState) -> Router {
+    std::sync::LazyLock::force(&STARTED_MS);
     Router::new()
         .route("/api/latest", get(latest))
         .route("/api/live", get(live))
@@ -74,9 +75,19 @@ pub fn router(state: AppState) -> Router {
         .with_state(state)
 }
 
-/// The app name, version and the described system (for the header and System card).
+/// When this process started serving; changes on every restart.
+static STARTED_MS: std::sync::LazyLock<i64> = std::sync::LazyLock::new(now_ms);
+
+/// The app name, version, start time and the described system (header, System
+/// card, and the Settings page waiting for a restart).
 async fn info(State(s): State<AppState>) -> Response {
-    Json(json!({ "name": s.system.name, "version": env!("CARGO_PKG_VERSION"), "system": s.system })).into_response()
+    Json(json!({
+        "name": s.system.name,
+        "version": env!("CARGO_PKG_VERSION"),
+        "started_ms": *STARTED_MS,
+        "system": s.system,
+    }))
+    .into_response()
 }
 
 // ---- Settings: admin login and config API ----
@@ -736,6 +747,7 @@ mod tests {
         assert_eq!(v["version"], env!("CARGO_PKG_VERSION"));
         assert_eq!(v["system"]["inverter_w"], 5000.0);
         assert!(v["system"]["battery"].is_array());
+        assert!(v["started_ms"].as_i64().unwrap() > 0, "lets the Settings page see a restart");
     }
 
     #[tokio::test]

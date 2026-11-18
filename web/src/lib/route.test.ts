@@ -10,6 +10,7 @@ describe('parseHash', () => {
     expect(parseHash('#energy')).toEqual({ tab: 'energy', metric: 'balance' })
     expect(parseHash('#battery')).toEqual({ tab: 'battery', metric: 'balance' })
     expect(parseHash('#inverter')).toEqual({ tab: 'inverter', metric: 'balance' })
+    expect(parseHash('#settings')).toEqual({ tab: 'settings', metric: 'balance' })
   })
   it('reads a metric', () => {
     expect(parseHash('#energy/import')).toEqual({ tab: 'energy', metric: 'import' })
