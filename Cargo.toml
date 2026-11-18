@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT"
 authors = ["abramsdg79"]
-repository = "https://github.com/abramsdg79/shedwatch"
+repository = "https://github.com/abramsdg79/Shedwatch"
 
 [dependencies]
 anyhow = "1.0.104"

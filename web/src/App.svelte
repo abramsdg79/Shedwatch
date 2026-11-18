@@ -1,5 +1,6 @@
 <script lang="ts">
   import { untrack } from 'svelte'
+  import Footer from './components/Footer.svelte'
   import StatusBar from './components/StatusBar.svelte'
   import TabBar from './components/TabBar.svelte'
   import { api } from './lib/api'
@@ -82,6 +83,7 @@
   {:else}
     <SettingsTab />
   {/if}
+  <Footer />
 </div>
 
 <style>
