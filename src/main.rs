@@ -60,6 +60,9 @@ async fn run(path: &std::path::Path) -> anyhow::Result<()> {
 }
 
 fn reset_password(path: &std::path::Path) -> anyhow::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    // The effective uid of this process.
+    shedwatch::auth::not_root(std::fs::metadata("/proc/self")?.uid())?;
     let cfg = Config::load(path)?;
     let store = shedwatch::store::Store::open(&cfg.storage.path)?;
     store.reset_admin()?;
@@ -76,7 +79,7 @@ async fn test_alert(path: &std::path::Path) -> anyhow::Result<()> {
     let url = cfg
         .discord
         .webhook_url
-        .ok_or_else(|| anyhow::anyhow!("no Discord webhook configured (discord.webhook_url or SUNSYNK_DISCORD_WEBHOOK)"))?;
+        .ok_or_else(|| anyhow::anyhow!("no Discord webhook configured (discord.webhook_url or SHEDWATCH_DISCORD_WEBHOOK)"))?;
     let host = std::fs::read_to_string("/proc/sys/kernel/hostname")
         .map(|s| s.trim().to_string())
         .unwrap_or_else(|_| "unknown host".into());

@@ -110,6 +110,13 @@ fn guard_write(h: &HeaderMap) -> Result<(), Response> {
     if json && marked { Ok(()) } else { Err(api_error(StatusCode::FORBIDDEN, "forbidden")) }
 }
 
+/// The connecting peer's address (not X-Forwarded-For, which a client can
+/// fake); "unspecified" when unknown (tests, or no connect info).
+fn client_ip(ext: &axum::http::Extensions) -> std::net::IpAddr {
+    ext.get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map_or(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), |c| c.0.ip())
+}
+
 fn session_token(h: &HeaderMap) -> Option<String> {
     h.get_all(header::COOKIE)
         .iter()
@@ -183,7 +190,8 @@ async fn auth_status(State(s): State<AppState>, h: HeaderMap) -> Response {
 /// Creates the admin password. Needs the one-time setup code from the log, so
 /// a device on the network can't claim an unset password. Cheap checks come
 /// first; the (memory-hungry) hash runs last, one at a time.
-async fn auth_setup(State(s): State<AppState>, h: HeaderMap, body: Bytes) -> Response {
+async fn auth_setup(State(s): State<AppState>, ext: axum::http::Extensions, h: HeaderMap, body: Bytes) -> Response {
+    let ip = client_ip(&ext);
     if let Err(r) = guard_write(&h) {
         return r;
     }
@@ -196,11 +204,11 @@ async fn auth_setup(State(s): State<AppState>, h: HeaderMap, body: Bytes) -> Res
         Ok(Some(_)) => return api_error(StatusCode::CONFLICT, "a password is already set; log in instead"),
         Err(e) => return internal(e),
     }
-    if let Err(wait) = s.limiter.check(now_ms()) {
+    if let Err(wait) = s.limiter.check(ip, now_ms()) {
         return too_many(wait);
     }
     if !b.code.as_deref().is_some_and(|c| s.setup_code.matches(c)) {
-        s.limiter.failed(now_ms());
+        s.limiter.failed(ip, now_ms());
         tracing::warn!("settings: password setup with a wrong setup code");
         return api_error(
             StatusCode::FORBIDDEN,
@@ -220,7 +228,7 @@ async fn auth_setup(State(s): State<AppState>, h: HeaderMap, body: Bytes) -> Res
     };
     match s.store.set_admin_hash_if_none(&hash) {
         Ok(true) => {
-            s.limiter.succeeded();
+            s.limiter.succeeded(ip);
             start_session(&s)
         }
         Ok(false) => api_error(StatusCode::CONFLICT, "a password is already set; log in instead"),
@@ -228,7 +236,8 @@ async fn auth_setup(State(s): State<AppState>, h: HeaderMap, body: Bytes) -> Res
     }
 }
 
-async fn auth_login(State(s): State<AppState>, h: HeaderMap, body: Bytes) -> Response {
+async fn auth_login(State(s): State<AppState>, ext: axum::http::Extensions, h: HeaderMap, body: Bytes) -> Response {
+    let ip = client_ip(&ext);
     if let Err(r) = guard_write(&h) {
         return r;
     }
@@ -245,18 +254,18 @@ async fn auth_login(State(s): State<AppState>, h: HeaderMap, body: Bytes) -> Res
     let Ok(_permit) = s.hash_permits.acquire().await else {
         return internal("hash permits closed");
     };
-    if let Err(wait) = s.limiter.check(now_ms()) {
+    if let Err(wait) = s.limiter.check(ip, now_ms()) {
         return too_many(wait);
     }
     let ok = tokio::task::spawn_blocking(move || crate::auth::verify_password(&b.password, &hash))
         .await
         .unwrap_or(false);
     if !ok {
-        s.limiter.failed(now_ms());
+        s.limiter.failed(ip, now_ms());
         tracing::warn!("settings: failed login");
         return api_error(StatusCode::UNAUTHORIZED, "wrong password");
     }
-    s.limiter.succeeded();
+    s.limiter.succeeded(ip);
     start_session(&s)
 }
 
@@ -381,9 +390,9 @@ async fn discord_test(State(s): State<AppState>, h: HeaderMap, body: Bytes) -> R
         message: format!("🔔 Test message from {}", s.system.name),
         data: json!({}),
     };
-    match crate::discord::DiscordNotifier::send_once(&url, &e).await {
+    match crate::discord::DiscordNotifier::send_test(&url, &e).await {
         Ok(()) => Json(json!({ "ok": true })).into_response(),
-        Err(err) => api_error(StatusCode::BAD_GATEWAY, &format!("Discord did not accept it: {err:#}")),
+        Err(why) => api_error(StatusCode::BAD_GATEWAY, &format!("The webhook did not accept the test: {why}. Check the URL.")),
     }
 }
 
@@ -809,6 +818,24 @@ mod tests {
         let url = format!("{}/hook", server.uri());
         let r = send(&f.app, "POST", "/api/config/discord/test", Some(json!({"webhook_url": url})), Some(&cookie), true).await;
         assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    }
+
+    #[tokio::test]
+    async fn discord_test_does_not_echo_the_reply() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(401).set_body_string("SECRET-INTERNAL-PAGE"))
+            .mount(&server)
+            .await;
+        let f = fx();
+        let cookie = setup(&f).await;
+        let url = format!("{}/hook", server.uri());
+        let r = send(&f.app, "POST", "/api/config/discord/test", Some(json!({"webhook_url": url})), Some(&cookie), true).await;
+        assert_eq!(r.status, StatusCode::BAD_GATEWAY);
+        assert!(!r.body.contains("SECRET-INTERNAL-PAGE"), "{}", r.body);
+        assert!(r.body.contains("401"), "the status is still useful: {}", r.body);
     }
 
     #[tokio::test]

@@ -171,6 +171,22 @@ impl DiscordNotifier {
         anyhow::bail!("discord webhook returned {status}: {body}")
     }
 
+    /// Like `send_once`, but the error is only the HTTP status or "could not
+    /// connect": never the reply body, which for a URL that isn't Discord
+    /// could be some other service's page (used by the Settings test button).
+    pub async fn send_test(webhook_url: &str, e: &Event) -> Result<(), String> {
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|_| "could not send".to_string())?;
+        match client.post(webhook_url).json(&embed_for(e)).send().await {
+            Ok(r) if r.status().is_success() => Ok(()),
+            Ok(r) => Err(format!("it answered HTTP {}", r.status().as_u16())),
+            Err(_) => Err("could not connect to it".to_string()),
+        }
+    }
+
     pub fn spawn(webhook_url: Option<String>) -> DiscordHandle {
         Self::spawn_with_policy(webhook_url, RetryPolicy::PRODUCTION)
     }

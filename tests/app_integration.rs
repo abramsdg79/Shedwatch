@@ -97,3 +97,38 @@ async fn settings_saved_in_the_app_apply_at_start() {
     assert_eq!(info["system"]["battery_kwh"], 10.0);
     tokio::time::timeout(Duration::from_secs(10), running.shutdown()).await.unwrap();
 }
+
+#[tokio::test]
+async fn login_lockout_is_per_device() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("test.db");
+    let store = shedwatch::store::Store::open(&db).unwrap();
+    store.set_admin_hash_if_none(&shedwatch::auth::hash_password("rightpass1").unwrap()).unwrap();
+    drop(store);
+    let mut cfg = Config::default();
+    cfg.serial.port = "simulate".into();
+    cfg.storage.path = db;
+    cfg.http.bind = "127.0.0.1:0".into();
+    let running = app::start(cfg).await.expect("starts");
+    let port = running.addr().port();
+    let client = |ip: [u8; 4]| {
+        reqwest::Client::builder().local_address(std::net::IpAddr::from(ip)).build().unwrap()
+    };
+    let login = |c: reqwest::Client, pw: &'static str| async move {
+        c.post(format!("http://127.0.0.1:{port}/api/auth/login"))
+            .header("x-shedwatch", "1")
+            .json(&serde_json::json!({ "password": pw }))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16()
+    };
+    let (a, b) = (client([127, 0, 0, 1]), client([127, 0, 0, 2]));
+    for _ in 0..5 {
+        assert_eq!(login(a.clone(), "wrongpass").await, 401);
+    }
+    assert_eq!(login(a.clone(), "rightpass1").await, 429, "the guessing device is locked out");
+    assert_eq!(login(b.clone(), "rightpass1").await, 200, "another device can still log in");
+    tokio::time::timeout(Duration::from_secs(10), running.shutdown()).await.unwrap();
+}

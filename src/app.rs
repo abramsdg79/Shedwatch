@@ -384,7 +384,6 @@ const SLOT_S: i64 = crate::energy::SLOT_S;
 pub async fn start(cfg: Config) -> anyhow::Result<RunningApp> {
     let store = Store::open(&cfg.storage.path).context("opening database")?;
     // Sections saved in the app replace those of the file; the env webhook wins.
-    let file_cfg = cfg.clone();
     let mut cfg = cfg;
     let rows = store.get_overrides().unwrap_or_else(|e| {
         tracing::warn!("store: could not read settings saved in the app: {e:#}");
@@ -397,7 +396,6 @@ pub async fn start(cfg: Config) -> anyhow::Result<RunningApp> {
     );
     log_config(&cfg);
     tracing::info!(?sources, "settings sources");
-    drop(file_cfg);
     let source = Source::from_config_lenient(&cfg.serial);
     let discord = DiscordNotifier::spawn(cfg.discord.webhook_url.clone());
     let (hub, writer) = Hub::new();
@@ -484,7 +482,7 @@ pub async fn start(cfg: Config) -> anyhow::Result<RunningApp> {
     });
     let (http_stop, http_stop_rx) = oneshot::channel::<()>();
     let http = tokio::spawn(async move {
-        let served = axum::serve(listener, app).with_graceful_shutdown(async {
+        let served = axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).with_graceful_shutdown(async {
             let _ = http_stop_rx.await;
         });
         if let Err(e) = served.await {

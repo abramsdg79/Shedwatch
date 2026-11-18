@@ -1,6 +1,7 @@
 //! Admin password (Argon2) and login sessions for the Settings tab.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
+use std::net::IpAddr;
 use std::sync::Mutex;
 
 /// Shortest admin password accepted.
@@ -44,31 +45,49 @@ pub fn token_hash(token: &str) -> String {
     hex(&sha2::Sha256::digest(token.as_bytes()))
 }
 
-/// Refuses logins for `LOCK_WINDOW_MS` after `MAX_FAILURES` failures in that window.
+/// Commands that write the database must not run as root: SQLite would leave
+/// root-owned -wal/-shm files the service can't open.
+pub fn not_root(uid: u32) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        uid != 0,
+        "run this as the service user, not root: sudo -u shedwatch shedwatch reset-password \
+         (as root it can leave database files the service can't open)"
+    );
+    Ok(())
+}
+
+/// Refuses login (and setup-code) attempts from a client for `LOCK_WINDOW_MS`
+/// after `MAX_FAILURES` failures from it in that window. Per client, so one
+/// device guessing can't lock everyone else out. Behind a reverse proxy all
+/// its users share the proxy's address.
 #[derive(Default)]
 pub struct LoginLimiter {
-    failures: Mutex<VecDeque<i64>>,
+    failures: Mutex<HashMap<IpAddr, VecDeque<i64>>>,
 }
 
 impl LoginLimiter {
-    /// `Err(seconds to wait)` while locked out.
-    pub fn check(&self, now_ms: i64) -> Result<(), i64> {
-        let mut f = self.failures.lock().unwrap_or_else(|e| e.into_inner());
-        while f.front().is_some_and(|&t| t <= now_ms - LOCK_WINDOW_MS) {
-            f.pop_front();
-        }
-        match f.front() {
-            Some(&first) if f.len() >= MAX_FAILURES => Err(((first + LOCK_WINDOW_MS - now_ms) / 1000).max(1)),
+    /// `Err(seconds to wait)` while `client` is locked out.
+    pub fn check(&self, client: IpAddr, now_ms: i64) -> Result<(), i64> {
+        let mut all = self.failures.lock().unwrap_or_else(|e| e.into_inner());
+        // Forget old failures everywhere, so the map can't grow without bound.
+        all.retain(|_, f| {
+            while f.front().is_some_and(|&t| t <= now_ms - LOCK_WINDOW_MS) {
+                f.pop_front();
+            }
+            !f.is_empty()
+        });
+        match all.get(&client).and_then(|f| f.front().map(|&first| (first, f.len()))) {
+            Some((first, n)) if n >= MAX_FAILURES => Err(((first + LOCK_WINDOW_MS - now_ms) / 1000).max(1)),
             _ => Ok(()),
         }
     }
 
-    pub fn failed(&self, now_ms: i64) {
-        self.failures.lock().unwrap_or_else(|e| e.into_inner()).push_back(now_ms);
+    pub fn failed(&self, client: IpAddr, now_ms: i64) {
+        self.failures.lock().unwrap_or_else(|e| e.into_inner()).entry(client).or_default().push_back(now_ms);
     }
 
-    pub fn succeeded(&self) {
-        self.failures.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    pub fn succeeded(&self, client: IpAddr) {
+        self.failures.lock().unwrap_or_else(|e| e.into_inner()).remove(&client);
     }
 }
 
@@ -131,6 +150,13 @@ mod tests {
     }
 
     #[test]
+    fn database_commands_refuse_root() {
+        let e = format!("{:#}", not_root(0).unwrap_err());
+        assert!(e.contains("sudo -u shedwatch"), "{e}");
+        assert!(not_root(997).is_ok());
+    }
+
+    #[test]
     fn setup_code_is_stable_and_checked() {
         let c = SetupCode::default();
         assert!(!c.matches("anything"), "no code yet: nothing matches");
@@ -144,19 +170,34 @@ mod tests {
         assert!(!c.matches(""));
     }
 
+    const A: std::net::IpAddr = std::net::IpAddr::V4(std::net::Ipv4Addr::new(192, 168, 1, 10));
+    const B: std::net::IpAddr = std::net::IpAddr::V4(std::net::Ipv4Addr::new(192, 168, 1, 11));
+
     #[test]
     fn limiter_locks_after_five_failures_in_window() {
         let l = LoginLimiter::default();
         for i in 0..4 {
-            l.failed(i * 1000);
+            l.failed(A, i * 1000);
         }
-        assert!(l.check(5_000).is_ok());
-        l.failed(5_000);
-        let wait = l.check(6_000).unwrap_err();
+        assert!(l.check(A, 5_000).is_ok());
+        l.failed(A, 5_000);
+        let wait = l.check(A, 6_000).unwrap_err();
         assert!(wait > 0 && wait <= LOCK_WINDOW_MS / 1000, "{wait}");
         // Old failures fall out of the window.
-        assert!(l.check(LOCK_WINDOW_MS + 1_000).is_ok());
-        l.succeeded();
-        assert!(l.check(6_000).is_ok());
+        assert!(l.check(A, LOCK_WINDOW_MS + 1_000).is_ok());
+        l.succeeded(A);
+        assert!(l.check(A, 6_000).is_ok());
+    }
+
+    #[test]
+    fn limiter_is_per_client() {
+        let l = LoginLimiter::default();
+        for i in 0..5 {
+            l.failed(A, i);
+        }
+        assert!(l.check(A, 10).is_err());
+        assert!(l.check(B, 10).is_ok(), "another device is not locked out");
+        l.succeeded(B);
+        assert!(l.check(A, 10).is_err(), "a login elsewhere does not unlock the attacker");
     }
 }

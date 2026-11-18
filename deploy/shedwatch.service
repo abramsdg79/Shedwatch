@@ -7,6 +7,10 @@ Wants=network-online.target
 User=shedwatch
 SupplementaryGroups=dialout
 StateDirectory=shedwatch
+# The database can hold the Discord webhook and the settings password hash:
+# keep it (and its backups) private to the service user.
+StateDirectoryMode=0700
+UMask=0077
 ExecStart=/usr/local/bin/shedwatch --config /etc/shedwatch/config.toml run
 Restart=always
 RestartSec=5
