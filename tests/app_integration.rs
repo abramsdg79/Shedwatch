@@ -76,3 +76,24 @@ async fn starts_with_missing_serial_port() {
         .await
         .expect("shutdown completes");
 }
+
+#[tokio::test]
+async fn settings_saved_in_the_app_apply_at_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("test.db");
+    let store = shedwatch::store::Store::open(&db).unwrap();
+    store.put_override("system", r#"{"name":"Cabin","battery":[{"kwh":5.0,"count":2}]}"#, 1).unwrap();
+    // A broken saved section must not stop the start.
+    store.put_override("alerts", r#"{"evening_check_at":"nope"}"#, 1).unwrap();
+    drop(store);
+
+    let mut cfg = Config::default();
+    cfg.serial.port = "simulate".into();
+    cfg.storage.path = db;
+    cfg.http.bind = "127.0.0.1:0".into();
+    let running = app::start(cfg).await.expect("starts");
+    let info = get_json(running.addr(), "/api/info").await;
+    assert_eq!(info["name"], "Cabin");
+    assert_eq!(info["system"]["battery_kwh"], 10.0);
+    tokio::time::timeout(Duration::from_secs(10), running.shutdown()).await.unwrap();
+}

@@ -75,13 +75,13 @@ impl Default for HttpConfig {
     }
 }
 
-#[derive(Deserialize, Clone, Debug, Default)]
+#[derive(Deserialize, serde::Serialize, Clone, Debug, Default)]
 #[serde(default)]
 pub struct DiscordConfig {
     pub webhook_url: Option<String>,
 }
 
-#[derive(Deserialize, Clone, Debug)]
+#[derive(Deserialize, serde::Serialize, Clone, Debug, PartialEq)]
 #[serde(default)]
 pub struct AlertsConfig {
     pub grid_debounce_s: u64,
@@ -241,7 +241,7 @@ impl SystemSpec {
         let pv_kwp = self.pv_kwp.or_else(|| {
             sum_parts(self.solar.iter().map(|p| p.panel_w.zip(p.panels).map(|(w, n)| w * f64::from(n) / 1000.0)))
         });
-        Ok(SystemConfig {
+        let sys = SystemConfig {
             name: name.map_or(d.name.clone(), String::from),
             inverter_w: inverter_w.unwrap_or(d.inverter_w),
             battery_kwh,
@@ -251,7 +251,9 @@ impl SystemSpec {
             inverter: self.inverter.clone(),
             battery: self.battery.clone(),
             solar: self.solar.clone(),
-        })
+        };
+        validate_system(&sys)?;
+        Ok(sys)
     }
 }
 
@@ -330,7 +332,34 @@ mod ymd {
     }
 }
 
-fn validate_tariffs(tariffs: &mut [Tariff]) -> anyhow::Result<()> {
+pub fn validate_alerts(a: &AlertsConfig) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        (1..=600).contains(&a.outage_runtime_min),
+        "invalid config: alerts.outage_runtime_min must be in 1..=600 (got {})",
+        a.outage_runtime_min
+    );
+    for (key, value) in [("evening_check_at", &a.evening_check_at), ("daily_summary_at", &a.daily_summary_at)] {
+        anyhow::ensure!(
+            parse_hhmm(value).is_some(),
+            "invalid config: alerts.{key} must be a local time \"HH:MM\" (got \"{value}\")"
+        );
+    }
+    Ok(())
+}
+
+fn validate_system(sys: &SystemConfig) -> anyhow::Result<()> {
+    anyhow::ensure!(sys.inverter_w > 0.0, "invalid config: system.inverter_w must be > 0");
+    anyhow::ensure!(sys.battery_kwh.is_none_or(|k| k > 0.0), "invalid config: system.battery_kwh must be > 0");
+    anyhow::ensure!(sys.shutdown_soc <= 90, "invalid config: system.shutdown_soc must be <= 90");
+    anyhow::ensure!(
+        sys.efficiency > 0.5 && sys.efficiency <= 1.0,
+        "invalid config: system.efficiency must be in (0.5, 1]"
+    );
+    Ok(())
+}
+
+/// Checks tariffs and sorts them by `from`.
+pub fn validate_tariffs(tariffs: &mut [Tariff]) -> anyhow::Result<()> {
     for t in tariffs.iter() {
         let at = t.from.format("%Y-%m-%d");
         anyhow::ensure!(!t.blocks.is_empty(), "invalid config: tariff from {at}: blocks must not be empty");
@@ -403,32 +432,8 @@ impl Config {
             "invalid config: poll.store_every_s must be >= 1 (got {})",
             cfg.poll.store_every_s
         );
-        anyhow::ensure!(
-            (1..=600).contains(&cfg.alerts.outage_runtime_min),
-            "invalid config: alerts.outage_runtime_min must be in 1..=600 (got {})",
-            cfg.alerts.outage_runtime_min
-        );
-        for (key, value) in [
-            ("evening_check_at", &cfg.alerts.evening_check_at),
-            ("daily_summary_at", &cfg.alerts.daily_summary_at),
-        ] {
-            anyhow::ensure!(
-                parse_hhmm(value).is_some(),
-                "invalid config: alerts.{key} must be a local time \"HH:MM\" (got \"{value}\")"
-            );
-        }
+        validate_alerts(&cfg.alerts)?;
         cfg.system = cfg.system_spec.resolve()?;
-        let sys = &cfg.system;
-        anyhow::ensure!(sys.inverter_w > 0.0, "invalid config: system.inverter_w must be > 0");
-        anyhow::ensure!(
-            sys.battery_kwh.is_none_or(|k| k > 0.0),
-            "invalid config: system.battery_kwh must be > 0"
-        );
-        anyhow::ensure!(sys.shutdown_soc <= 90, "invalid config: system.shutdown_soc must be <= 90");
-        anyhow::ensure!(
-            sys.efficiency > 0.5 && sys.efficiency <= 1.0,
-            "invalid config: system.efficiency must be in (0.5, 1]"
-        );
         validate_tariffs(&mut cfg.tariff)?;
         if let Some(url) = env_var("SHEDWATCH_DISCORD_WEBHOOK", "SUNSYNK_DISCORD_WEBHOOK") {
             cfg.discord.webhook_url = Some(url);

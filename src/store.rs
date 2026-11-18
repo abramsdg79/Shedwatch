@@ -9,7 +9,7 @@ use crate::aggregate::Sample;
 use crate::event::{Event, EventKind};
 
 const SAMPLE_SECS: i64 = 30;
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 
 /// Grid voltage below this is a sag, above `SWELL_V` a swell (230 V ± 10%, NRS 048).
 pub const SAG_V: f32 = 207.0;
@@ -97,6 +97,23 @@ CREATE TABLE settings_log (
 );
 ";
 
+/// Settings saved in the app, the admin password and login sessions.
+const MIGRATION_3: &str = "
+CREATE TABLE app_config (
+    section TEXT PRIMARY KEY,
+    data TEXT NOT NULL,
+    updated_ms INTEGER NOT NULL
+);
+CREATE TABLE admin (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    password_hash TEXT NOT NULL
+);
+CREATE TABLE sessions (
+    token_hash TEXT PRIMARY KEY,
+    expires_ms INTEGER NOT NULL
+);
+";
+
 const RAW_COLS: &str = "ts, n, pv1_w, pv2_w, pv_w, load_w, grid_w, battery_w, inverter_w, soc, \
 battery_v, battery_temp_c, grid_v, grid_hz, grid_connected, inverter_state, dc_temp_c, \
 radiator_temp_c, fault_bits, day_pv_kwh, day_load_kwh, day_grid_import_kwh, \
@@ -167,7 +184,7 @@ impl Store {
                 "database schema version {version} is newer than supported version {SCHEMA_VERSION}"
             );
         }
-        for (to, migration) in [(1, MIGRATION_1), (2, MIGRATION_2)] {
+        for (to, migration) in [(1, MIGRATION_1), (2, MIGRATION_2), (3, MIGRATION_3)] {
             if version < to {
                 conn.execute_batch(&format!(
                     "BEGIN; {migration} PRAGMA user_version = {to}; COMMIT;"
@@ -473,6 +490,74 @@ impl Store {
         Ok(ts)
     }
 
+    /// Settings sections saved in the app: (section, JSON), by section name.
+    pub fn get_overrides(&self) -> anyhow::Result<Vec<(String, String)>> {
+        let conn = self.conn.lock().map_err(|_| anyhow!("store lock poisoned"))?;
+        let mut stmt = conn.prepare("SELECT section, data FROM app_config ORDER BY section")?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn put_override(&self, section: &str, json: &str, now_ms: i64) -> anyhow::Result<()> {
+        let conn = self.conn.lock().map_err(|_| anyhow!("store lock poisoned"))?;
+        conn.execute(
+            "INSERT INTO app_config (section, data, updated_ms) VALUES (?1, ?2, ?3) \
+             ON CONFLICT(section) DO UPDATE SET data = excluded.data, updated_ms = excluded.updated_ms",
+            params![section, json, now_ms],
+        )?;
+        Ok(())
+    }
+
+    /// Whether a row was removed.
+    pub fn delete_override(&self, section: &str) -> anyhow::Result<bool> {
+        let conn = self.conn.lock().map_err(|_| anyhow!("store lock poisoned"))?;
+        Ok(conn.execute("DELETE FROM app_config WHERE section = ?1", params![section])? > 0)
+    }
+
+    pub fn admin_hash(&self) -> anyhow::Result<Option<String>> {
+        let conn = self.conn.lock().map_err(|_| anyhow!("store lock poisoned"))?;
+        Ok(conn.query_row("SELECT password_hash FROM admin WHERE id = 1", [], |r| r.get(0)).optional()?)
+    }
+
+    /// Sets the admin password hash unless one is set; whether it was set.
+    pub fn set_admin_hash_if_none(&self, hash: &str) -> anyhow::Result<bool> {
+        let conn = self.conn.lock().map_err(|_| anyhow!("store lock poisoned"))?;
+        Ok(conn.execute("INSERT OR IGNORE INTO admin (id, password_hash) VALUES (1, ?1)", params![hash])? > 0)
+    }
+
+    /// Removes the admin password and every session.
+    pub fn reset_admin(&self) -> anyhow::Result<()> {
+        let conn = self.conn.lock().map_err(|_| anyhow!("store lock poisoned"))?;
+        conn.execute_batch("BEGIN; DELETE FROM admin; DELETE FROM sessions; COMMIT;")?;
+        Ok(())
+    }
+
+    /// `token_hash` is the SHA-256 of the cookie token, never the token.
+    pub fn put_session(&self, token_hash: &str, expires_ms: i64) -> anyhow::Result<()> {
+        let conn = self.conn.lock().map_err(|_| anyhow!("store lock poisoned"))?;
+        conn.execute(
+            "INSERT OR REPLACE INTO sessions (token_hash, expires_ms) VALUES (?1, ?2)",
+            params![token_hash, expires_ms],
+        )?;
+        Ok(())
+    }
+
+    /// Whether the session exists and has not expired (expired ones are removed).
+    pub fn session_valid(&self, token_hash: &str, now_ms: i64) -> anyhow::Result<bool> {
+        let conn = self.conn.lock().map_err(|_| anyhow!("store lock poisoned"))?;
+        conn.execute("DELETE FROM sessions WHERE expires_ms <= ?1", params![now_ms])?;
+        Ok(conn
+            .query_row("SELECT 1 FROM sessions WHERE token_hash = ?1", params![token_hash], |_| Ok(()))
+            .optional()?
+            .is_some())
+    }
+
+    pub fn delete_session(&self, token_hash: &str) -> anyhow::Result<()> {
+        let conn = self.conn.lock().map_err(|_| anyhow!("store lock poisoned"))?;
+        conn.execute("DELETE FROM sessions WHERE token_hash = ?1", params![token_hash])?;
+        Ok(())
+    }
+
     pub fn events(&self, from_ms: i64, to_ms: i64) -> anyhow::Result<Vec<Event>> {
         let conn = self
             .conn
@@ -552,6 +637,39 @@ mod tests {
             grid_hz_min: Some(49.95),
             grid_hz_max: Some(50.05),
         }
+    }
+
+    #[test]
+    fn app_config_round_trip() {
+        let (_d, store) = open_tmp();
+        assert!(store.get_overrides().unwrap().is_empty());
+        store.put_override("system", r#"{"name":"Home"}"#, 1000).unwrap();
+        store.put_override("alerts", r#"{}"#, 1000).unwrap();
+        store.put_override("system", r#"{"name":"Cabin"}"#, 2000).unwrap();
+        let rows = store.get_overrides().unwrap();
+        assert_eq!(rows, vec![("alerts".to_string(), "{}".to_string()), ("system".to_string(), r#"{"name":"Cabin"}"#.to_string())]);
+        assert!(store.delete_override("system").unwrap());
+        assert!(!store.delete_override("system").unwrap());
+        assert_eq!(store.get_overrides().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn admin_and_sessions() {
+        let (_d, store) = open_tmp();
+        assert_eq!(store.admin_hash().unwrap(), None);
+        assert!(store.set_admin_hash_if_none("h1").unwrap());
+        assert!(!store.set_admin_hash_if_none("h2").unwrap(), "second setup refused");
+        assert_eq!(store.admin_hash().unwrap().as_deref(), Some("h1"));
+        store.put_session("tok", 5_000).unwrap();
+        assert!(store.session_valid("tok", 4_000).unwrap());
+        assert!(!store.session_valid("tok", 5_000).unwrap(), "expired");
+        assert!(!store.session_valid("other", 1).unwrap());
+        store.delete_session("tok").unwrap();
+        assert!(!store.session_valid("tok", 1).unwrap());
+        store.put_session("a", 9_000).unwrap();
+        store.reset_admin().unwrap();
+        assert_eq!(store.admin_hash().unwrap(), None);
+        assert!(!store.session_valid("a", 1).unwrap(), "reset drops sessions");
     }
 
     fn open_tmp() -> (tempfile::TempDir, Store) {
@@ -805,7 +923,7 @@ mod tests {
             .unwrap()
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 2);
+        assert_eq!(version, SCHEMA_VERSION);
         store.insert_settings_raw(1000, &[1, 2, 3]).unwrap();
         assert_eq!(store.latest_settings_raw().unwrap(), Some(vec![1, 2, 3]));
         // Reopening a schema-2 database is a no-op.

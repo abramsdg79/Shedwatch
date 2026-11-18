@@ -8,6 +8,7 @@ pub mod discord;
 pub mod energy;
 pub mod event;
 pub mod outage_summary;
+pub mod overrides;
 pub mod poller;
 pub mod reading;
 pub mod settings;
