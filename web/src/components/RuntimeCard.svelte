@@ -67,7 +67,7 @@
     <p class="muted">Loading…</p>
   {:else if current.state === 'no-capacity'}
     <p class="soc"><span class="mono">{reading.battery_soc}%</span></p>
-    <p class="muted">Set battery_kwh to see runtime (under [system] in config.toml, or in the night planner {plannerBelow ? 'below' : 'on the Battery tab'}).</p>
+    <p class="muted">Add your batteries in the Settings tab (or set battery_kwh in config.toml) to see runtime, or enter a size in the night planner {plannerBelow ? 'below' : 'on the Battery tab'}.</p>
   {:else}
     <p class="soc">
       <span class="mono">{reading.battery_soc}%</span>

@@ -1,5 +1,6 @@
 <script lang="ts">
   import { batteryStore } from '../lib/battery.svelte'
+  import { capacityState } from '../lib/battery'
   import { power } from '../lib/format'
   import { clock, duration, runtime } from '../lib/runtime'
   import type { Reading } from '../lib/types'
@@ -12,6 +13,7 @@
 
   const LOADS = [500, 1000, 1500, 2000, 3000]
   const b = $derived(batteryStore.resolved)
+  const cap = $derived(capacityState(batteryStore.system !== null, b.capacityKwh))
   const efficiency = $derived(batteryStore.efficiency)
   const rows = $derived(
     reading
@@ -27,8 +29,10 @@
   <h2 id="rt-h">Runtime by load <span>estimates from {reading ? `${reading.battery_soc}%` : 'now'} down to the {b.floor}% shutdown</span></h2>
   {#if !reading}
     <p class="muted">Waiting for a reading…</p>
-  {:else if !b.capacityKwh}
-    <p class="muted">Set battery_kwh to see runtime (under [system] in config.toml, or in the night planner below).</p>
+  {:else if cap === 'loading'}
+    <p class="muted">Loading…</p>
+  {:else if cap === 'missing'}
+    <p class="muted">Add your batteries in the Settings tab (or set battery_kwh in config.toml) to see runtime, or enter a size in the night planner below.</p>
   {:else}
     <table>
       <thead><tr><th scope="col">Steady load</th><th scope="col">Lasts about</th><th scope="col">Until about</th></tr></thead>

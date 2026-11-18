@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { plan } from './analysis'
-import { planFor, resolveBattery } from './battery'
+import { capacityState, planFor, resolveBattery } from './battery'
 import type { EnergyAnalysis, EnergyNight } from './types'
 
 const none = { inputCapacity: null, configKwh: null, estimateKwh: null, inputShutdown: null, registerShutdown: null, configShutdown: 20 }
@@ -65,5 +65,17 @@ describe('planFor', () => {
     expect(planFor(a, r, inputs)).toEqual(
       plan(a.nights, { capacityKwh: 10, shutdownSoc: 25, reserveHours: 2, startSoc: 100, efficiency: 0.9 }),
     )
+  })
+})
+
+describe('capacityState', () => {
+  it('is loading until the system is known', () => {
+    expect(capacityState(false, null)).toBe('loading')
+    expect(capacityState(false, 11)).toBe('loading')
+  })
+  it('is missing only once the system is known without a capacity', () => {
+    expect(capacityState(true, null)).toBe('missing')
+    expect(capacityState(true, 0)).toBe('missing')
+    expect(capacityState(true, 11)).toBe('ok')
   })
 })

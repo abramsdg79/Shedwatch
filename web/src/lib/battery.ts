@@ -71,3 +71,10 @@ export function planFor(
     efficiency: a.system.efficiency,
   })
 }
+
+/** Whether runtime can be shown: 'loading' until the system settings have
+ *  arrived (so "set the battery size" doesn't flash while loading). */
+export function capacityState(systemKnown: boolean, capacityKwh: number | null): 'loading' | 'missing' | 'ok' {
+  if (!systemKnown) return 'loading'
+  return capacityKwh ? 'ok' : 'missing'
+}
