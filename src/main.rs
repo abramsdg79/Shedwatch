@@ -24,6 +24,10 @@ enum Cmd {
     Probe,
     /// Send one test message to the configured Discord webhook.
     TestAlert,
+    /// Remove the Settings admin password and log everyone out, so a new one
+    /// can be set in the app. Run as the service user:
+    /// sudo -u shedwatch shedwatch reset-password
+    ResetPassword,
 }
 
 #[tokio::main]
@@ -39,6 +43,7 @@ async fn main() -> ExitCode {
         Cmd::Run => run(&cli.config).await,
         Cmd::Probe => probe(&cli.config).await,
         Cmd::TestAlert => test_alert(&cli.config).await,
+        Cmd::ResetPassword => reset_password(&cli.config),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -52,6 +57,14 @@ async fn main() -> ExitCode {
 async fn run(path: &std::path::Path) -> anyhow::Result<()> {
     let cfg = Config::load(path)?;
     shedwatch::app::run(cfg, shedwatch::app::shutdown_signal()).await
+}
+
+fn reset_password(path: &std::path::Path) -> anyhow::Result<()> {
+    let cfg = Config::load(path)?;
+    let store = shedwatch::store::Store::open(&cfg.storage.path)?;
+    store.reset_admin()?;
+    println!("Settings password removed. Open the Settings tab to set a new one.");
+    Ok(())
 }
 
 async fn test_alert(path: &std::path::Path) -> anyhow::Result<()> {

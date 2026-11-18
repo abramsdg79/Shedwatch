@@ -38,6 +38,18 @@ pub enum Section {
     Tariff(Vec<Tariff>),
 }
 
+impl Section {
+    /// The section as stored: only the known fields, normalised.
+    pub fn to_json(&self) -> anyhow::Result<String> {
+        Ok(match self {
+            Section::System(v) => serde_json::to_string(v)?,
+            Section::Discord(v) => serde_json::to_string(v)?,
+            Section::Alerts(v) => serde_json::to_string(v)?,
+            Section::Tariff(v) => serde_json::to_string(v)?,
+        })
+    }
+}
+
 /// Parses and validates one section's JSON with the same rules as the file.
 pub fn parse_section(section: &str, json: &str) -> anyhow::Result<Section> {
     let bad = |e: serde_json::Error| anyhow::anyhow!("invalid {section} settings: {e}");

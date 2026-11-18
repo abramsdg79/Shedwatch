@@ -1,11 +1,16 @@
+// Handlers return `Result<_, Response>` so early exits read plainly; the size
+// of the error is irrelevant here.
+#![allow(clippy::result_large_err)]
+
 use std::convert::Infallible;
 use std::time::Duration;
 
-use axum::extract::{Query, State};
-use axum::http::{StatusCode, Uri, header};
+use axum::body::Bytes;
+use axum::extract::{Path, Query, State};
+use axum::http::{HeaderMap, StatusCode, Uri, header};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use rust_embed::RustEmbed;
 use serde::Deserialize;
@@ -24,6 +29,13 @@ use crate::store::Store;
 #[folder = "web/dist"]
 struct Assets;
 
+/// The config in effect (file + settings saved in the app) and where each
+/// editable section came from. Holds the webhook: never serialize it whole.
+pub struct ConfigState {
+    pub effective: crate::config::Config,
+    pub sources: crate::overrides::Sources,
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub hub_tx: broadcast::Sender<Tick>,
@@ -33,6 +45,10 @@ pub struct AppState {
     pub system: SystemConfig,
     /// Sorted by `from` (config load sorts them).
     pub tariffs: Vec<Tariff>,
+    pub config: std::sync::Arc<ConfigState>,
+    pub limiter: std::sync::Arc<crate::auth::LoginLimiter>,
+    /// Asks the app to restart (to apply saved settings).
+    pub restart: tokio::sync::mpsc::UnboundedSender<()>,
 }
 
 pub fn router(state: AppState) -> Router {
@@ -46,6 +62,13 @@ pub fn router(state: AppState) -> Router {
         .route("/api/settings/history", get(settings_history))
         .route("/api/health", get(health))
         .route("/api/info", get(info))
+        .route("/api/auth", get(auth_status))
+        .route("/api/auth/setup", post(auth_setup))
+        .route("/api/auth/login", post(auth_login))
+        .route("/api/auth/logout", post(auth_logout))
+        .route("/api/config", get(config_get))
+        .route("/api/config/discord/test", post(discord_test))
+        .route("/api/config/{section}", put(config_put).delete(config_delete))
         .route("/api/{*rest}", get(|| async { api_error(StatusCode::NOT_FOUND, "not found") }))
         .fallback(static_file)
         .with_state(state)
@@ -54,6 +77,258 @@ pub fn router(state: AppState) -> Router {
 /// The app name, version and the described system (for the header and System card).
 async fn info(State(s): State<AppState>) -> Response {
     Json(json!({ "name": s.system.name, "version": env!("CARGO_PKG_VERSION"), "system": s.system })).into_response()
+}
+
+// ---- Settings: admin login and config API ----
+//
+// Writes must carry `Content-Type: application/json` and `X-Shedwatch: 1`: a
+// cross-site page can't send either without a CORS preflight, which this
+// server never grants, so no CSRF. The session cookie is HttpOnly and
+// SameSite=Strict.
+
+/// 403 unless the request is a same-site JSON request from the Settings page.
+fn guard_write(h: &HeaderMap) -> Result<(), Response> {
+    let json = h
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.starts_with("application/json"));
+    let marked = h.get("x-shedwatch").is_some_and(|v| v == "1");
+    if json && marked { Ok(()) } else { Err(api_error(StatusCode::FORBIDDEN, "forbidden")) }
+}
+
+fn session_token(h: &HeaderMap) -> Option<String> {
+    h.get_all(header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(';'))
+        .filter_map(|kv| kv.trim().split_once('='))
+        .find(|(k, _)| *k == crate::auth::COOKIE)
+        .map(|(_, v)| v.to_string())
+        .filter(|v| !v.is_empty())
+}
+
+fn logged_in(s: &AppState, h: &HeaderMap) -> bool {
+    session_token(h).is_some_and(|t| {
+        s.store.session_valid(&crate::auth::token_hash(&t), now_ms()).unwrap_or_else(|e| {
+            tracing::error!("store: session check failed: {e:#}");
+            false
+        })
+    })
+}
+
+fn require_login(s: &AppState, h: &HeaderMap) -> Result<(), Response> {
+    if logged_in(s, h) { Ok(()) } else { Err(api_error(StatusCode::UNAUTHORIZED, "log in first")) }
+}
+
+/// Starts a session and returns the response that sets its cookie.
+fn start_session(s: &AppState) -> Response {
+    let token = crate::auth::new_token();
+    if let Err(e) = s.store.put_session(&crate::auth::token_hash(&token), now_ms() + crate::auth::SESSION_MS) {
+        return internal(e);
+    }
+    let cookie = format!(
+        "{}={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={}",
+        crate::auth::COOKIE,
+        crate::auth::SESSION_MS / 1000
+    );
+    ([(header::SET_COOKIE, cookie)], Json(json!({ "ok": true }))).into_response()
+}
+
+#[derive(Deserialize)]
+struct PasswordBody {
+    password: String,
+}
+
+fn parse_body<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<T, Response> {
+    serde_json::from_slice(body).map_err(|_| api_error(StatusCode::BAD_REQUEST, "invalid request body"))
+}
+
+async fn auth_status(State(s): State<AppState>, h: HeaderMap) -> Response {
+    match s.store.admin_hash() {
+        Ok(hash) => Json(json!({ "setup_needed": hash.is_none(), "logged_in": logged_in(&s, &h) })).into_response(),
+        Err(e) => internal(e),
+    }
+}
+
+async fn auth_setup(State(s): State<AppState>, h: HeaderMap, body: Bytes) -> Response {
+    if let Err(r) = guard_write(&h) {
+        return r;
+    }
+    let b: PasswordBody = match parse_body(&body) {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    if b.password.chars().count() < crate::auth::MIN_PASSWORD {
+        return api_error(StatusCode::BAD_REQUEST, "the password must be at least 8 characters");
+    }
+    let hash = match tokio::task::spawn_blocking(move || crate::auth::hash_password(&b.password)).await {
+        Ok(Ok(h)) => h,
+        Ok(Err(e)) => return internal(e),
+        Err(e) => return internal(e),
+    };
+    match s.store.set_admin_hash_if_none(&hash) {
+        Ok(true) => start_session(&s),
+        Ok(false) => api_error(StatusCode::CONFLICT, "a password is already set; log in instead"),
+        Err(e) => internal(e),
+    }
+}
+
+async fn auth_login(State(s): State<AppState>, h: HeaderMap, body: Bytes) -> Response {
+    if let Err(r) = guard_write(&h) {
+        return r;
+    }
+    let b: PasswordBody = match parse_body(&body) {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    if let Err(wait) = s.limiter.check(now_ms()) {
+        return api_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            &format!("too many failed logins; try again in {} min", (wait + 59) / 60),
+        );
+    }
+    let hash = match s.store.admin_hash() {
+        Ok(Some(h)) => h,
+        Ok(None) => return api_error(StatusCode::CONFLICT, "no password is set yet"),
+        Err(e) => return internal(e),
+    };
+    let ok = tokio::task::spawn_blocking(move || crate::auth::verify_password(&b.password, &hash))
+        .await
+        .unwrap_or(false);
+    if !ok {
+        s.limiter.failed(now_ms());
+        tracing::warn!("settings: failed login");
+        return api_error(StatusCode::UNAUTHORIZED, "wrong password");
+    }
+    s.limiter.succeeded();
+    start_session(&s)
+}
+
+async fn auth_logout(State(s): State<AppState>, h: HeaderMap) -> Response {
+    if let Err(r) = guard_write(&h) {
+        return r;
+    }
+    if let Some(t) = session_token(&h)
+        && let Err(e) = s.store.delete_session(&crate::auth::token_hash(&t))
+    {
+        return internal(e);
+    }
+    let cookie = format!("{}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0", crate::auth::COOKIE);
+    ([(header::SET_COOKIE, cookie)], Json(json!({ "ok": true }))).into_response()
+}
+
+/// The editable settings in effect (never the webhook itself) and the
+/// file-only ones, read-only.
+async fn config_get(State(s): State<AppState>, h: HeaderMap) -> Response {
+    if let Err(r) = require_login(&s, &h) {
+        return r;
+    }
+    let c = &s.config.effective;
+    Json(json!({
+        "system": c.system_spec,
+        "alerts": c.alerts,
+        "tariff": c.tariff,
+        "discord": { "configured": c.discord.webhook_url.is_some(), "source": s.config.sources.discord },
+        "sources": s.config.sources,
+        "file_only": {
+            "serial_port": c.serial.port,
+            "baud": c.serial.baud,
+            "slave_id": c.serial.slave_id,
+            "poll_interval_ms": c.poll.interval_ms,
+            "store_every_s": c.poll.store_every_s,
+            "http_bind": c.http.bind,
+            "storage_path": c.storage.path.display().to_string(),
+        },
+    }))
+    .into_response()
+}
+
+fn request_restart(s: &AppState) -> Response {
+    if s.restart.send(()).is_err() {
+        tracing::warn!("settings saved, but the restart request could not be delivered");
+    }
+    Json(json!({ "restarting": true })).into_response()
+}
+
+async fn config_put(
+    State(s): State<AppState>,
+    Path(section): Path<String>,
+    h: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Err(r) = guard_write(&h).and_then(|()| require_login(&s, &h)) {
+        return r;
+    }
+    if section == "discord" && s.config.sources.discord == crate::overrides::Source::Env {
+        return api_error(
+            StatusCode::CONFLICT,
+            "the webhook is set by the SHEDWATCH_DISCORD_WEBHOOK environment variable; change it there",
+        );
+    }
+    let text = String::from_utf8_lossy(&body);
+    let parsed = match crate::overrides::parse_section(&section, &text) {
+        Ok(p) => p,
+        Err(e) => return api_error(StatusCode::BAD_REQUEST, &format!("{e:#}").replace("invalid config: ", "")),
+    };
+    let json = match parsed.to_json() {
+        Ok(j) => j,
+        Err(e) => return internal(e),
+    };
+    if let Err(e) = s.store.put_override(&section, &json, now_ms()) {
+        return internal(e);
+    }
+    tracing::info!(section, "settings saved in the app");
+    request_restart(&s)
+}
+
+async fn config_delete(State(s): State<AppState>, Path(section): Path<String>, h: HeaderMap) -> Response {
+    if let Err(r) = guard_write(&h).and_then(|()| require_login(&s, &h)) {
+        return r;
+    }
+    if !crate::overrides::SECTIONS.contains(&section.as_str()) {
+        return api_error(StatusCode::BAD_REQUEST, "unknown settings section");
+    }
+    match s.store.delete_override(&section) {
+        Ok(true) => {
+            tracing::info!(section, "settings reset to the config file");
+            request_restart(&s)
+        }
+        Ok(false) => Json(json!({ "restarting": false })).into_response(),
+        Err(e) => internal(e),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct TestBody {
+    webhook_url: Option<String>,
+}
+
+/// Sends a test message to the given webhook, else the one in effect.
+async fn discord_test(State(s): State<AppState>, h: HeaderMap, body: Bytes) -> Response {
+    if let Err(r) = guard_write(&h).and_then(|()| require_login(&s, &h)) {
+        return r;
+    }
+    let b: TestBody = if body.is_empty() { TestBody::default() } else {
+        match parse_body(&body) {
+            Ok(b) => b,
+            Err(r) => return r,
+        }
+    };
+    let Some(url) = b.webhook_url.filter(|u| !u.is_empty()).or_else(|| s.config.effective.discord.webhook_url.clone())
+    else {
+        return api_error(StatusCode::BAD_REQUEST, "no webhook set; enter one to test");
+    };
+    let e = crate::event::Event {
+        id: None,
+        ts_ms: now_ms(),
+        kind: crate::event::EventKind::GridRestored,
+        message: format!("🔔 Test message from {}", s.system.name),
+        data: json!({}),
+    };
+    match crate::discord::DiscordNotifier::send_once(&url, &e).await {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(err) => api_error(StatusCode::BAD_GATEWAY, &format!("Discord did not accept it: {err:#}")),
+    }
 }
 
 fn api_error(status: StatusCode, msg: &str) -> Response {
@@ -261,23 +536,32 @@ mod tests {
         state: AppState,
         store: Store,
         writer: HubWriter,
+        restart_rx: tokio::sync::mpsc::UnboundedReceiver<()>,
         _dir: tempfile::TempDir,
     }
 
     fn fx() -> Fx {
+        fx_with(crate::config::Config::default(), crate::overrides::Sources::default())
+    }
+
+    fn fx_with(effective: crate::config::Config, sources: crate::overrides::Sources) -> Fx {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(&dir.path().join("t.db")).unwrap();
         let (hub, writer) = Hub::new();
+        let (restart_tx, restart_rx) = tokio::sync::mpsc::unbounded_channel();
         let state = AppState {
             hub_tx: hub.tx,
             latest: hub.latest,
             settings: hub.settings,
             store: store.clone(),
-            system: SystemConfig::default(),
-            tariffs: Vec::new(),
+            system: effective.system.clone(),
+            tariffs: effective.tariff.clone(),
+            config: std::sync::Arc::new(ConfigState { effective, sources }),
+            limiter: Default::default(),
+            restart: restart_tx,
         };
         let app = router(state.clone());
-        Fx { app, state, store, writer, _dir: dir }
+        Fx { app, state, store, writer, restart_rx, _dir: dir }
     }
 
     fn tick(ts_ms: i64) -> Tick {
@@ -305,6 +589,141 @@ mod tests {
         let status = res.status();
         let body = res.into_body().collect().await.unwrap().to_bytes();
         (status, String::from_utf8(body.to_vec()).unwrap())
+    }
+
+    struct Res {
+        status: StatusCode,
+        body: String,
+        cookie: Option<String>,
+    }
+
+    /// A request as the Settings page sends it (JSON + X-Shedwatch), optionally with a session cookie.
+    async fn send(app: &Router, method: &str, uri: &str, body: Option<Value>, cookie: Option<&str>, guard: bool) -> Res {
+        let mut b = Request::builder().method(method).uri(uri);
+        if guard {
+            b = b.header("content-type", "application/json").header("x-shedwatch", "1");
+        }
+        if let Some(c) = cookie {
+            b = b.header("cookie", format!("other=1; {c}"));
+        }
+        let req = b.body(body.map_or_else(Body::empty, |v| Body::from(v.to_string()))).unwrap();
+        let res = app.clone().oneshot(req).await.unwrap();
+        let status = res.status();
+        let cookie = res
+            .headers()
+            .get("set-cookie")
+            .map(|v| v.to_str().unwrap().split(';').next().unwrap().to_string());
+        let body = String::from_utf8(res.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+        Res { status, body, cookie }
+    }
+
+    async fn setup(f: &Fx) -> String {
+        let r = send(&f.app, "POST", "/api/auth/setup", Some(json!({"password": "longenough"})), None, true).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+        r.cookie.expect("session cookie")
+    }
+
+    #[tokio::test]
+    async fn auth_setup_once_then_login() {
+        let f = fx();
+        let st = send(&f.app, "GET", "/api/auth", None, None, false).await;
+        assert_eq!(serde_json::from_str::<Value>(&st.body).unwrap(), json!({"setup_needed": true, "logged_in": false}));
+        let short = send(&f.app, "POST", "/api/auth/setup", Some(json!({"password": "short"})), None, true).await;
+        assert_eq!(short.status, StatusCode::BAD_REQUEST);
+        let unguarded = send(&f.app, "POST", "/api/auth/setup", Some(json!({"password": "longenough"})), None, false).await;
+        assert_eq!(unguarded.status, StatusCode::FORBIDDEN);
+        let cookie = setup(&f).await;
+        assert!(cookie.starts_with("shedwatch_session="), "{cookie}");
+        let again = send(&f.app, "POST", "/api/auth/setup", Some(json!({"password": "otherpass1"})), None, true).await;
+        assert_eq!(again.status, StatusCode::CONFLICT);
+        let st = send(&f.app, "GET", "/api/auth", None, Some(&cookie), false).await;
+        assert_eq!(serde_json::from_str::<Value>(&st.body).unwrap(), json!({"setup_needed": false, "logged_in": true}));
+        let bad = send(&f.app, "POST", "/api/auth/login", Some(json!({"password": "nope"})), None, true).await;
+        assert_eq!(bad.status, StatusCode::UNAUTHORIZED);
+        let good = send(&f.app, "POST", "/api/auth/login", Some(json!({"password": "longenough"})), None, true).await;
+        assert_eq!(good.status, StatusCode::OK);
+        let c2 = good.cookie.unwrap();
+        let out = send(&f.app, "POST", "/api/auth/logout", None, Some(&c2), true).await;
+        assert_eq!(out.status, StatusCode::OK);
+        let st = send(&f.app, "GET", "/api/auth", None, Some(&c2), false).await;
+        assert!(st.body.contains("\"logged_in\":false"), "{}", st.body);
+    }
+
+    #[tokio::test]
+    async fn login_locks_after_five_failures() {
+        let f = fx();
+        setup(&f).await;
+        for _ in 0..5 {
+            let r = send(&f.app, "POST", "/api/auth/login", Some(json!({"password": "wrongpass"})), None, true).await;
+            assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+        }
+        let r = send(&f.app, "POST", "/api/auth/login", Some(json!({"password": "longenough"})), None, true).await;
+        assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "{}", r.body);
+    }
+
+    #[tokio::test]
+    async fn config_needs_a_session_and_never_returns_the_webhook() {
+        let mut cfg = crate::config::Config::default();
+        cfg.discord.webhook_url = Some("https://secret.invalid/hook/abc".into());
+        let f = fx_with(cfg, Default::default());
+        assert_eq!(send(&f.app, "GET", "/api/config", None, None, false).await.status, StatusCode::UNAUTHORIZED);
+        let cookie = setup(&f).await;
+        let r = send(&f.app, "GET", "/api/config", None, Some(&cookie), false).await;
+        assert_eq!(r.status, StatusCode::OK);
+        assert!(!r.body.contains("secret.invalid"), "{}", r.body);
+        let v: Value = serde_json::from_str(&r.body).unwrap();
+        assert_eq!(v["discord"], json!({"configured": true, "source": "file"}));
+        assert_eq!(v["sources"]["system"], "file");
+        assert!(v["system"]["inverter"].is_array());
+        assert!(v["alerts"]["soc_thresholds"].is_array());
+        assert!(v["tariff"].is_array());
+        assert!(v["file_only"]["serial_port"].is_string());
+    }
+
+    #[tokio::test]
+    async fn put_validates_saves_and_restarts() {
+        let mut f = fx();
+        let cookie = setup(&f).await;
+        let none = send(&f.app, "PUT", "/api/config/system", Some(json!({"name": "Cabin"})), None, true).await;
+        assert_eq!(none.status, StatusCode::UNAUTHORIZED);
+        let bad = send(&f.app, "PUT", "/api/config/system", Some(json!({"battery": [{"kwh": -1}]})), Some(&cookie), true).await;
+        assert_eq!(bad.status, StatusCode::BAD_REQUEST);
+        assert!(bad.body.contains("kwh"), "{}", bad.body);
+        let unknown = send(&f.app, "PUT", "/api/config/serial", Some(json!({})), Some(&cookie), true).await;
+        assert_eq!(unknown.status, StatusCode::BAD_REQUEST);
+        assert!(f.restart_rx.try_recv().is_err(), "no restart for rejected saves");
+        let ok = send(&f.app, "PUT", "/api/config/system", Some(json!({"name": "Cabin"})), Some(&cookie), true).await;
+        assert_eq!(ok.status, StatusCode::OK, "{}", ok.body);
+        assert_eq!(f.store.get_overrides().unwrap()[0].0, "system");
+        assert!(f.restart_rx.try_recv().is_ok(), "restart requested");
+        let reset = send(&f.app, "DELETE", "/api/config/system", None, Some(&cookie), true).await;
+        assert_eq!(reset.status, StatusCode::OK);
+        assert!(f.store.get_overrides().unwrap().is_empty());
+        assert!(f.restart_rx.try_recv().is_ok(), "restart after reset");
+    }
+
+    #[tokio::test]
+    async fn webhook_set_by_env_cannot_be_changed_here() {
+        let sources = crate::overrides::Sources { discord: crate::overrides::Source::Env, ..Default::default() };
+        let f = fx_with(crate::config::Config::default(), sources);
+        let cookie = setup(&f).await;
+        let r = send(&f.app, "PUT", "/api/config/discord", Some(json!({"webhook_url": "https://x.invalid/y"})), Some(&cookie), true).await;
+        assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.body);
+    }
+
+    #[tokio::test]
+    async fn discord_test_sends_to_the_given_url() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(method("POST")).respond_with(ResponseTemplate::new(204)).expect(1).mount(&server).await;
+        let f = fx();
+        let cookie = setup(&f).await;
+        let none = send(&f.app, "POST", "/api/config/discord/test", Some(json!({})), Some(&cookie), true).await;
+        assert_eq!(none.status, StatusCode::BAD_REQUEST, "no webhook configured or given");
+        let url = format!("{}/hook", server.uri());
+        let r = send(&f.app, "POST", "/api/config/discord/test", Some(json!({"webhook_url": url})), Some(&cookie), true).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
     }
 
     #[tokio::test]

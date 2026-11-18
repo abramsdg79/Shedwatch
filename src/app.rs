@@ -42,6 +42,8 @@ pub struct RunningApp {
     alerts: JoinHandle<()>,
     settings_log: JoinHandle<()>,
     scheduler: JoinHandle<()>,
+    /// The web app asks for a restart after settings are saved.
+    restart_rx: Option<mpsc::UnboundedReceiver<()>>,
 }
 
 impl RunningApp {
@@ -395,7 +397,7 @@ pub async fn start(cfg: Config) -> anyhow::Result<RunningApp> {
     );
     log_config(&cfg);
     tracing::info!(?sources, "settings sources");
-    let _ = &file_cfg;
+    drop(file_cfg);
     let source = Source::from_config_lenient(&cfg.serial);
     let discord = DiscordNotifier::spawn(cfg.discord.webhook_url.clone());
     let (hub, writer) = Hub::new();
@@ -466,7 +468,18 @@ pub async fn start(cfg: Config) -> anyhow::Result<RunningApp> {
         sup("scheduler", scheduler),
     );
 
-    let app = router(AppState { hub_tx: hub.tx, latest: hub.latest, settings: hub.settings, store, system: cfg.system.clone(), tariffs: cfg.tariff.clone() });
+    let (restart_tx, restart_rx) = mpsc::unbounded_channel();
+    let app = router(AppState {
+        hub_tx: hub.tx,
+        latest: hub.latest,
+        settings: hub.settings,
+        store,
+        system: cfg.system.clone(),
+        tariffs: cfg.tariff.clone(),
+        config: Arc::new(crate::web::ConfigState { effective: cfg.clone(), sources }),
+        limiter: Default::default(),
+        restart: restart_tx,
+    });
     let (http_stop, http_stop_rx) = oneshot::channel::<()>();
     let http = tokio::spawn(async move {
         let served = axum::serve(listener, app).with_graceful_shutdown(async {
@@ -491,6 +504,7 @@ pub async fn start(cfg: Config) -> anyhow::Result<RunningApp> {
         alerts,
         settings_log,
         scheduler,
+        restart_rx: Some(restart_rx),
     })
 }
 
@@ -502,12 +516,19 @@ pub async fn run(cfg: Config, shutdown: impl Future<Output = ()>) -> anyhow::Res
 }
 
 async fn run_app(mut app: RunningApp, shutdown: impl Future<Output = ()>) -> anyhow::Result<()> {
+    let mut restart_rx = app.restart_rx.take().expect("run_app takes the restart receiver once");
     let outcome = tokio::select! {
         _ = shutdown => {
             tracing::info!("shutdown requested");
             Ok(())
         }
         msg = app.failed() => Err(anyhow::anyhow!(msg)),
+        Some(()) = restart_rx.recv() => {
+            // Exit cleanly; the service manager starts the monitor again
+            // (systemd Restart=always), which loads the saved settings.
+            tracing::info!("restarting to apply the settings saved in the app");
+            Ok(())
+        }
     };
     app.shutdown().await;
     outcome

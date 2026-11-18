@@ -1,6 +1,7 @@
 pub mod aggregate;
 pub mod alerts;
 pub mod app;
+pub mod auth;
 pub mod clock;
 pub mod config;
 pub mod cost;
