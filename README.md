@@ -147,4 +147,3 @@ MIT, see [LICENSE](LICENSE). Exception: the patched kernel driver in [deploy/upo
 - **Electrical safety.** Wiring to the inverter's RS-485 port is low voltage, but the inverter and battery are not. Follow the manufacturer's manual, and use a qualified installer for anything beyond plugging into the communication port. Connecting the wrong pins can damage equipment and may affect your warranty.
 - **Estimates, not guarantees.** Runtime, night planner, sizing, cost and outage figures are estimates from 30 s averages and whole-percent SoC. Don't rely on them, or on the alerts, for anything safety-critical such as medical equipment. Alerts depend on the monitor, the network and Discord all working.
 - **Your data stays local.** Readings are stored in a local SQLite database. Nothing is sent anywhere except the Discord messages you configure.
-- **Name.** Shedwatch is not affiliated with any company of a similar name.
