@@ -11,7 +11,7 @@ use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
 use crate::aggregate::{Aggregator, Sample};
-use crate::alerts::{AlertEngine, BatteryParams, battery_params};
+use crate::alerts::{AlertEngine, BatteryParams, Startup, battery_params};
 use crate::clock::now_ms;
 use crate::config::{Config, SystemConfig};
 use crate::discord::{DiscordHandle, DiscordNotifier};
@@ -323,18 +323,40 @@ fn summarise_restored(store: &Store, e: &mut Event) {
     }
 }
 
-/// The open outage's start (if any) and whether a `runtime_low` was already
-/// stored during it, so a restart mid-outage neither loses the outage start
-/// nor repeats the low-runtime alert.
-fn open_outage_state(store: &Store) -> (Option<i64>, bool) {
-    let open = match store.last_open_grid_lost_ms() {
+/// Start-up state from the store: the open outage's real start (if any, and
+/// within 7 days), whether a `runtime_low` was already stored during it, and the
+/// facts for the restart notice (last sample, a restore seen in the samples).
+fn open_outage_state(store: &Store, now_ms: i64) -> (Option<i64>, bool, Startup) {
+    let last_sample_ms = match store.last_sample() {
+        Ok(s) => s.map(|s| s.ts * 1000),
+        Err(e) => {
+            tracing::warn!("store: could not read the last sample: {e:#}");
+            None
+        }
+    };
+    let mut startup = Startup { last_sample_ms, restored_at_ms: None };
+    let open = match store.open_outage() {
         Ok(v) => v,
         Err(e) => {
             tracing::warn!("store: could not read open outage: {e:#}");
-            return (None, false);
+            return (None, false, startup);
         }
     };
-    let Some(start) = open else { return (None, false) };
+    let Some((ts, data)) = open else { return (None, false, startup) };
+    // A restart notice re-announces an outage; its real start is in the data.
+    let start = data["start_ms"].as_i64().unwrap_or(ts);
+    if start < now_ms - OPEN_OUTAGE_MAX_AGE_MS {
+        tracing::info!(start_ms = start, "ignoring an open outage older than 7 days");
+        return (None, false, startup);
+    }
+    startup.restored_at_ms = match store.first_grid_up_sample_after(start.div_euclid(1000)) {
+        // The sample's window began 30 s before its ts; the grid came back in it.
+        Ok(t) => t.map(|t| ((t - SLOT_S) * 1000).max(start)),
+        Err(e) => {
+            tracing::warn!("store: could not look for the restore in samples: {e:#}");
+            None
+        }
+    };
     let fired = match store.last_event_ms(EventKind::RuntimeLow) {
         Ok(last) => last.is_some_and(|t| t >= start),
         Err(e) => {
@@ -342,8 +364,13 @@ fn open_outage_state(store: &Store) -> (Option<i64>, bool) {
             false
         }
     };
-    (open, fired)
+    (Some(start), fired, startup)
 }
+
+/// An outage open longer than this at start-up is not carried on or announced.
+const OPEN_OUTAGE_MAX_AGE_MS: i64 = 7 * 86_400_000;
+/// One stored sample's window (s).
+const SLOT_S: i64 = crate::energy::SLOT_S;
 
 /// Starts all tasks and the HTTP server; returns once the listener is bound.
 pub async fn start(cfg: Config) -> anyhow::Result<RunningApp> {
@@ -373,7 +400,7 @@ pub async fn start(cfg: Config) -> anyhow::Result<RunningApp> {
         cfg.poll.store_every_s,
         store.clone(),
     ));
-    let (open_outage, runtime_fired) = open_outage_state(&store);
+    let (open_outage, runtime_fired, startup) = open_outage_state(&store, now_ms());
     let settings_log = tokio::spawn(crate::settings_log::run(
         hub.settings.clone(),
         store.clone(),
@@ -394,7 +421,8 @@ pub async fn start(cfg: Config) -> anyhow::Result<RunningApp> {
         stop_rx,
         AlertEngine::new(cfg.alerts.clone())
             .with_open_outage(open_outage)
-            .with_runtime_fired(runtime_fired),
+            .with_runtime_fired(runtime_fired)
+            .with_startup(startup),
         BatteryInputs {
             system: cfg.system.clone(),
             settings: hub.settings.clone(),
@@ -469,21 +497,70 @@ async fn run_app(mut app: RunningApp, shutdown: impl Future<Output = ()>) -> any
 mod tests {
     use super::*;
 
+    const NOW: i64 = 1_800_000_000_000;
+
+    fn put(store: &Store, ts_ms: i64, kind: EventKind, data: serde_json::Value) {
+        store.insert_event(&Event { id: None, ts_ms, kind, message: "m".into(), data }).unwrap();
+    }
+
+    fn up_sample(ts: i64, grid: bool) -> Sample {
+        let mut agg = Aggregator::new(30);
+        let mut r = crate::source::sim::SimSource::reading_at(0.0, (ts - 1) * 1000);
+        r.grid_connected = grid;
+        agg.push(&r);
+        let mut s = agg.flush().unwrap();
+        s.ts = ts;
+        s
+    }
+
     #[test]
     fn open_outage_state_seeds_runtime_fired() {
-        use crate::event::Event;
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(&dir.path().join("t.db")).unwrap();
-        let ev = |ts_ms, kind| Event { id: None, ts_ms, kind, message: "m".into(), data: serde_json::json!({}) };
-        assert_eq!(open_outage_state(&store), (None, false));
+        let t = NOW - 100_000;
+        assert_eq!(open_outage_state(&store, NOW), (None, false, Startup::default()));
         // A runtime alert from an earlier outage does not count.
-        store.insert_event(&ev(1_000, EventKind::GridLost)).unwrap();
-        store.insert_event(&ev(2_000, EventKind::RuntimeLow)).unwrap();
-        store.insert_event(&ev(3_000, EventKind::GridRestored)).unwrap();
-        store.insert_event(&ev(10_000, EventKind::GridLost)).unwrap();
-        assert_eq!(open_outage_state(&store), (Some(10_000), false));
-        store.insert_event(&ev(20_000, EventKind::RuntimeLow)).unwrap();
-        assert_eq!(open_outage_state(&store), (Some(10_000), true));
+        put(&store, t + 1_000, EventKind::GridLost, serde_json::json!({}));
+        put(&store, t + 2_000, EventKind::RuntimeLow, serde_json::json!({}));
+        put(&store, t + 3_000, EventKind::GridRestored, serde_json::json!({}));
+        put(&store, t + 10_000, EventKind::GridLost, serde_json::json!({}));
+        assert_eq!(open_outage_state(&store, NOW).0, Some(t + 10_000));
+        assert!(!open_outage_state(&store, NOW).1);
+        put(&store, t + 20_000, EventKind::RuntimeLow, serde_json::json!({}));
+        assert!(open_outage_state(&store, NOW).1);
+    }
+
+    #[test]
+    fn open_outage_uses_data_start_ms() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("t.db")).unwrap();
+        put(&store, NOW - 50_000, EventKind::GridLost, serde_json::json!({}));
+        put(&store, NOW - 10_000, EventKind::GridLost, serde_json::json!({"restart": true, "start_ms": NOW - 49_000}));
+        assert_eq!(open_outage_state(&store, NOW).0, Some(NOW - 49_000));
+    }
+
+    #[test]
+    fn open_outage_state_ignores_week_old() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("t.db")).unwrap();
+        put(&store, NOW - 8 * 86_400_000, EventKind::GridLost, serde_json::json!({}));
+        assert_eq!(open_outage_state(&store, NOW).0, None);
+    }
+
+    #[test]
+    fn open_outage_state_finds_restore_in_samples() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("t.db")).unwrap();
+        let start_s = NOW / 1000 - 600;
+        put(&store, start_s * 1000, EventKind::GridLost, serde_json::json!({}));
+        store.insert_sample(&up_sample(start_s + 30, false)).unwrap();
+        store.insert_sample(&up_sample(start_s + 60, false)).unwrap();
+        store.insert_sample(&up_sample(start_s + 90, true)).unwrap();
+        store.insert_sample(&up_sample(start_s + 120, true)).unwrap();
+        let (open, _, st) = open_outage_state(&store, NOW);
+        assert_eq!(open, Some(start_s * 1000));
+        assert_eq!(st.restored_at_ms, Some((start_s + 60) * 1000));
+        assert_eq!(st.last_sample_ms, Some((start_s + 120) * 1000));
     }
 
     fn restored(start_ms: i64, end_ms: i64) -> Event {

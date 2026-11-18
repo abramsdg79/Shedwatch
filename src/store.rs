@@ -407,24 +407,50 @@ impl Store {
         Ok(out)
     }
 
-    /// Timestamp of the latest `grid_lost` with no later `grid_restored` and no later
-    /// grid-connected sample, if any. The sample check covers the grid coming back while
-    /// the service was down, when no `grid_restored` was ever written.
-    pub fn last_open_grid_lost_ms(&self) -> anyhow::Result<Option<i64>> {
+    /// The latest `grid_lost` (ts_ms, data) if no `grid_restored` came after it.
+    pub fn open_outage(&self) -> anyhow::Result<Option<(i64, serde_json::Value)>> {
         let conn = self
             .conn
             .lock()
             .map_err(|_| anyhow!("store lock poisoned"))?;
-        let ts = conn.query_row(
-            "SELECT MAX(ts_ms) FROM events WHERE kind = 'grid_lost' AND NOT EXISTS \
-             (SELECT 1 FROM events r WHERE r.kind = 'grid_restored' \
-              AND (r.ts_ms > events.ts_ms OR (r.ts_ms = events.ts_ms AND r.id > events.id))) \
-             AND NOT EXISTS (SELECT 1 FROM samples s WHERE s.grid_connected = 1 \
-              AND s.ts * 1000 > events.ts_ms)",
-            [],
+        let row = conn
+            .query_row(
+                "SELECT kind, ts_ms, data FROM events WHERE kind IN ('grid_lost', 'grid_restored') \
+                 ORDER BY ts_ms DESC, id DESC LIMIT 1",
+                [],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?)),
+            )
+            .optional()?;
+        match row {
+            Some((kind, ts, data)) if kind == "grid_lost" => {
+                Ok(Some((ts, serde_json::from_str(&data).context("decoding events.data")?)))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// The latest stored sample.
+    pub fn last_sample(&self) -> anyhow::Result<Option<Sample>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow!("store lock poisoned"))?;
+        Ok(conn
+            .query_row(&format!("SELECT {RAW_COLS} FROM samples ORDER BY ts DESC LIMIT 1"), [], sample_from_row)
+            .optional()?)
+    }
+
+    /// Ts (s) of the first grid-connected sample after `ts_s`.
+    pub fn first_grid_up_sample_after(&self, ts_s: i64) -> anyhow::Result<Option<i64>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow!("store lock poisoned"))?;
+        Ok(conn.query_row(
+            "SELECT MIN(ts) FROM samples WHERE ts > ?1 AND grid_connected = 1",
+            params![ts_s],
             |r| r.get::<_, Option<i64>>(0),
-        )?;
-        Ok(ts)
+        )?)
     }
 
     /// Timestamp (ms) of the latest stored event of `kind`, if any.
@@ -698,63 +724,48 @@ mod tests {
         assert!(Store::open(&path).is_err());
     }
 
-    #[test]
-    fn last_open_grid_lost_cases() {
-        let (_d, store) = open_tmp();
-        let put = |ts: i64, kind: EventKind| {
-            store
-                .insert_event(&Event { id: None, ts_ms: ts, kind, message: "m".into(), data: json!({}) })
-                .unwrap();
-        };
-        assert_eq!(store.last_open_grid_lost_ms().unwrap(), None);
-        put(100, EventKind::GridLost);
-        assert_eq!(store.last_open_grid_lost_ms().unwrap(), Some(100));
-        put(200, EventKind::GridRestored);
-        assert_eq!(store.last_open_grid_lost_ms().unwrap(), None);
-        put(300, EventKind::SocBelow);
-        put(400, EventKind::GridLost);
-        assert_eq!(store.last_open_grid_lost_ms().unwrap(), Some(400));
+    fn put_ev(store: &Store, ts: i64, kind: EventKind, data: serde_json::Value) {
+        store.insert_event(&Event { id: None, ts_ms: ts, kind, message: "m".into(), data }).unwrap();
     }
 
     #[test]
-    fn grid_lost_is_closed_by_later_connected_sample() {
-        // The grid came back while the service was down, so no grid_restored was written.
+    fn open_outage_ignores_samples_and_pairs_restore() {
         let (_d, store) = open_tmp();
-        store
-            .insert_event(&Event {
-                id: None,
-                ts_ms: 100_000,
-                kind: EventKind::GridLost,
-                message: "m".into(),
-                data: json!({}),
-            })
-            .unwrap();
-        store
-            .insert_sample(&Sample { grid_connected: false, ..sample(120) })
-            .unwrap();
-        assert_eq!(store.last_open_grid_lost_ms().unwrap(), Some(100_000));
-        store
-            .insert_sample(&Sample { grid_connected: true, ..sample(150) })
-            .unwrap();
-        assert_eq!(store.last_open_grid_lost_ms().unwrap(), None);
+        let ts = |o: Option<(i64, serde_json::Value)>| o.map(|(t, _)| t);
+        assert_eq!(ts(store.open_outage().unwrap()), None);
+        put_ev(&store, 100, EventKind::GridLost, json!({}));
+        assert_eq!(ts(store.open_outage().unwrap()), Some(100));
+        // A grid-connected sample no longer closes it (a restart notice does).
+        store.insert_sample(&Sample { grid_connected: true, ..sample(150) }).unwrap();
+        assert_eq!(ts(store.open_outage().unwrap()), Some(100));
+        put_ev(&store, 200, EventKind::GridRestored, json!({}));
+        assert_eq!(ts(store.open_outage().unwrap()), None);
+        put_ev(&store, 300, EventKind::SocBelow, json!({}));
+        put_ev(&store, 400, EventKind::GridLost, json!({}));
+        assert_eq!(ts(store.open_outage().unwrap()), Some(400));
     }
 
     #[test]
-    fn connected_sample_before_grid_lost_does_not_close_it() {
+    fn open_outage_returns_data() {
         let (_d, store) = open_tmp();
-        store
-            .insert_sample(&Sample { grid_connected: true, ..sample(90) })
-            .unwrap();
-        store
-            .insert_event(&Event {
-                id: None,
-                ts_ms: 100_000,
-                kind: EventKind::GridLost,
-                message: "m".into(),
-                data: json!({}),
-            })
-            .unwrap();
-        assert_eq!(store.last_open_grid_lost_ms().unwrap(), Some(100_000));
+        put_ev(&store, 100, EventKind::GridLost, json!({}));
+        put_ev(&store, 500, EventKind::GridLost, json!({"restart": true, "start_ms": 90}));
+        let (t, d) = store.open_outage().unwrap().unwrap();
+        assert_eq!(t, 500);
+        assert_eq!(d["start_ms"], 90);
+    }
+
+    #[test]
+    fn last_sample_and_first_grid_up_after() {
+        let (_d, store) = open_tmp();
+        assert!(store.last_sample().unwrap().is_none());
+        store.insert_sample(&Sample { grid_connected: true, ..sample(90) }).unwrap();
+        store.insert_sample(&Sample { grid_connected: false, ..sample(120) }).unwrap();
+        store.insert_sample(&Sample { grid_connected: true, ..sample(150) }).unwrap();
+        store.insert_sample(&Sample { grid_connected: true, ..sample(180) }).unwrap();
+        assert_eq!(store.last_sample().unwrap().unwrap().ts, 180);
+        assert_eq!(store.first_grid_up_sample_after(100).unwrap(), Some(150));
+        assert_eq!(store.first_grid_up_sample_after(180).unwrap(), None);
     }
 
     #[test]
