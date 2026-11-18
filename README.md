@@ -103,6 +103,13 @@ journalctl -u sunsynk-monitor -f
 ```
 Dashboard: `http://<host>:8080`. There is no built-in authentication. For remote access use Tailscale and reach the host over your tailnet; do not expose the port to the internet.
 
+## Install on a phone
+The dashboard is an installable web app (PWA). Phones only install it from an HTTPS address, so put it behind HTTPS first: for example a reverse proxy, or a private network such as NetBird or Tailscale that provides HTTPS. Then:
+- **Android (Chrome):** open the dashboard, then menu → *Install app* (or *Add to Home screen*).
+- **iPhone (Safari):** Share → *Add to Home Screen*.
+
+It opens full screen like an app. It always shows live data (nothing is cached), and shows a "Can't reach the monitor" page when the monitor is offline or out of reach.
+
 ## Probe
 ```
 sunsynk-monitor --config /etc/sunsynk-monitor/config.toml probe
