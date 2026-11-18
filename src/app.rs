@@ -241,6 +241,11 @@ async fn handle_tick(engine: &mut AlertEngine, t: &Tick, held: &mut Held, store:
         if event.kind == EventKind::GridRestored {
             held.push(Instant::now() + RESTORE_HOLD, event);
         } else {
+            // Keep the order: a held restore goes out before anything after it
+            // (e.g. the grid dropping again), so Discord's newest message is right.
+            for e in held.take_all() {
+                release(e, store, discord).await;
+            }
             emit(store, discord, event).await;
         }
     }
@@ -535,6 +540,31 @@ mod tests {
         assert_eq!(e.data["soc_start"], 70);
         assert_eq!(e.data["soc_end"], 67);
         assert!(e.data["text"].as_str().unwrap().contains("🏠 Home avg 800 W"), "{}", e.data["text"]);
+    }
+
+    #[tokio::test]
+    async fn held_restore_is_released_before_a_new_grid_lost() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("t.db")).unwrap();
+        let discord = DiscordNotifier::spawn(None);
+        let mut engine = AlertEngine::new(crate::config::AlertsConfig::default());
+        let mut held = Held::default();
+        held.push(Instant::now() + RESTORE_HOLD, restored(1_000, 2_000));
+        let t0 = 1_000_000_000_000i64;
+        for i in 0..30 {
+            let ts_ms = t0 + i * 1000;
+            let mut r = crate::source::sim::SimSource::reading_at(0.0, ts_ms);
+            r.grid_connected = i < 10;
+            let t = Tick {
+                ts_ms,
+                reading: Some(r),
+                comms: crate::poller::CommsStatus { ok: true, last_ok_ms: None, failing_since_ms: None, last_error: None },
+            };
+            handle_tick(&mut engine, &t, &mut held, &store, &discord).await;
+        }
+        assert_eq!(held.next_due(), None, "restore still held after a new grid_lost");
+        let kinds: Vec<EventKind> = store.events(0, i64::MAX).unwrap().iter().map(|e| e.kind).collect();
+        assert_eq!(kinds, vec![EventKind::GridRestored, EventKind::GridLost]);
     }
 
     fn sim_cfg(dir: &std::path::Path) -> Config {
