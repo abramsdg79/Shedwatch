@@ -54,7 +54,7 @@
 
 <div class="wrap">
   <StatusBar
-    name="Sunsynk 5K"
+    name="Shedwatch"
     {gridConnected}
     downSince={since}
     comms={commsState(live.tick, live.lastTickAt, live.readingAt, now)}

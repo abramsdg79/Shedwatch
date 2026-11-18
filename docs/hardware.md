@@ -26,7 +26,7 @@ Pinout details below are not confirmed for the 1150: verify against the label on
 - Keep the 150 kohm default bias. Enable the 120 ohm terminator if the cable is long (tens of metres) or the far end is unterminated. For a short run at 9600 baud it rarely matters.
 
 ## Probe checklist
-Run `sunsynk-monitor --config /etc/sunsynk-monitor/config.toml probe` and compare with the inverter screen:
+Run `shedwatch --config /etc/shedwatch/config.toml probe` and compare with the inverter screen:
 - [ ] SOC
 - [ ] Battery voltage and temperature
 - [ ] PV power (W)

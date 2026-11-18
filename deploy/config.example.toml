@@ -1,5 +1,5 @@
 [serial]
-port = "/dev/sunsynk"
+port = "/dev/inverter"
 baud = 9600
 slave_id = 1
 timeout_ms = 500
@@ -9,14 +9,14 @@ interval_ms = 1000
 store_every_s = 30
 
 [storage]
-path = "/var/lib/sunsynk-monitor/sunsynk.db"
+path = "/var/lib/shedwatch/shedwatch.db"
 
 [http]
 bind = "0.0.0.0:8080"
 
 [discord]
 # Set your Discord webhook URL here (it is a secret), or set the
-# SUNSYNK_DISCORD_WEBHOOK environment variable instead.
+# SHEDWATCH_DISCORD_WEBHOOK environment variable instead.
 # webhook_url = "https://discord.com/api/webhooks/ID/TOKEN"
 
 [alerts]

@@ -1,26 +1,26 @@
 #!/usr/bin/env bash
-# Rebuild and redeploy sunsynk-monitor on this machine.
+# Rebuild and redeploy shedwatch on this machine.
 #
 # Run as your normal user from anywhere in the repo:  ./deploy/update.sh
 # It builds and tests as you, then uses sudo only to stop the service, back up
-# the database, install and start it again. Config (/etc/sunsynk-monitor) and
-# the database (/var/lib/sunsynk-monitor) are kept.
+# the database, install and start it again. Config (/etc/shedwatch) and
+# the database (/var/lib/shedwatch) are kept.
 #
 # Before installing, it copies the database (and its -wal/-shm files) next to
 # itself as <db>.bak-<rev>-<YYYYmmdd-HHMMSS>: a newer build may migrate the
 # schema one way, so that copy is what you restore to roll back (see README).
-# The database path is [storage] path in the config ($SUNSYNK_CONFIG, default
-# /etc/sunsynk-monitor/config.toml); set SUNSYNK_DB to override it.
+# The database path is [storage] path in the config ($SHEDWATCH_CONFIG, default
+# /etc/shedwatch/config.toml); set SHEDWATCH_DB to override it.
 #
 # Options:
 #   --skip-tests   don't run the Rust and web test suites first
 #   --pull         git pull --ff-only before building
 set -euo pipefail
 
-SERVICE=sunsynk-monitor
-URL=${SUNSYNK_URL:-http://localhost:8080}
-CONFIG=${SUNSYNK_CONFIG:-/etc/sunsynk-monitor/config.toml}
-DEFAULT_DB=/var/lib/sunsynk-monitor/sunsynk.db
+SERVICE=shedwatch
+URL=${SHEDWATCH_URL:-${SUNSYNK_URL:-http://localhost:8080}}
+CONFIG=${SHEDWATCH_CONFIG:-${SUNSYNK_CONFIG:-/etc/shedwatch/config.toml}}
+DEFAULT_DB=/var/lib/shedwatch/shedwatch.db
 skip_tests=0
 pull=0
 for arg in "$@"; do
@@ -60,11 +60,12 @@ fi
 step "Building $rev"
 make build
 
-# The database path: SUNSYNK_DB, else [storage] path in the config (readable
-# by root and the sunsynk group only, hence sudo), else the default.
+# The database path: SHEDWATCH_DB (or SUNSYNK_DB), else [storage] path in the config (readable
+# by root and the shedwatch group only, hence sudo), else the default.
 db_path() {
-  if [[ -n "${SUNSYNK_DB:-}" ]]; then
-    echo "$SUNSYNK_DB"
+  local env_db=${SHEDWATCH_DB:-${SUNSYNK_DB:-}}
+  if [[ -n "$env_db" ]]; then
+    echo "$env_db"
     return
   fi
   local p=""

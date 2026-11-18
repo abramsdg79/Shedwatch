@@ -2,15 +2,15 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
-use sunsynk_monitor::config::Config;
-use sunsynk_monitor::registers::{BLOCK1, BLOCK2, decode};
-use sunsynk_monitor::source::Source;
+use shedwatch::config::Config;
+use shedwatch::registers::{BLOCK1, BLOCK2, decode};
+use shedwatch::source::Source;
 
 #[derive(Parser)]
-#[command(version, about = "Sunsynk inverter monitor")]
+#[command(version, about = "Shedwatch: power-outage and battery monitor for Sunsynk / Deye inverters")]
 struct Cli {
     /// Path to the TOML config file.
-    #[arg(long, global = true, default_value = "/etc/sunsynk-monitor/config.toml")]
+    #[arg(long, global = true, default_value = "/etc/shedwatch/config.toml")]
     config: PathBuf,
     #[command(subcommand)]
     command: Option<Cmd>,
@@ -51,11 +51,11 @@ async fn main() -> ExitCode {
 
 async fn run(path: &std::path::Path) -> anyhow::Result<()> {
     let cfg = Config::load(path)?;
-    sunsynk_monitor::app::run(cfg, sunsynk_monitor::app::shutdown_signal()).await
+    shedwatch::app::run(cfg, shedwatch::app::shutdown_signal()).await
 }
 
 async fn test_alert(path: &std::path::Path) -> anyhow::Result<()> {
-    use sunsynk_monitor::event::{Event, EventKind};
+    use shedwatch::event::{Event, EventKind};
     let cfg = Config::load(path)?;
     let url = cfg
         .discord
@@ -66,12 +66,12 @@ async fn test_alert(path: &std::path::Path) -> anyhow::Result<()> {
         .unwrap_or_else(|_| "unknown host".into());
     let e = Event {
         id: None,
-        ts_ms: sunsynk_monitor::clock::now_ms(),
+        ts_ms: shedwatch::clock::now_ms(),
         kind: EventKind::GridRestored,
-        message: format!("🔔 Test alert from sunsynk-monitor on {host}"),
+        message: format!("🔔 Test alert from Shedwatch on {host}"),
         data: serde_json::json!({"text": host}),
     };
-    sunsynk_monitor::discord::DiscordNotifier::send_once(&url, &e).await?;
+    shedwatch::discord::DiscordNotifier::send_once(&url, &e).await?;
     println!("sent");
     Ok(())
 }
@@ -91,7 +91,7 @@ async fn probe(path: &std::path::Path) -> anyhow::Result<()> {
             let (b1, b2) = m.read_raw().await?;
             print_block("block 1", BLOCK1.0, &b1);
             print_block("block 2", BLOCK2.0, &b2);
-            let ts_ms = sunsynk_monitor::clock::now_ms();
+            let ts_ms = shedwatch::clock::now_ms();
             decode(ts_ms, &b1, &b2)?
         }
         other => other.read().await?,
@@ -99,19 +99,19 @@ async fn probe(path: &std::path::Path) -> anyhow::Result<()> {
     println!("{}", serde_json::to_string_pretty(&reading)?);
     match src.read_settings().await {
         Ok(Some(mut s)) => {
-            print_block("settings", sunsynk_monitor::settings::SETTINGS_BLOCK.0, &s.raw);
+            print_block("settings", shedwatch::settings::SETTINGS_BLOCK.0, &s.raw);
             s.raw.clear();
             println!("{}", serde_json::to_string_pretty(&s)?);
         }
         Ok(None) => {}
         Err(e) => eprintln!("settings: {e:#}"),
     }
-    let now = chrono::DateTime::from_timestamp_millis(sunsynk_monitor::clock::now_ms())
+    let now = chrono::DateTime::from_timestamp_millis(shedwatch::clock::now_ms())
         .map(|t| t.format("%Y-%m-%d %H:%M:%S UTC").to_string())
         .unwrap_or_default();
     if let Source::Modbus(m) = &mut src {
         match m.read_clock_raw().await {
-            Ok(b) => print_block("clock", sunsynk_monitor::settings::CLOCK_BLOCK.0, &b),
+            Ok(b) => print_block("clock", shedwatch::settings::CLOCK_BLOCK.0, &b),
             Err(e) => eprintln!("clock registers: {e:#}"),
         }
     }

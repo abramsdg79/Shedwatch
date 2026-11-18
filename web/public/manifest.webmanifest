@@ -1,7 +1,7 @@
 {
-  "name": "Sunsynk Monitor",
-  "short_name": "Sunsynk",
-  "description": "Live power flow, battery runtime and energy history for a Sunsynk inverter.",
+  "name": "Shedwatch",
+  "short_name": "Shedwatch",
+  "description": "Live power flow, battery runtime and energy history for Sunsynk / Deye inverters.",
   "id": "/",
   "start_url": "/",
   "scope": "/",

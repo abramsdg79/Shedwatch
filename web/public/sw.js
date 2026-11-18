@@ -5,7 +5,7 @@
 // stream) are left alone.
 const OFFLINE = `<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Sunsynk Monitor</title>
+<title>Shedwatch</title>
 <style>body{margin:0;min-height:100vh;display:grid;place-items:center;background:#0b0f14;color:#e6edf3;
 font:16px system-ui,sans-serif;text-align:center;padding:16px}button{margin-top:16px;padding:10px 18px;
 border-radius:8px;border:1px solid #2a3442;background:#151b23;color:inherit;font:inherit}</style></head>

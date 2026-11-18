@@ -1,13 +1,13 @@
 [Unit]
-Description=Sunsynk inverter monitor
+Description=Shedwatch inverter monitor
 After=network-online.target
 Wants=network-online.target
 
 [Service]
-User=sunsynk
+User=shedwatch
 SupplementaryGroups=dialout
-StateDirectory=sunsynk-monitor
-ExecStart=/usr/local/bin/sunsynk-monitor --config /etc/sunsynk-monitor/config.toml run
+StateDirectory=shedwatch
+ExecStart=/usr/local/bin/shedwatch --config /etc/shedwatch/config.toml run
 Restart=always
 RestartSec=5
 

@@ -217,7 +217,7 @@ async fn energy(State(s): State<AppState>, q: Result<Query<EnergyQuery>, axum::e
     }
 }
 
-const PLACEHOLDER: &str = "<!doctype html><html><head><meta charset=\"utf-8\"><title>Sunsynk Monitor</title></head>\
+const PLACEHOLDER: &str = "<!doctype html><html><head><meta charset=\"utf-8\"><title>Shedwatch</title></head>\
 <body><p>UI not built \u{2014} run <code>make web</code></p></body></html>";
 
 fn asset_response(path: &str) -> Option<Response> {

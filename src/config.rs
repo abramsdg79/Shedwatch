@@ -54,7 +54,7 @@ pub struct StorageConfig {
 
 impl Default for StorageConfig {
     fn default() -> Self {
-        Self { path: PathBuf::from("/var/lib/sunsynk-monitor/sunsynk.db") }
+        Self { path: PathBuf::from("/var/lib/shedwatch/shedwatch.db") }
     }
 }
 
@@ -212,8 +212,19 @@ fn validate_tariffs(tariffs: &mut [Tariff]) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The first non-empty of env `new`, then the pre-rename name `old`.
+pub fn env_var_with(new: &str, old: &str, get: impl Fn(&str) -> Option<String>) -> Option<String> {
+    [new, old].into_iter().find_map(|k| get(k).filter(|v| !v.is_empty()))
+}
+
+/// `env_var_with` over the process environment.
+pub fn env_var(new: &str, old: &str) -> Option<String> {
+    env_var_with(new, old, |k| std::env::var(k).ok())
+}
+
 impl Config {
-    /// Load config from `path`; env `SUNSYNK_DISCORD_WEBHOOK` overrides `discord.webhook_url`.
+    /// Load config from `path`; env `SHEDWATCH_DISCORD_WEBHOOK` (or the old
+    /// `SUNSYNK_DISCORD_WEBHOOK`) overrides `discord.webhook_url`.
     pub fn load(path: &Path) -> anyhow::Result<Config> {
         let text = std::fs::read_to_string(path)
             .with_context(|| format!("reading config file {}", path.display()))?;
@@ -271,10 +282,8 @@ impl Config {
             "invalid config: system.efficiency must be in (0.5, 1]"
         );
         validate_tariffs(&mut cfg.tariff)?;
-        if let Ok(url) = std::env::var("SUNSYNK_DISCORD_WEBHOOK") {
-            if !url.is_empty() {
-                cfg.discord.webhook_url = Some(url);
-            }
+        if let Some(url) = env_var("SHEDWATCH_DISCORD_WEBHOOK", "SUNSYNK_DISCORD_WEBHOOK") {
+            cfg.discord.webhook_url = Some(url);
         }
         Ok(cfg)
     }
@@ -286,12 +295,26 @@ mod tests {
     use std::path::PathBuf;
 
     #[test]
+    fn env_prefers_new_name_and_falls_back_to_old() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |k: &str| pairs.iter().find(|(n, _)| *n == k).map(|(_, v)| v.to_string())
+        };
+        assert_eq!(
+            env_var_with("SHEDWATCH_X", "SUNSYNK_X", env(&[("SHEDWATCH_X", "new"), ("SUNSYNK_X", "old")])),
+            Some("new".into())
+        );
+        assert_eq!(env_var_with("SHEDWATCH_X", "SUNSYNK_X", env(&[("SUNSYNK_X", "old")])), Some("old".into()));
+        assert_eq!(env_var_with("SHEDWATCH_X", "SUNSYNK_X", env(&[("SHEDWATCH_X", "")])), None);
+        assert_eq!(env_var_with("SHEDWATCH_X", "SUNSYNK_X", env(&[])), None);
+    }
+
+    #[test]
     fn defaults_match_spec() {
         let c: Config = toml::from_str("").unwrap();
         assert_eq!(c.serial.port, "/dev/ttyUSB0");
         assert_eq!((c.serial.baud, c.serial.slave_id, c.serial.timeout_ms), (9600, 1, 500));
         assert_eq!((c.poll.interval_ms, c.poll.store_every_s), (1000, 30));
-        assert_eq!(c.storage.path, PathBuf::from("/var/lib/sunsynk-monitor/sunsynk.db"));
+        assert_eq!(c.storage.path, PathBuf::from("/var/lib/shedwatch/shedwatch.db"));
         assert_eq!(c.http.bind, "0.0.0.0:8080");
         assert_eq!(c.discord.webhook_url, None);
         assert_eq!(c.alerts.soc_thresholds, vec![50, 20]);
