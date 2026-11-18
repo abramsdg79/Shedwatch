@@ -178,6 +178,50 @@ export interface SystemSpec {
   efficiency: number
 }
 
+/** One inverter as described in `[[system.inverter]]` (dates "YYYY-MM-DD"). */
+export interface InverterPart {
+  make: string | null
+  model: string | null
+  rated_kw: number | null
+  count: number
+  installed: string | null
+  warranty_until: string | null
+}
+
+export interface BatteryPart {
+  make: string | null
+  model: string | null
+  /** one unit, as labelled */
+  kwh: number | null
+  count: number
+  installed: string | null
+  warranty_until: string | null
+}
+
+export interface SolarPart {
+  name: string | null
+  panels: number | null
+  panel_w: number | null
+  facing: string | null
+  installed: string | null
+  warranty_until: string | null
+}
+
+/** The resolved `[system]`: totals worked out, plus what is installed. */
+export interface SystemInfo extends SystemSpec {
+  name: string
+  inverter: InverterPart[]
+  battery: BatteryPart[]
+  solar: SolarPart[]
+}
+
+// GET /api/info
+export interface Info {
+  name: string
+  version: string
+  system: SystemInfo
+}
+
 /** A prepaid block tariff from `[[tariff]]` in config.toml; amounts exclude VAT. */
 export interface Tariff {
   /** local date (YYYY-MM-DD) it applies from */

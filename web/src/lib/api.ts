@@ -1,4 +1,4 @@
-import type { EnergyAnalysis, Event, Health, Sample, SettingsSnapshot, Tick } from './types'
+import type { EnergyAnalysis, Event, Health, Info, Sample, SettingsSnapshot, Tick } from './types'
 
 async function getJson<T>(url: string): Promise<T> {
   const res = await fetch(url)
@@ -23,5 +23,6 @@ export const api = {
     getJson<SettingsSnapshot[]>(`/api/settings/history?from=${fromMs}&to=${toMs}`),
   /** from/to in unix seconds */
   health: (from: number, to: number) => getJson<Health>(`/api/health?from=${from}&to=${to}`),
+  info: () => getJson<Info>('/api/info'),
   energy: (edges: number[]) => getJson<EnergyAnalysis>(`/api/energy?edges=${edges.join(',')}`),
 }

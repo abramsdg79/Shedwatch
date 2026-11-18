@@ -1,7 +1,9 @@
 <script lang="ts">
   import HealthPanel from '../components/HealthPanel.svelte'
   import SettingsHistory from '../components/SettingsHistory.svelte'
+  import SystemCard from '../components/SystemCard.svelte'
   import SystemMode from '../components/SystemMode.svelte'
+  import { infoStore } from '../lib/info.svelte'
   import { settingsStore } from '../lib/settings.svelte'
 
   interface Props {
@@ -17,6 +19,7 @@
 </script>
 
 <main>
+  <SystemCard system={infoStore.info?.system ?? null} {now} />
   <HealthPanel snapshot={settingsStore.snapshot} />
   <SystemMode snapshot={settingsStore.snapshot} loading={settingsStore.loading} {now} />
   <SettingsHistory />

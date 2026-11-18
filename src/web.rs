@@ -45,9 +45,15 @@ pub fn router(state: AppState) -> Router {
         .route("/api/settings", get(settings))
         .route("/api/settings/history", get(settings_history))
         .route("/api/health", get(health))
+        .route("/api/info", get(info))
         .route("/api/{*rest}", get(|| async { api_error(StatusCode::NOT_FOUND, "not found") }))
         .fallback(static_file)
         .with_state(state)
+}
+
+/// The app name, version and the described system (for the header and System card).
+async fn info(State(s): State<AppState>) -> Response {
+    Json(json!({ "name": s.system.name, "version": env!("CARGO_PKG_VERSION"), "system": s.system })).into_response()
 }
 
 fn api_error(status: StatusCode, msg: &str) -> Response {
@@ -299,6 +305,18 @@ mod tests {
         let status = res.status();
         let body = res.into_body().collect().await.unwrap().to_bytes();
         (status, String::from_utf8(body.to_vec()).unwrap())
+    }
+
+    #[tokio::test]
+    async fn info_returns_name_and_system() {
+        let f = fx();
+        let (s, b) = get(f.app, "/api/info").await;
+        assert_eq!(s, StatusCode::OK);
+        let v: Value = serde_json::from_str(&b).unwrap();
+        assert_eq!(v["name"], "Shedwatch");
+        assert_eq!(v["version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(v["system"]["inverter_w"], 5000.0);
+        assert!(v["system"]["battery"].is_array());
     }
 
     #[tokio::test]

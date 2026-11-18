@@ -4,6 +4,7 @@
   import TabBar from './components/TabBar.svelte'
   import { api } from './lib/api'
   import { coalesce } from './lib/coalesce'
+  import { infoStore } from './lib/info.svelte'
   import { isStale } from './lib/flow'
   import { live } from './lib/live.svelte'
   import { commsState, downSince } from './lib/outage'
@@ -13,6 +14,12 @@
   import EnergyTab from './tabs/EnergyTab.svelte'
   import InverterTab from './tabs/InverterTab.svelte'
   import LiveTab from './tabs/LiveTab.svelte'
+
+  infoStore.load()
+  const appName = $derived(infoStore.info?.name ?? 'Shedwatch')
+  $effect(() => {
+    document.title = appName === 'Shedwatch' ? 'Shedwatch' : `${appName} · Shedwatch`
+  })
 
   let now = $state(Date.now())
   $effect(() => {
@@ -54,7 +61,7 @@
 
 <div class="wrap">
   <StatusBar
-    name="Shedwatch"
+    name={appName}
     {gridConnected}
     downSince={since}
     comms={commsState(live.tick, live.lastTickAt, live.readingAt, now)}
