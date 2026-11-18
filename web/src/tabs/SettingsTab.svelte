@@ -12,6 +12,7 @@
   let loadError = $state<string | null>(null)
   let password = $state('')
   let confirm = $state('')
+  let code = $state('')
   let formError = $state<string | null>(null)
   let busy = $state(false)
   let restarting = $state<string | null>(null)
@@ -36,8 +37,8 @@
     }
     busy = true
     try {
-      await (auth?.setup_needed ? settingsApi.setup(password) : settingsApi.login(password))
-      password = confirm = ''
+      await (auth?.setup_needed ? settingsApi.setup(password, code.trim()) : settingsApi.login(password))
+      password = confirm = code = ''
       await refresh()
     } catch (err) {
       formError = err instanceof Error ? err.message : String(err)
@@ -82,7 +83,9 @@
       <p class="hint">
         {#if auth.setup_needed}
           Changing settings needs a password, so others who can open this dashboard can't change them. Choose one with
-          at least 8 characters. Forgot it later? Run <code>shedwatch reset-password</code> on the monitor.
+          at least 8 characters. To prove you have access to the monitor itself, also enter the setup code from its
+          log: run <code>sudo journalctl -u shedwatch | grep 'setup code'</code> on the monitor. Forgot the password later?
+          Run <code>sudo -u shedwatch shedwatch reset-password</code> there.
         {:else}
           Enter the settings password.
         {/if}
@@ -99,6 +102,9 @@
         >
         {#if auth.setup_needed}
           <label>Confirm <input type="password" bind:value={confirm} autocomplete="new-password" required /></label>
+          <label
+            >Setup code <input bind:value={code} autocomplete="off" placeholder="XXXX-XXXX" required spellcheck="false" /></label
+          >
         {/if}
         {#if formError}<p class="error" role="alert">{formError}</p>{/if}
         <div class="actions">

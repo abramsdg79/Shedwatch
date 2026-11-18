@@ -47,6 +47,9 @@ pub struct AppState {
     pub tariffs: Vec<Tariff>,
     pub config: std::sync::Arc<ConfigState>,
     pub limiter: std::sync::Arc<crate::auth::LoginLimiter>,
+    pub setup_code: std::sync::Arc<crate::auth::SetupCode>,
+    /// Argon2 uses ~19 MiB per hash: run them one at a time.
+    pub hash_permits: std::sync::Arc<tokio::sync::Semaphore>,
     /// Asks the app to restart (to apply saved settings).
     pub restart: tokio::sync::mpsc::UnboundedSender<()>,
 }
@@ -148,19 +151,38 @@ fn start_session(s: &AppState) -> Response {
 #[derive(Deserialize)]
 struct PasswordBody {
     password: String,
+    /// The one-time setup code from the monitor's log (setup only).
+    #[serde(default)]
+    code: Option<String>,
 }
 
 fn parse_body<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<T, Response> {
     serde_json::from_slice(body).map_err(|_| api_error(StatusCode::BAD_REQUEST, "invalid request body"))
 }
 
+fn too_many(wait_s: i64) -> Response {
+    api_error(
+        StatusCode::TOO_MANY_REQUESTS,
+        &format!("too many failed attempts; try again in {} min", (wait_s + 59) / 60),
+    )
+}
+
 async fn auth_status(State(s): State<AppState>, h: HeaderMap) -> Response {
     match s.store.admin_hash() {
-        Ok(hash) => Json(json!({ "setup_needed": hash.is_none(), "logged_in": logged_in(&s, &h) })).into_response(),
+        Ok(hash) => {
+            if hash.is_none() {
+                // Make (and log) the setup code as soon as someone could need it.
+                s.setup_code.get_or_create();
+            }
+            Json(json!({ "setup_needed": hash.is_none(), "logged_in": logged_in(&s, &h) })).into_response()
+        }
         Err(e) => internal(e),
     }
 }
 
+/// Creates the admin password. Needs the one-time setup code from the log, so
+/// a device on the network can't claim an unset password. Cheap checks come
+/// first; the (memory-hungry) hash runs last, one at a time.
 async fn auth_setup(State(s): State<AppState>, h: HeaderMap, body: Bytes) -> Response {
     if let Err(r) = guard_write(&h) {
         return r;
@@ -169,16 +191,38 @@ async fn auth_setup(State(s): State<AppState>, h: HeaderMap, body: Bytes) -> Res
         Ok(b) => b,
         Err(r) => return r,
     };
+    match s.store.admin_hash() {
+        Ok(None) => {}
+        Ok(Some(_)) => return api_error(StatusCode::CONFLICT, "a password is already set; log in instead"),
+        Err(e) => return internal(e),
+    }
+    if let Err(wait) = s.limiter.check(now_ms()) {
+        return too_many(wait);
+    }
+    if !b.code.as_deref().is_some_and(|c| s.setup_code.matches(c)) {
+        s.limiter.failed(now_ms());
+        tracing::warn!("settings: password setup with a wrong setup code");
+        return api_error(
+            StatusCode::FORBIDDEN,
+            "wrong setup code; find it with: sudo journalctl -u shedwatch | grep 'setup code'",
+        );
+    }
     if b.password.chars().count() < crate::auth::MIN_PASSWORD {
         return api_error(StatusCode::BAD_REQUEST, "the password must be at least 8 characters");
     }
+    let Ok(_permit) = s.hash_permits.acquire().await else {
+        return internal("hash permits closed");
+    };
     let hash = match tokio::task::spawn_blocking(move || crate::auth::hash_password(&b.password)).await {
         Ok(Ok(h)) => h,
         Ok(Err(e)) => return internal(e),
         Err(e) => return internal(e),
     };
     match s.store.set_admin_hash_if_none(&hash) {
-        Ok(true) => start_session(&s),
+        Ok(true) => {
+            s.limiter.succeeded();
+            start_session(&s)
+        }
         Ok(false) => api_error(StatusCode::CONFLICT, "a password is already set; log in instead"),
         Err(e) => internal(e),
     }
@@ -192,17 +236,18 @@ async fn auth_login(State(s): State<AppState>, h: HeaderMap, body: Bytes) -> Res
         Ok(b) => b,
         Err(r) => return r,
     };
-    if let Err(wait) = s.limiter.check(now_ms()) {
-        return api_error(
-            StatusCode::TOO_MANY_REQUESTS,
-            &format!("too many failed logins; try again in {} min", (wait + 59) / 60),
-        );
-    }
     let hash = match s.store.admin_hash() {
         Ok(Some(h)) => h,
         Ok(None) => return api_error(StatusCode::CONFLICT, "no password is set yet"),
         Err(e) => return internal(e),
     };
+    // One attempt at a time: the lockout count is exact and memory bounded.
+    let Ok(_permit) = s.hash_permits.acquire().await else {
+        return internal("hash permits closed");
+    };
+    if let Err(wait) = s.limiter.check(now_ms()) {
+        return too_many(wait);
+    }
     let ok = tokio::task::spawn_blocking(move || crate::auth::verify_password(&b.password, &hash))
         .await
         .unwrap_or(false);
@@ -569,6 +614,8 @@ mod tests {
             tariffs: effective.tariff.clone(),
             config: std::sync::Arc::new(ConfigState { effective, sources }),
             limiter: Default::default(),
+            setup_code: Default::default(),
+            hash_permits: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
             restart: restart_tx,
         };
         let app = router(state.clone());
@@ -629,7 +676,8 @@ mod tests {
     }
 
     async fn setup(f: &Fx) -> String {
-        let r = send(&f.app, "POST", "/api/auth/setup", Some(json!({"password": "longenough"})), None, true).await;
+        let code = f.state.setup_code.get_or_create();
+        let r = send(&f.app, "POST", "/api/auth/setup", Some(json!({"password": "longenough", "code": code})), None, true).await;
         assert_eq!(r.status, StatusCode::OK, "{}", r.body);
         r.cookie.expect("session cookie")
     }
@@ -639,13 +687,20 @@ mod tests {
         let f = fx();
         let st = send(&f.app, "GET", "/api/auth", None, None, false).await;
         assert_eq!(serde_json::from_str::<Value>(&st.body).unwrap(), json!({"setup_needed": true, "logged_in": false}));
-        let short = send(&f.app, "POST", "/api/auth/setup", Some(json!({"password": "short"})), None, true).await;
+        let code = f.state.setup_code.get_or_create();
+        let short = send(&f.app, "POST", "/api/auth/setup", Some(json!({"password": "short", "code": code})), None, true).await;
         assert_eq!(short.status, StatusCode::BAD_REQUEST);
-        let unguarded = send(&f.app, "POST", "/api/auth/setup", Some(json!({"password": "longenough"})), None, false).await;
+        let unguarded = send(&f.app, "POST", "/api/auth/setup", Some(json!({"password": "longenough", "code": code})), None, false).await;
         assert_eq!(unguarded.status, StatusCode::FORBIDDEN);
+        // Without the setup code from the monitor's log, nobody can claim the password.
+        let nocode = send(&f.app, "POST", "/api/auth/setup", Some(json!({"password": "longenough"})), None, true).await;
+        assert_eq!(nocode.status, StatusCode::FORBIDDEN, "{}", nocode.body);
+        let wrong = send(&f.app, "POST", "/api/auth/setup", Some(json!({"password": "longenough", "code": "0000-0000"})), None, true).await;
+        assert_eq!(wrong.status, StatusCode::FORBIDDEN);
         let cookie = setup(&f).await;
         assert!(cookie.starts_with("shedwatch_session="), "{cookie}");
-        let again = send(&f.app, "POST", "/api/auth/setup", Some(json!({"password": "otherpass1"})), None, true).await;
+        // Refused before any hashing once a password exists, whatever the code.
+        let again = send(&f.app, "POST", "/api/auth/setup", Some(json!({"password": "otherpass1", "code": "x"})), None, true).await;
         assert_eq!(again.status, StatusCode::CONFLICT);
         let st = send(&f.app, "GET", "/api/auth", None, Some(&cookie), false).await;
         assert_eq!(serde_json::from_str::<Value>(&st.body).unwrap(), json!({"setup_needed": false, "logged_in": true}));
@@ -670,6 +725,25 @@ mod tests {
         }
         let r = send(&f.app, "POST", "/api/auth/login", Some(json!({"password": "longenough"})), None, true).await;
         assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "{}", r.body);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn parallel_wrong_logins_still_lock_after_five() {
+        let f = fx();
+        setup(&f).await;
+        let tries = (0..10).map(|_| {
+            let app = f.app.clone();
+            tokio::spawn(async move {
+                send(&app, "POST", "/api/auth/login", Some(json!({"password": "wrongpass"})), None, true).await.status
+            })
+        });
+        let mut statuses = Vec::new();
+        for t in tries {
+            statuses.push(t.await.unwrap());
+        }
+        let wrong = statuses.iter().filter(|s| **s == StatusCode::UNAUTHORIZED).count();
+        assert_eq!(wrong, 5, "{statuses:?}");
+        assert_eq!(statuses.iter().filter(|s| **s == StatusCode::TOO_MANY_REQUESTS).count(), 5);
     }
 
     #[tokio::test]

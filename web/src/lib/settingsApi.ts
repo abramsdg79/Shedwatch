@@ -22,7 +22,7 @@ export interface AuthStatus {
 
 export const settingsApi = {
   status: () => call<AuthStatus>('GET', '/api/auth'),
-  setup: (password: string) => call<{ ok: true }>('POST', '/api/auth/setup', { password }),
+  setup: (password: string, code: string) => call<{ ok: true }>('POST', '/api/auth/setup', { password, code }),
   login: (password: string) => call<{ ok: true }>('POST', '/api/auth/login', { password }),
   logout: () => call<{ ok: true }>('POST', '/api/auth/logout'),
   config: () => call<ConfigResponse>('GET', '/api/config'),

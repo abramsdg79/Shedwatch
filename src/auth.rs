@@ -72,6 +72,39 @@ impl LoginLimiter {
     }
 }
 
+/// The one-time code needed to create the admin password, so only someone
+/// who can read the monitor's log (on the machine) can claim it. Made on
+/// first need and written to the log then.
+#[derive(Default)]
+pub struct SetupCode {
+    code: Mutex<Option<String>>,
+}
+
+impl SetupCode {
+    pub fn get_or_create(&self) -> String {
+        let mut c = self.code.lock().unwrap_or_else(|e| e.into_inner());
+        c.get_or_insert_with(|| {
+            let t = new_token().to_uppercase();
+            let code = format!("{}-{}", &t[..4], &t[4..8]);
+            tracing::warn!(
+                "Settings setup code: {code} (enter it in the Settings tab with your new admin password; \
+                 find it again with: sudo journalctl -u shedwatch | grep 'setup code')"
+            );
+            code
+        })
+        .clone()
+    }
+
+    /// Whether `given` is the current code (case and dashes ignored, compared in constant time).
+    pub fn matches(&self, given: &str) -> bool {
+        let norm = |s: &str| s.chars().filter(|c| *c != '-' && !c.is_whitespace()).collect::<String>().to_uppercase();
+        let c = self.code.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(code) = c.as_deref() else { return false };
+        let (a, b) = (norm(code), norm(given));
+        a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -95,6 +128,20 @@ mod tests {
         assert_ne!(a, b);
         assert_eq!(token_hash("abc"), token_hash("abc"));
         assert_eq!(token_hash("abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    }
+
+    #[test]
+    fn setup_code_is_stable_and_checked() {
+        let c = SetupCode::default();
+        assert!(!c.matches("anything"), "no code yet: nothing matches");
+        let code = c.get_or_create();
+        assert_eq!(code.len(), 9);
+        assert_eq!(&code[4..5], "-");
+        assert_eq!(c.get_or_create(), code);
+        assert!(c.matches(&code));
+        assert!(c.matches(&code.to_lowercase().replace('-', "")), "case and dash don't matter");
+        assert!(!c.matches("0000-0000"));
+        assert!(!c.matches(""));
     }
 
     #[test]

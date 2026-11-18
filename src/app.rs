@@ -478,6 +478,8 @@ pub async fn start(cfg: Config) -> anyhow::Result<RunningApp> {
         tariffs: cfg.tariff.clone(),
         config: Arc::new(crate::web::ConfigState { effective: cfg.clone(), sources }),
         limiter: Default::default(),
+        setup_code: Default::default(),
+        hash_permits: Arc::new(tokio::sync::Semaphore::new(1)),
         restart: restart_tx,
     });
     let (http_stop, http_stop_rx) = oneshot::channel::<()>();

@@ -25,6 +25,11 @@ describe('settingsApi', () => {
     stubFetch(400, { error: 'system battery 1 kwh must be > 0' })
     await expect(settingsApi.save('system', {})).rejects.toThrow('system battery 1 kwh must be > 0')
   })
+  it('sends the setup code with the new password', async () => {
+    const f = stubFetch(200, { ok: true })
+    await settingsApi.setup('longenough', '7F3A-91C2')
+    expect((f.mock.calls[0] as unknown as [string, RequestInit])[1].body).toBe('{"password":"longenough","code":"7F3A-91C2"}')
+  })
   it('resets a section with DELETE', async () => {
     const f = stubFetch(200, { restarting: true })
     expect(await settingsApi.reset('alerts')).toEqual({ restarting: true })
