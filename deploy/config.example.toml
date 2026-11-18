@@ -35,11 +35,38 @@ daily_summary_at = "07:00"  # local time (HH:MM)
 
 # The installed hardware, for the Energy panel (click a Today tile).
 [system]
-inverter_w = 5000      # inverter continuous rating (W)
-# battery_kwh = 10.6   # usable battery energy at 100%; unset: estimated from discharges
+# name = "Home"        # shown in the header and on the System card
+# Totals: unset ones are worked out from the parts below.
+# inverter_w = 5000    # inverter continuous rating (W); default 5000
+# battery_kwh = 10.6   # usable battery energy at 100%; unset: sum of the batteries,
+#                      # else estimated from discharges
 # pv_kwp = 3.3         # solar array size, for reference
 shutdown_soc = 20      # SoC (%) where the inverter cuts the battery
 efficiency = 0.92      # share of battery energy that reaches the home after losses
+
+# What is installed, for the System card (Inverter tab). All fields optional;
+# dates are "YYYY-MM-DD". Repeat a block for each inverter / battery model /
+# solar string. These can also be set in the app (Settings tab).
+# [[system.inverter]]
+# make = "Sunsynk"
+# model = "5K-SG01LP1"
+# rated_kw = 5.0
+# installed = "2024-03-01"
+# warranty_until = "2034-03-01"
+#
+# [[system.battery]]
+# make = "Hubble"
+# model = "AM-2"
+# kwh = 5.5            # one unit, as labelled
+# count = 2
+# installed = "2024-03-01"
+# warranty_until = "2034-03-01"
+#
+# [[system.solar]]
+# name = "PV1"
+# panels = 6
+# panel_w = 550
+# facing = "North"
 
 # Prepaid block tariff, for the cost card (Energy tab) and the night planner.
 # One [[tariff]] per period; each applies from its `from` date until the next

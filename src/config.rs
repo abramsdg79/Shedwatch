@@ -12,6 +12,11 @@ pub struct Config {
     pub http: HttpConfig,
     pub discord: DiscordConfig,
     pub alerts: AlertsConfig,
+    /// `[system]` as written; resolved into `system` by `Config::load`.
+    #[serde(rename = "system")]
+    pub system_spec: SystemSpec,
+    /// The resolved system (totals derived from the parts).
+    #[serde(skip)]
     pub system: SystemConfig,
     /// Prepaid block tariffs, one per period (TOML `[[tariff]]`), sorted by `from` after load.
     pub tariff: Vec<Tariff>,
@@ -123,10 +128,139 @@ impl Default for AlertsConfig {
     }
 }
 
-/// The installed hardware, for the Energy panel's sizing and night planner.
-#[derive(Deserialize, serde::Serialize, Clone, Debug, PartialEq)]
+fn one() -> u32 {
+    1
+}
+
+/// An inverter, as described by the user (all optional).
+#[derive(Deserialize, serde::Serialize, Clone, Debug, PartialEq, Default)]
+pub struct Inverter {
+    pub make: Option<String>,
+    pub model: Option<String>,
+    /// Continuous rating (kW).
+    pub rated_kw: Option<f64>,
+    #[serde(default = "one")]
+    pub count: u32,
+    /// "YYYY-MM-DD"
+    pub installed: Option<String>,
+    /// "YYYY-MM-DD"
+    pub warranty_until: Option<String>,
+}
+
+/// A battery model and how many of it.
+#[derive(Deserialize, serde::Serialize, Clone, Debug, PartialEq, Default)]
+pub struct Battery {
+    pub make: Option<String>,
+    pub model: Option<String>,
+    /// Energy of one unit (kWh), as labelled.
+    pub kwh: Option<f64>,
+    #[serde(default = "one")]
+    pub count: u32,
+    pub installed: Option<String>,
+    pub warranty_until: Option<String>,
+}
+
+/// One solar string (PV1, PV2, ...).
+#[derive(Deserialize, serde::Serialize, Clone, Debug, PartialEq, Default)]
+pub struct SolarString {
+    pub name: Option<String>,
+    pub panels: Option<u32>,
+    /// Rating of one panel (W).
+    pub panel_w: Option<f64>,
+    /// e.g. "North", "North-West, 25°"
+    pub facing: Option<String>,
+    pub installed: Option<String>,
+    pub warranty_until: Option<String>,
+}
+
+pub const DEFAULT_NAME: &str = "Shedwatch";
+
+/// `[system]` as written in the file or saved in the app: every total is
+/// optional and derived from the parts when unset.
+#[derive(Deserialize, serde::Serialize, Clone, Debug, PartialEq, Default)]
 #[serde(default)]
+pub struct SystemSpec {
+    pub name: Option<String>,
+    pub inverter_w: Option<f64>,
+    pub battery_kwh: Option<f64>,
+    pub pv_kwp: Option<f64>,
+    pub shutdown_soc: Option<u8>,
+    pub efficiency: Option<f64>,
+    pub inverter: Vec<Inverter>,
+    pub battery: Vec<Battery>,
+    pub solar: Vec<SolarString>,
+}
+
+fn check_date(field: &str, v: &Option<String>) -> anyhow::Result<()> {
+    if let Some(d) = v.as_deref().filter(|d| !d.is_empty()) {
+        anyhow::ensure!(
+            NaiveDate::parse_from_str(d, "%Y-%m-%d").is_ok(),
+            "invalid config: system {field} must be a date \"YYYY-MM-DD\" (got \"{d}\")"
+        );
+    }
+    Ok(())
+}
+
+fn sum_parts(parts: impl Iterator<Item = Option<f64>>) -> Option<f64> {
+    parts.fold(None, |acc, v| match (acc, v) {
+        (a, None) => a,
+        (None, Some(v)) => Some(v),
+        (Some(a), Some(v)) => Some(a + v),
+    })
+}
+
+impl SystemSpec {
+    /// Validates the parts and works out the totals.
+    pub fn resolve(&self) -> anyhow::Result<SystemConfig> {
+        for (i, b) in self.battery.iter().enumerate() {
+            anyhow::ensure!(b.kwh.is_none_or(|k| k > 0.0), "invalid config: system battery {} kwh must be > 0", i + 1);
+            anyhow::ensure!(b.count >= 1, "invalid config: system battery {} count must be >= 1", i + 1);
+            check_date("battery installed", &b.installed)?;
+            check_date("battery warranty_until", &b.warranty_until)?;
+        }
+        for (i, v) in self.inverter.iter().enumerate() {
+            anyhow::ensure!(v.rated_kw.is_none_or(|k| k > 0.0), "invalid config: system inverter {} rated_kw must be > 0", i + 1);
+            anyhow::ensure!(v.count >= 1, "invalid config: system inverter {} count must be >= 1", i + 1);
+            check_date("inverter installed", &v.installed)?;
+            check_date("inverter warranty_until", &v.warranty_until)?;
+        }
+        for (i, p) in self.solar.iter().enumerate() {
+            anyhow::ensure!(p.panels.is_none_or(|n| n >= 1), "invalid config: system solar {} panels must be >= 1", i + 1);
+            anyhow::ensure!(p.panel_w.is_none_or(|w| w > 0.0), "invalid config: system solar {} panel_w must be > 0", i + 1);
+            check_date("solar installed", &p.installed)?;
+            check_date("solar warranty_until", &p.warranty_until)?;
+        }
+        let name = self.name.as_deref().map(str::trim).filter(|n| !n.is_empty());
+        anyhow::ensure!(name.is_none_or(|n| n.chars().count() <= 40), "invalid config: system.name must be at most 40 characters");
+        let d = SystemConfig::default();
+        let inverter_w = self.inverter_w.or_else(|| {
+            sum_parts(self.inverter.iter().map(|v| v.rated_kw.map(|k| k * 1000.0 * f64::from(v.count))))
+        });
+        let battery_kwh =
+            self.battery_kwh.or_else(|| sum_parts(self.battery.iter().map(|b| b.kwh.map(|k| k * f64::from(b.count)))));
+        let pv_kwp = self.pv_kwp.or_else(|| {
+            sum_parts(self.solar.iter().map(|p| p.panel_w.zip(p.panels).map(|(w, n)| w * f64::from(n) / 1000.0)))
+        });
+        Ok(SystemConfig {
+            name: name.map_or(d.name.clone(), String::from),
+            inverter_w: inverter_w.unwrap_or(d.inverter_w),
+            battery_kwh,
+            pv_kwp,
+            shutdown_soc: self.shutdown_soc.unwrap_or(d.shutdown_soc),
+            efficiency: self.efficiency.unwrap_or(d.efficiency),
+            inverter: self.inverter.clone(),
+            battery: self.battery.clone(),
+            solar: self.solar.clone(),
+        })
+    }
+}
+
+/// The installed hardware with its totals worked out, for the Energy panel's
+/// sizing, the night planner, runtime and alerts, and the System card.
+#[derive(serde::Serialize, Clone, Debug, PartialEq)]
 pub struct SystemConfig {
+    /// Shown in the header and on the System card.
+    pub name: String,
     /// Inverter continuous rating (W).
     pub inverter_w: f64,
     /// Usable battery energy at 100% (kWh); unset uses the estimate from discharge data.
@@ -137,11 +271,24 @@ pub struct SystemConfig {
     pub shutdown_soc: u8,
     /// Round-trip share of battery energy that reaches the home (inverter and battery losses).
     pub efficiency: f64,
+    pub inverter: Vec<Inverter>,
+    pub battery: Vec<Battery>,
+    pub solar: Vec<SolarString>,
 }
 
 impl Default for SystemConfig {
     fn default() -> Self {
-        Self { inverter_w: 5000.0, battery_kwh: None, pv_kwp: None, shutdown_soc: 20, efficiency: 0.92 }
+        Self {
+            name: DEFAULT_NAME.to_string(),
+            inverter_w: 5000.0,
+            battery_kwh: None,
+            pv_kwp: None,
+            shutdown_soc: 20,
+            efficiency: 0.92,
+            inverter: Vec::new(),
+            battery: Vec::new(),
+            solar: Vec::new(),
+        }
     }
 }
 
@@ -270,6 +417,7 @@ impl Config {
                 "invalid config: alerts.{key} must be a local time \"HH:MM\" (got \"{value}\")"
             );
         }
+        cfg.system = cfg.system_spec.resolve()?;
         let sys = &cfg.system;
         anyhow::ensure!(sys.inverter_w > 0.0, "invalid config: system.inverter_w must be > 0");
         anyhow::ensure!(
@@ -306,6 +454,81 @@ mod tests {
         assert_eq!(env_var_with("SHEDWATCH_X", "SUNSYNK_X", env(&[("SUNSYNK_X", "old")])), Some("old".into()));
         assert_eq!(env_var_with("SHEDWATCH_X", "SUNSYNK_X", env(&[("SHEDWATCH_X", "")])), None);
         assert_eq!(env_var_with("SHEDWATCH_X", "SUNSYNK_X", env(&[])), None);
+    }
+
+    const PARTS: &str = r#"
+[system]
+name = "Home"
+[[system.inverter]]
+make = "Sunsynk"
+model = "5K-SG01LP1"
+rated_kw = 5.0
+installed = "2024-03-01"
+warranty_until = "2034-03-01"
+[[system.battery]]
+make = "Hubble"
+model = "AM-2"
+kwh = 5.5
+count = 2
+warranty_until = "2034-03-01"
+[[system.solar]]
+name = "PV1"
+panels = 6
+panel_w = 550
+facing = "North"
+[[system.solar]]
+name = "PV2"
+panels = 4
+panel_w = 550
+"#;
+
+    #[test]
+    fn system_totals_derived_from_parts() {
+        let c = load_str(PARTS).unwrap();
+        assert_eq!(c.system.name, "Home");
+        assert_eq!(c.system.inverter_w, 5000.0);
+        assert_eq!(c.system.battery_kwh, Some(11.0));
+        assert!((c.system.pv_kwp.unwrap() - 5.5).abs() < 1e-9);
+        assert_eq!(c.system.battery[0].count, 2);
+        assert_eq!(c.system.inverter[0].model.as_deref(), Some("5K-SG01LP1"));
+        assert_eq!(c.system.solar[1].name.as_deref(), Some("PV2"));
+    }
+
+    #[test]
+    fn explicit_totals_win() {
+        let text = PARTS.replace("name = \"Home\"", "name = \"Home\"\ninverter_w = 3600\nbattery_kwh = 10.0\npv_kwp = 5.0");
+        let c = load_str(&text).unwrap();
+        assert_eq!(c.system.inverter_w, 3600.0);
+        assert_eq!(c.system.battery_kwh, Some(10.0));
+        assert_eq!(c.system.pv_kwp, Some(5.0));
+    }
+
+    #[test]
+    fn old_system_config_unchanged() {
+        let c = load_str("[system]\ninverter_w = 5000\nbattery_kwh = 10.6\nshutdown_soc = 25").unwrap();
+        assert_eq!(c.system.inverter_w, 5000.0);
+        assert_eq!(c.system.battery_kwh, Some(10.6));
+        assert_eq!(c.system.shutdown_soc, 25);
+        assert_eq!(c.system.efficiency, 0.92);
+        assert_eq!(c.system.name, "Shedwatch");
+        let none = load_str("").unwrap();
+        assert_eq!(none.system, SystemConfig::default());
+        assert_eq!(load_str("[system]\nname = \"\"").unwrap().system.name, "Shedwatch");
+    }
+
+    #[test]
+    fn system_parts_validated() {
+        for (bad, key) in [
+            ("[[system.battery]]\nkwh = 0", "battery"),
+            ("[[system.battery]]\nkwh = 5\ncount = 0", "count"),
+            ("[[system.inverter]]\nrated_kw = -1", "rated_kw"),
+            ("[[system.solar]]\npanels = 0", "panels"),
+            ("[[system.inverter]]\ninstalled = \"2024-13-01\"", "installed"),
+            ("[[system.battery]]\nwarranty_until = \"soon\"", "warranty_until"),
+        ] {
+            let e = format!("{:#}", load_str(bad).unwrap_err());
+            assert!(e.contains(key), "{bad}: {e}");
+        }
     }
 
     #[test]
