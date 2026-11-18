@@ -118,6 +118,21 @@ pub fn summary_text(s: &OutageSummary, start_ms: i64, end_ms: i64) -> String {
     lines.join("\n")
 }
 
+/// For a restart notice whose restore time is unknown, the summary covers only
+/// the recorded part: keep the notice's first line and mark the battery line.
+fn restart_text(data: &Value, summary: String) -> String {
+    let unknown_end = data["restart"] == true && data["end_known"] == false;
+    let Some(base) = data["text"].as_str().and_then(|t| t.lines().next()).filter(|_| unknown_end) else {
+        return summary;
+    };
+    let mut lines: Vec<String> = summary.lines().map(String::from).collect();
+    lines[0] = base.to_string();
+    if let Some(l) = lines.iter_mut().find(|l| l.starts_with("🔋")) {
+        l.push_str(" (last reading before the monitor went offline)");
+    }
+    lines.join("\n")
+}
+
 /// Adds the outage summary (numbers and `text`) to a `grid_restored` event's
 /// data. Leaves it unchanged without `start_ms`/`end_ms` or outage samples.
 pub fn enrich_restored(e: &mut Event, samples: &[Sample]) {
@@ -125,7 +140,6 @@ pub fn enrich_restored(e: &mut Event, samples: &[Sample]) {
         return;
     };
     let Some(s) = summarise(samples, start_ms, end_ms) else { return };
-    let Some(d) = e.data.as_object_mut() else { return };
     let fields = json!({
         "soc_start": s.soc_start,
         "soc_end": s.soc_end,
@@ -137,9 +151,9 @@ pub fn enrich_restored(e: &mut Event, samples: &[Sample]) {
         "solar_kwh": s.solar_kwh,
         "surplus_kwh": s.surplus_kwh,
         "coverage": s.coverage,
-        "text": summary_text(&s, start_ms, end_ms),
+        "text": restart_text(&e.data, summary_text(&s, start_ms, end_ms)),
     });
-    if let Value::Object(m) = fields {
+    if let (Some(d), Value::Object(m)) = (e.data.as_object_mut(), fields) {
         d.extend(m);
     }
 }
@@ -304,6 +318,45 @@ mod tests {
         let o = summarise(&v, start * 1000, end * 1000).unwrap();
         let first = summary_text(&o, start * 1000, end * 1000).lines().next().unwrap().to_string();
         assert_eq!(first, "🕒 16 Nov 23:50 → 17 Nov 00:20 (30m)");
+    }
+
+    fn restart_restored(end_ms: i64, base: &str) -> Event {
+        let mut e = restored(end_ms);
+        e.data["restart"] = json!(true);
+        e.data["end_known"] = json!(false);
+        e.data["text"] = json!(base);
+        e
+    }
+
+    #[test]
+    fn restart_unknown_end_swaps_first_line() {
+        let (v, end_ms) = outage(&[(1000.0, 0.0); 4]);
+        let base = "🕒 Out since 18:02 · back by 21:40 (monitor offline 19:15–21:40, exact time unknown)";
+        let mut e = restart_restored(end_ms, base);
+        enrich_restored(&mut e, &v);
+        let t = e.data["text"].as_str().unwrap();
+        let mut lines = t.lines();
+        assert_eq!(lines.next(), Some(base));
+        assert_eq!(lines.next(), Some("🔋 Battery 81% → 42% (last reading before the monitor went offline)"));
+        assert!(t.contains("🏠 Home avg"), "{t}");
+    }
+
+    #[test]
+    fn restart_restore_without_samples_keeps_base_text() {
+        let base = "🕒 Out since 18:02 · back by 21:40 (exact time unknown)";
+        let mut e = restart_restored(START_MS + 120_000, base);
+        enrich_restored(&mut e, &[]);
+        assert_eq!(e.data["text"], base);
+    }
+
+    #[test]
+    fn restart_known_end_uses_the_normal_summary() {
+        let (v, end_ms) = outage(&[(1000.0, 0.0); 4]);
+        let mut e = restart_restored(end_ms, "🕒 Out 18:02 → 18:04 (2m)");
+        e.data["end_known"] = json!(true);
+        enrich_restored(&mut e, &v);
+        let t = e.data["text"].as_str().unwrap();
+        assert_eq!(t.lines().nth(1), Some("🔋 Battery 81% → 42%"), "{t}");
     }
 
     #[test]

@@ -51,6 +51,9 @@ fn description_for(e: &Event) -> Option<String> {
             Some(format!("Active: {}", all.join(", ")))
         }
         EventKind::GridLost => {
+            if let Some(t) = d["text"].as_str() {
+                return Some(t.to_string());
+            }
             let soc = d["soc"].as_u64()?;
             let load = d["load_w"].as_f64()?;
             Some(format!("Battery {soc}% · home {}", format_power(load)))
@@ -414,6 +417,12 @@ mod tests {
         assert_eq!(v["embeds"][0]["description"], "Battery 81% · home 870 W");
         let v = embed_for(&ev_data(EventKind::GridLost, "t", json!({"soc": 5, "load_w": 1234})));
         assert_eq!(v["embeds"][0]["description"], "Battery 5% · home 1.23 kW");
+    }
+
+    #[test]
+    fn grid_lost_prefers_text() {
+        let v = embed_for(&ev_data(EventKind::GridLost, "t", json!({"soc": 81, "load_w": 870, "text": "Grid still down"})));
+        assert_eq!(v["embeds"][0]["description"], "Grid still down");
     }
 
     #[test]

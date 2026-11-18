@@ -56,6 +56,7 @@ Server Settings -> Integrations -> Webhooks -> New Webhook -> Copy Webhook URL. 
 Alerts go to the Discord webhook. Thresholds and times live under `[alerts]` in the config (all keys are in `deploy/config.example.toml`).
 
 - Grid lost / restored (debounced by `grid_debounce_s`). The restored message is sent about a minute after the grid comes back and summarises the outage from the stored 30 s samples: start and end, length, battery SoC at start and end, home load (average, peak, lowest, kWh) and how much came from the battery and from solar. Peaks are 30 s averages, so short spikes read lower.
+- After a restart, the grid state found is reported if it changed or an outage was open: "🔁 System restarted – power outage detected" or "🔁 System restarted – power restored detected". It may repeat an earlier message; it is sent so that no one is left with a stale state. If the restore happened while the monitor was offline, the message says when it was last running and that the exact time is unknown.
 - Battery SoC crossing each of `soc_thresholds`, and recovery above them (`soc_notify_recovery`, `soc_hysteresis`).
 - Inverter faults (`faults`).
 - Comms lost / restored when no reading arrives for `comms_lost_after_s`.
