@@ -115,5 +115,12 @@ No Discord delivery tracking.
 - The restored notice goes through the same 60 s hold and summary as a normal
   restore.
 - Times give the date as well when it is not the day of the event.
+- The restore time "seen in the samples" is the first grid-connected sample
+  after the last disconnected one (a one-reading blip is not a restore). An
+  outage closed that way is not carried on: if the grid is down at start it
+  is a new outage ("went down while the monitor was offline").
+- A stray "up" reading at start-up does not lose the open outage: if the grid
+  is then confirmed down, the restart notice keeps the original start.
+- Restart restores always keep the notice's dated first line.
 - Known limit: for "no outage + down", the outage is measured from the first
   reading after the restart (a lower bound).

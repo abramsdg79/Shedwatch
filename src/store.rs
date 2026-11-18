@@ -440,14 +440,18 @@ impl Store {
             .optional()?)
     }
 
-    /// Ts (s) of the first grid-connected sample after `ts_s`.
-    pub fn first_grid_up_sample_after(&self, ts_s: i64) -> anyhow::Result<Option<i64>> {
+    /// Ts (s) of the first grid-connected sample after both `ts_s` and the last
+    /// disconnected sample after `ts_s`: when the grid came back for good. A
+    /// sample's state is its last reading, so a brief blip can show as one
+    /// connected sample between disconnected ones; it is skipped.
+    pub fn grid_back_sample_after(&self, ts_s: i64) -> anyhow::Result<Option<i64>> {
         let conn = self
             .conn
             .lock()
             .map_err(|_| anyhow!("store lock poisoned"))?;
         Ok(conn.query_row(
-            "SELECT MIN(ts) FROM samples WHERE ts > ?1 AND grid_connected = 1",
+            "SELECT MIN(ts) FROM samples WHERE grid_connected = 1 AND ts > MAX(?1, \
+             COALESCE((SELECT MAX(ts) FROM samples WHERE ts > ?1 AND grid_connected = 0), ?1))",
             params![ts_s],
             |r| r.get::<_, Option<i64>>(0),
         )?)
@@ -764,8 +768,11 @@ mod tests {
         store.insert_sample(&Sample { grid_connected: true, ..sample(150) }).unwrap();
         store.insert_sample(&Sample { grid_connected: true, ..sample(180) }).unwrap();
         assert_eq!(store.last_sample().unwrap().unwrap().ts, 180);
-        assert_eq!(store.first_grid_up_sample_after(100).unwrap(), Some(150));
-        assert_eq!(store.first_grid_up_sample_after(180).unwrap(), None);
+        assert_eq!(store.grid_back_sample_after(100).unwrap(), Some(150));
+        assert_eq!(store.grid_back_sample_after(180).unwrap(), None);
+        // A blip: up between downs is not the restore.
+        store.insert_sample(&Sample { grid_connected: false, ..sample(210) }).unwrap();
+        assert_eq!(store.grid_back_sample_after(100).unwrap(), None);
     }
 
     #[test]

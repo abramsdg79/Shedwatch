@@ -118,16 +118,19 @@ pub fn summary_text(s: &OutageSummary, start_ms: i64, end_ms: i64) -> String {
     lines.join("\n")
 }
 
-/// For a restart notice whose restore time is unknown, the summary covers only
-/// the recorded part: keep the notice's first line and mark the battery line.
+/// For a restart notice, keep the notice's first line (dated, and saying when
+/// the time is unknown); if the restore time is unknown the summary covers only
+/// the recorded part, so mark the battery line.
 fn restart_text(data: &Value, summary: String) -> String {
-    let unknown_end = data["restart"] == true && data["end_known"] == false;
-    let Some(base) = data["text"].as_str().and_then(|t| t.lines().next()).filter(|_| unknown_end) else {
+    let Some(base) = data["text"].as_str().and_then(|t| t.lines().next()).filter(|_| data["restart"] == true) else {
         return summary;
     };
+    // The notice's first line is dated against the restart day.
     let mut lines: Vec<String> = summary.lines().map(String::from).collect();
     lines[0] = base.to_string();
-    if let Some(l) = lines.iter_mut().find(|l| l.starts_with("🔋")) {
+    if data["end_known"] == false
+        && let Some(l) = lines.iter_mut().find(|l| l.starts_with("🔋"))
+    {
         l.push_str(" (last reading before the monitor went offline)");
     }
     lines.join("\n")
@@ -357,6 +360,16 @@ mod tests {
         enrich_restored(&mut e, &v);
         let t = e.data["text"].as_str().unwrap();
         assert_eq!(t.lines().nth(1), Some("🔋 Battery 81% → 42%"), "{t}");
+    }
+
+    #[test]
+    fn restart_known_end_keeps_dated_first_line() {
+        let (v, end_ms) = outage(&[(1000.0, 0.0); 4]);
+        let base = "🕒 Out 15 Nov 18:00 → 15 Nov 18:02 (2m)";
+        let mut e = restart_restored(end_ms, base);
+        e.data["end_known"] = json!(true);
+        enrich_restored(&mut e, &v);
+        assert_eq!(e.data["text"].as_str().unwrap().lines().next(), Some(base));
     }
 
     #[test]

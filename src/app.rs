@@ -334,7 +334,7 @@ fn open_outage_state(store: &Store, now_ms: i64) -> (Option<i64>, bool, Startup)
             None
         }
     };
-    let mut startup = Startup { last_sample_ms, restored_at_ms: None };
+    let mut startup = Startup { last_sample_ms, restored_at_ms: None, closed_start_ms: None };
     let open = match store.open_outage() {
         Ok(v) => v,
         Err(e) => {
@@ -349,7 +349,7 @@ fn open_outage_state(store: &Store, now_ms: i64) -> (Option<i64>, bool, Startup)
         tracing::info!(start_ms = start, "ignoring an open outage older than 7 days");
         return (None, false, startup);
     }
-    startup.restored_at_ms = match store.first_grid_up_sample_after(start.div_euclid(1000)) {
+    startup.restored_at_ms = match store.grid_back_sample_after(start.div_euclid(1000)) {
         // The sample's window began 30 s before its ts; the grid came back in it.
         Ok(t) => t.map(|t| ((t - SLOT_S) * 1000).max(start)),
         Err(e) => {
@@ -357,6 +357,12 @@ fn open_outage_state(store: &Store, now_ms: i64) -> (Option<i64>, bool, Startup)
             None
         }
     };
+    if startup.restored_at_ms.is_some() {
+        // The samples show it ended: report the restore, but do not carry it
+        // on (the grid may have gone down again while the monitor was offline).
+        startup.closed_start_ms = Some(start);
+        return (None, false, startup);
+    }
     let fired = match store.last_event_ms(EventKind::RuntimeLow) {
         Ok(last) => last.is_some_and(|t| t >= start),
         Err(e) => {
@@ -519,6 +525,7 @@ mod tests {
         let store = Store::open(&dir.path().join("t.db")).unwrap();
         let t = NOW - 100_000;
         assert_eq!(open_outage_state(&store, NOW), (None, false, Startup::default()));
+        assert_eq!(open_outage_state(&store, NOW).2.closed_start_ms, None);
         // A runtime alert from an earlier outage does not count.
         put(&store, t + 1_000, EventKind::GridLost, serde_json::json!({}));
         put(&store, t + 2_000, EventKind::RuntimeLow, serde_json::json!({}));
@@ -557,10 +564,31 @@ mod tests {
         store.insert_sample(&up_sample(start_s + 60, false)).unwrap();
         store.insert_sample(&up_sample(start_s + 90, true)).unwrap();
         store.insert_sample(&up_sample(start_s + 120, true)).unwrap();
-        let (open, _, st) = open_outage_state(&store, NOW);
-        assert_eq!(open, Some(start_s * 1000));
+        put(&store, start_s * 1000 + 5_000, EventKind::RuntimeLow, serde_json::json!({}));
+        let (open, fired, st) = open_outage_state(&store, NOW);
+        // Closed by the samples: not carried on, and its runtime alert does not count.
+        assert_eq!(open, None);
+        assert!(!fired);
+        assert_eq!(st.closed_start_ms, Some(start_s * 1000));
         assert_eq!(st.restored_at_ms, Some((start_s + 60) * 1000));
         assert_eq!(st.last_sample_ms, Some((start_s + 120) * 1000));
+    }
+
+    #[test]
+    fn restore_time_ignores_a_blip() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("t.db")).unwrap();
+        let start_s = NOW / 1000 - 600;
+        put(&store, start_s * 1000, EventKind::GridLost, serde_json::json!({}));
+        for (i, g) in [false, true, false, false].into_iter().enumerate() {
+            store.insert_sample(&up_sample(start_s + 30 * (i as i64 + 1), g)).unwrap();
+        }
+        let (open, _, st) = open_outage_state(&store, NOW);
+        assert_eq!(st.restored_at_ms, None, "a blip is not the restore");
+        assert_eq!(open, Some(start_s * 1000));
+        store.insert_sample(&up_sample(start_s + 150, true)).unwrap();
+        let (_, _, st) = open_outage_state(&store, NOW);
+        assert_eq!(st.restored_at_ms, Some((start_s + 120) * 1000));
     }
 
     fn restored(start_ms: i64, end_ms: i64) -> Event {
