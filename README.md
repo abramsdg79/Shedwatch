@@ -29,6 +29,13 @@ Created by [abramsdg79](https://github.com/abramsdg79) · [MIT licence](LICENSE)
 
 The dashboard also installs as an app on Android and iPhone (see [Install on a phone](#install-on-a-phone)).
 
+## Why "Shedwatch"?
+In South Africa, **load shedding** is what the power utility, Eskom, calls the rotating power cuts it imposes when there isn't enough generating capacity to meet demand: areas take turns going without power for a few hours at a time, on published schedules, in "stages" of how much load is cut. It began in 2007–2008 and became a regular part of life, worst in 2022–2023, when cuts of several hours a day were common. On top of that come local outages from failing municipal networks, cable theft and storms, which arrive with no schedule at all.
+
+That is why so many South African homes now have an inverter, a battery and solar panels, and why the questions this project answers matter: is the power off right now, how long will the battery last, did it make it through the night, and what did the last outage cost. Shedwatch keeps watch over the shedding, so you don't have to.
+
+It works the same anywhere the grid goes down. The South African touches are the example tariff (City Power, Johannesburg), costs shown in rand, and the grid voltage limits for sags and swells (230 V ± 10%, from the NRS 048 standard).
+
 ## Features
 - **Live**: power flow, today's totals, backup runtime at the current draw and at a typical night, timeline and event log.
 - **Energy**: daily energy balance, "is the system big enough?" for inverter, battery and solar, prepaid cost and savings, solar string comparison, when the home uses power.
