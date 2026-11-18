@@ -69,3 +69,51 @@ The user picked 1.
 
 The exact names of the helper and where it lives; how the held events are
 timed in the alert task's select loop; the tests.
+
+---
+
+# Addendum: grid state after a restart
+
+## Intent
+
+If the grid changes while the monitor is down (power lost, or restored),
+people who only see Discord are left with the wrong last message. At every
+start the monitor reports the grid state it finds, unless nothing changed. We
+can't know whether the earlier message was delivered, so a repeat is accepted
+and flagged with "System restarted" (the user prefers duplicates to silence).
+No Discord delivery tracking.
+
+## Behaviour
+
+| On record | Grid at start | Event (kind) | Title |
+|---|---|---|---|
+| Outage open | down | `grid_lost` | `🔁 System restarted – power outage detected` |
+| Outage open | up | `grid_restored` | `🔁 System restarted – power restored detected` |
+| No outage | down | `grid_lost` | `🔁 System restarted – power outage detected` |
+| No outage | up | — | — |
+
+- "Outage open" = the latest `grid_lost` has no later `grid_restored` (samples
+  no longer count) and its outage started within the last 7 days; older is
+  logged and ignored.
+- The notice fires once the first grid state has held for `grid_debounce_s`
+  from the first reading. If a real grid change is confirmed first, the
+  notice is dropped and the normal lost/restored message goes instead.
+- Restart events carry `data.restart = true` and a `text` description:
+  - open + down: `Grid still down · out since 18:02 · battery 55% · home 870 W`
+  - none + down: `Grid went down while the monitor was offline (after 19:15) · battery 55% · home 870 W`
+    (`Grid down at startup · …` when there is no earlier sample)
+  - open + up, restore time seen in the samples (a grid-connected sample after
+    the outage start; restore ≈ that sample's window start): the normal outage
+    summary for start → that time.
+  - open + up, not seen: first line
+    `🕒 Out since 18:02 · back by 21:40 (monitor offline 19:15–21:40, exact time unknown)`,
+    then the summary of the recorded part, its battery line ending
+    `(last reading before the monitor went offline)`.
+- A re-announced `grid_lost` keeps the outage's real start in
+  `data.start_ms`; the open-outage lookup uses it, so later restores and
+  restarts still measure from the real start.
+- The restored notice goes through the same 60 s hold and summary as a normal
+  restore.
+- Times give the date as well when it is not the day of the event.
+- Known limit: for "no outage + down", the outage is measured from the first
+  reading after the restart (a lower bound).
