@@ -82,6 +82,10 @@ db_path() {
   echo "${p:-$DEFAULT_DB}"
 }
 
+# From here on the monitor may be stopped; say so if anything fails.
+stopped=1
+trap 'if (( stopped )); then echo "Update failed with the monitor stopped. Re-run ./deploy/update.sh, or start it with: sudo systemctl start $SERVICE (or sunsynk-monitor if the migration did not finish)" >&2; fi' EXIT
+
 # One-off: an install from before the rename (sunsynk-monitor) is moved over
 # first, so its config and database carry on under the new name.
 if [[ -e /etc/systemd/system/sunsynk-monitor.service ]]; then
@@ -93,8 +97,6 @@ step "Stopping $SERVICE (sudo)"
 if systemctl cat "$SERVICE" >/dev/null 2>&1; then
   sudo systemctl stop "$SERVICE"
 fi
-stopped=1
-trap 'if (( stopped )); then echo "Update failed with $SERVICE stopped; start it with: sudo systemctl start $SERVICE" >&2; fi' EXIT
 
 db=$(db_path)
 stamp=$(date +%Y%m%d-%H%M%S)

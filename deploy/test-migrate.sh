@@ -57,4 +57,15 @@ ROOT="$root2" TESTING=1 "$here/migrate-from-sunsynk-monitor.sh" >/dev/null
 [[ "$(cat "$root2/var/lib/shedwatch/shedwatch.db")" == mine ]] || fail "existing new db overwritten"
 [[ -f "$root2/var/lib/sunsynk-monitor/sunsynk.db" ]] || fail "old db removed although not migrated"
 
+# A /etc/shedwatch/config.toml that is just the example (e.g. "make install"
+# ran first) is replaced by the old config; the example is kept aside.
+root3=$(mktemp -d); trap 'rm -rf "$root" "$root2" "$root3"' EXIT
+mkdir -p "$root3/etc/sunsynk-monitor" "$root3/etc/shedwatch" "$root3/etc/systemd/system"
+printf '[discord]\nwebhook_url = "https://example.invalid/keep"\n' > "$root3/etc/sunsynk-monitor/config.toml"
+cp "$here/config.example.toml" "$root3/etc/shedwatch/config.toml"
+touch "$root3/etc/systemd/system/sunsynk-monitor.service"
+ROOT="$root3" TESTING=1 "$here/migrate-from-sunsynk-monitor.sh" >/dev/null
+grep -q 'https://example.invalid/keep' "$root3/etc/shedwatch/config.toml" || fail "example config not replaced by the old config"
+ls "$root3/etc/shedwatch/" | grep -q '^config.toml.example-' || fail "replaced example not kept aside"
+
 echo "migration test: OK"

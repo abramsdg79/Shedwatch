@@ -21,7 +21,7 @@ install:
 	install -m 0644 deploy/shedwatch.service /etc/systemd/system/shedwatch.service
 	install -m 0644 deploy/99-shedwatch.rules /etc/udev/rules.d/99-shedwatch.rules
 	install -d -m 0755 $(CONF_DIR)
-	test -e $(CONF_DIR)/config.toml || install -m 0640 -o root -g shedwatch deploy/config.example.toml $(CONF_DIR)/config.toml
+	test -e $(CONF_DIR)/config.toml || test -e /etc/sunsynk-monitor/config.toml || install -m 0640 -o root -g shedwatch deploy/config.example.toml $(CONF_DIR)/config.toml
 	udevadm control --reload-rules && udevadm trigger --subsystem-match=tty
 	systemctl daemon-reload
 	@echo "Installed. Edit $(CONF_DIR)/config.toml, then: systemctl enable --now shedwatch"

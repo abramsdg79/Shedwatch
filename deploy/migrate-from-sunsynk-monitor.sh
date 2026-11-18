@@ -52,6 +52,15 @@ fi
 new_db=$old_db
 [[ "$old_db" == "$OLD_DB_DEFAULT" ]] && new_db=$NEW_DB_DEFAULT
 
+# "make install" drops the example config in place when none exists; that is
+# not a real config, so it is set aside and the old one copied instead.
+EXAMPLE=$(cd "$(dirname "$0")" && pwd)/config.example.toml
+if [[ -f "$OLD_CONF" && -f "$NEW_CONF" && -f "$EXAMPLE" ]] && cmp -s "$NEW_CONF" "$EXAMPLE"; then
+  aside="$NEW_CONF.example-$(date +%Y%m%d-%H%M%S)"
+  say "/etc/shedwatch/config.toml is only the example; moving it to $(basename "$aside")"
+  mv "$NEW_CONF" "$aside"
+fi
+
 if [[ -f "$OLD_CONF" && ! -e "$NEW_CONF" ]]; then
   say "copying config to /etc/shedwatch/config.toml"
   mkdir -p "$(dirname "$NEW_CONF")"
