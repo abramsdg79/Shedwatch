@@ -36,6 +36,42 @@ pub fn local_hhmm(ts_ms: i64) -> String {
         .map_or_else(|| "--:--".to_string(), |d| d.format("%H:%M").to_string())
 }
 
+/// Local "HH:MM" for `ts_ms`, with the date ("16 Nov 23:50") when its local
+/// day differs from `ref_ms`'s.
+pub fn local_when(ts_ms: i64, ref_ms: i64) -> String {
+    let (Some(t), Some(r)) = (
+        chrono::Local.timestamp_millis_opt(ts_ms).single(),
+        chrono::Local.timestamp_millis_opt(ref_ms).single(),
+    ) else {
+        return local_hhmm(ts_ms);
+    };
+    if t.date_naive() == r.date_naive() {
+        t.format("%H:%M").to_string()
+    } else {
+        t.format("%-d %b %H:%M").to_string()
+    }
+}
+
+const RESTART_LOST: &str = "🔁 System restarted – power outage detected";
+const RESTART_RESTORED: &str = "🔁 System restarted – power restored detected";
+
+/// The grid state found at start-up, waiting to hold for the debounce.
+#[derive(Clone, Copy, Debug)]
+struct PendingNotice {
+    first_ts: i64,
+    /// Start of the outage open at shutdown, if any.
+    open_start_ms: Option<i64>,
+}
+
+/// Facts from the store at start-up, for the restart notice.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Startup {
+    /// Ts of the latest stored sample (when the monitor was last running).
+    pub last_sample_ms: Option<i64>,
+    /// When the open outage ended, if stored samples show the grid back.
+    pub restored_at_ms: Option<i64>,
+}
+
 /// Window of battery draw used for the outage runtime estimate.
 const RUNTIME_WINDOW_MS: i64 = 5 * 60_000;
 /// Data needed in the window before estimating.
@@ -119,6 +155,9 @@ pub struct AlertEngine {
     /// RuntimeLow already sent for this outage.
     runtime_fired: bool,
     warned_no_capacity: bool,
+    // restart notice
+    startup: Startup,
+    notice: Option<PendingNotice>,
 }
 
 impl AlertEngine {
@@ -151,6 +190,8 @@ impl AlertEngine {
             runtime_window: VecDeque::new(),
             runtime_fired: false,
             warned_no_capacity: false,
+            startup: Startup::default(),
+            notice: None,
         }
     }
 
@@ -167,6 +208,12 @@ impl AlertEngine {
     /// Applies only if the first reading has the grid down, like `with_open_outage`.
     pub fn with_runtime_fired(mut self, fired: bool) -> Self {
         self.seeded_runtime_fired = fired;
+        self
+    }
+
+    /// Start-up facts for the restart notice (see `Startup`).
+    pub fn with_startup(mut self, s: Startup) -> Self {
+        self.startup = s;
         self
     }
 
@@ -197,6 +244,7 @@ impl AlertEngine {
                 self.last_good_ms = Some(ts);
                 self.check_comms_restored(ts, &mut events);
                 self.check_grid(ts, r, &mut events);
+                self.check_notice(ts, r, &mut events);
                 self.check_runtime(ts, r, &mut events);
                 self.check_soc(ts, r, &mut events);
                 self.check_faults(ts, r, &mut events);
@@ -222,6 +270,9 @@ impl AlertEngine {
     fn check_grid(&mut self, ts: i64, r: &Reading, out: &mut Vec<Event>) {
         let Some(confirmed) = self.grid else {
             self.grid = Some(r.grid_connected);
+            if !r.grid_connected || self.seeded_outage_ms.is_some() {
+                self.notice = Some(PendingNotice { first_ts: ts, open_start_ms: self.seeded_outage_ms });
+            }
             if !r.grid_connected {
                 self.outage_start_ms = Some(self.seeded_outage_ms.unwrap_or(ts));
                 self.runtime_fired = self.seeded_outage_ms.is_some() && self.seeded_runtime_fired;
@@ -247,6 +298,8 @@ impl AlertEngine {
         }
         self.grid_pending = None;
         self.grid = Some(r.grid_connected);
+        // A real change came first: it says more than the start-up notice.
+        self.notice = None;
         if r.grid_connected {
             let start_ms = self.outage_start_ms.take().unwrap_or(first_seen);
             let outage_s = (first_seen - start_ms) / 1000;
@@ -264,6 +317,76 @@ impl AlertEngine {
                 "⚡ Grid lost".to_string(),
                 json!({ "soc": r.battery_soc, "load_w": r.load_power_w }),
             ));
+        }
+    }
+
+    /// Once the grid state found at start-up has held for the debounce,
+    /// announces it if it is down, or if an outage was open at shutdown.
+    fn check_notice(&mut self, ts: i64, r: &Reading, out: &mut Vec<Event>) {
+        let Some(n) = self.notice else { return };
+        if self.grid != Some(r.grid_connected) || !self.debounce_elapsed(ts, n.first_ts) {
+            return;
+        }
+        self.notice = None;
+        let last = self.startup.last_sample_ms;
+        let when = |t: i64| local_when(t, ts);
+        if r.grid_connected {
+            let Some(start_ms) = n.open_start_ms else { return };
+            let back_by = n.first_ts;
+            let mut data = match self.startup.restored_at_ms {
+                Some(end_ms) => {
+                    let outage_s = (end_ms - start_ms) / 1000;
+                    json!({
+                        "end_ms": end_ms,
+                        "end_known": true,
+                        "outage_s": outage_s,
+                        "text": format!("🕒 Out {} → {} ({})", when(start_ms), when(end_ms), format_duration(outage_s)),
+                    })
+                }
+                None => {
+                    let offline = last.map_or(String::new(), |l| format!("monitor offline {}–{}, ", when(l), when(back_by)));
+                    json!({
+                        "end_ms": last.unwrap_or(back_by),
+                        "end_known": false,
+                        "outage_s": (back_by - start_ms) / 1000,
+                        "text": format!(
+                            "🕒 Out since {} · back by {} ({offline}exact time unknown)",
+                            when(start_ms),
+                            when(back_by)
+                        ),
+                    })
+                }
+            };
+            data["restart"] = json!(true);
+            data["start_ms"] = json!(start_ms);
+            data["back_by_ms"] = json!(back_by);
+            if let Some(l) = last {
+                data["offline_from_ms"] = json!(l);
+            }
+            out.push(ev(ts, EventKind::GridRestored, RESTART_RESTORED.to_string(), data));
+        } else {
+            let start_ms = self.outage_start_ms.unwrap_or(n.first_ts);
+            let lead = match (n.open_start_ms, last) {
+                (Some(s), _) => format!("Grid still down · out since {}", when(s)),
+                (None, Some(l)) => format!("Grid went down while the monitor was offline (after {})", when(l)),
+                (None, None) => "Grid down at startup".to_string(),
+            };
+            let text = format!(
+                "{lead} · battery {}% · home {}",
+                r.battery_soc,
+                crate::discord::format_power(f64::from(r.load_power_w))
+            );
+            let mut data = json!({
+                "restart": true,
+                "start_ms": start_ms,
+                "soc": r.battery_soc,
+                "load_w": r.load_power_w,
+                "text": text,
+            });
+            if let Some(l) = last {
+                data["offline_from_ms"] = json!(l);
+            }
+            out.push(ev(ts, EventKind::GridLost, RESTART_LOST.to_string(), data));
         }
     }
 
@@ -789,7 +912,11 @@ mod tests {
         assert_eq!(kinds(&all), vec![EventKind::CommsLost]);
         let evs = e.on_tick(&tick(62, false, 15, 1 << 16));
         assert_eq!(kinds(&evs), vec![EventKind::CommsRestored]);
-        assert!(feed(&mut e, 63..80, false, 15, 1 << 16).is_empty());
+        // Only the grid-down-at-startup notice; the first reading's SoC and
+        // faults are a baseline, not alerts.
+        let later = feed(&mut e, 63..80, false, 15, 1 << 16);
+        assert_eq!(kinds(&later), vec![EventKind::GridLost]);
+        assert_eq!(later[0].data["restart"], true);
     }
 
     #[test]
@@ -829,19 +956,20 @@ mod tests {
         for t in 10..20 {
             all.extend(e.on_tick(&tick(t, true, 80, 0)));
         }
-        assert_eq!(kinds(&all), vec![EventKind::GridRestored]);
+        // The restart notice, then the restore of the seeded outage.
+        assert_eq!(kinds(&all), vec![EventKind::GridLost, EventKind::GridRestored]);
         // outage began 3600 s before T0; restore first seen at t=10 s
-        assert_eq!(all[0].data["outage_s"], 3610);
-        assert_eq!(all[0].data["start_ms"], T0 - 3_600_000);
-        assert_eq!(all[0].data["end_ms"], T0 + 10_000);
+        assert_eq!(all[1].data["outage_s"], 3610);
+        assert_eq!(all[1].data["start_ms"], T0 - 3_600_000);
+        assert_eq!(all[1].data["end_ms"], T0 + 10_000);
     }
 
     #[test]
-    fn seed_ignored_when_grid_up_at_startup() {
+    fn seed_with_grid_up_at_startup_announces_restore_then_tracks_new_outage() {
         let mut e = AlertEngine::new(AlertsConfig::default()).with_open_outage(Some(T0 - 3_600_000));
-        for t in 0..5 {
-            assert!(e.on_tick(&tick(t, true, 80, 0)).is_empty());
-        }
+        let start: Vec<Event> = (0..5).flat_map(|t| e.on_tick(&tick(t, true, 80, 0))).collect();
+        assert_eq!(kinds(&start), vec![EventKind::GridRestored]);
+        assert_eq!(start[0].data["restart"], true);
         let mut all = vec![];
         for t in 5..10 {
             all.extend(e.on_tick(&tick(t, false, 80, 0)));
@@ -849,7 +977,128 @@ mod tests {
         for t in 10..20 {
             all.extend(e.on_tick(&tick(t, true, 80, 0)));
         }
+        assert_eq!(kinds(&all), vec![EventKind::GridLost, EventKind::GridRestored]);
         assert_eq!(all[1].data["outage_s"], 5);
+        assert!(all[1].data.get("restart").is_none());
+    }
+
+    const LOST_TITLE: &str = RESTART_LOST;
+    const RESTORED_TITLE: &str = RESTART_RESTORED;
+
+    fn run(e: &mut AlertEngine, ticks: impl IntoIterator<Item = (i64, bool)>) -> Vec<Event> {
+        ticks.into_iter().flat_map(|(t, g)| e.on_tick(&tick(t, g, 55, 0))).collect()
+    }
+
+    fn text(e: &Event) -> &str {
+        e.data["text"].as_str().unwrap_or_default()
+    }
+
+    #[test]
+    fn restart_open_outage_grid_down_announces_lost() {
+        let mut e = engine().with_open_outage(Some(T0 - 3_600_000));
+        let all = run(&mut e, (0..10).map(|t| (t, false)));
+        assert_eq!(kinds(&all), vec![EventKind::GridLost]);
+        assert_eq!(all[0].message, LOST_TITLE);
+        assert_eq!(all[0].data["restart"], true);
+        assert_eq!(all[0].data["start_ms"], T0 - 3_600_000);
+        assert_eq!(all[0].data["soc"], 55);
+        assert!(text(&all[0]).starts_with("Grid still down · out since "), "{}", text(&all[0]));
+        assert!(text(&all[0]).contains("· battery 55% · home "), "{}", text(&all[0]));
+        // The outage still measures from the seeded start.
+        let back = run(&mut e, (10..20).map(|t| (t, true)));
+        assert_eq!(back[0].data["start_ms"], T0 - 3_600_000);
+    }
+
+    #[test]
+    fn restart_no_outage_grid_down_announces_lost() {
+        let mut e = engine().with_startup(Startup { last_sample_ms: Some(T0 - 600_000), restored_at_ms: None });
+        let all = run(&mut e, (0..10).map(|t| (t, false)));
+        assert_eq!(kinds(&all), vec![EventKind::GridLost]);
+        assert_eq!(all[0].message, LOST_TITLE);
+        assert_eq!(all[0].data["start_ms"], T0);
+        assert_eq!(all[0].data["offline_from_ms"], T0 - 600_000);
+        let want = format!("Grid went down while the monitor was offline (after {}) · battery 55%", local_when(T0 - 600_000, T0));
+        assert!(text(&all[0]).starts_with(&want), "{}", text(&all[0]));
+    }
+
+    #[test]
+    fn restart_fresh_db_grid_down() {
+        let mut e = engine();
+        let all = run(&mut e, (0..10).map(|t| (t, false)));
+        assert_eq!(kinds(&all), vec![EventKind::GridLost]);
+        assert!(text(&all[0]).starts_with("Grid down at startup · battery 55%"), "{}", text(&all[0]));
+    }
+
+    #[test]
+    fn restart_open_outage_grid_up_unknown_end() {
+        let mut e = engine()
+            .with_open_outage(Some(T0 - 3_600_000))
+            .with_startup(Startup { last_sample_ms: Some(T0 - 1_200_000), restored_at_ms: None });
+        let all = run(&mut e, (0..10).map(|t| (t, true)));
+        assert_eq!(kinds(&all), vec![EventKind::GridRestored]);
+        let d = &all[0].data;
+        assert_eq!(all[0].message, RESTORED_TITLE);
+        assert_eq!(d["restart"], true);
+        assert_eq!(d["end_known"], false);
+        assert_eq!(d["start_ms"], T0 - 3_600_000);
+        assert_eq!(d["end_ms"], T0 - 1_200_000);
+        assert_eq!(d["back_by_ms"], T0);
+        assert_eq!(d["outage_s"], 3600);
+        let want = format!(
+            "🕒 Out since {} · back by {} (monitor offline {}–{}, exact time unknown)",
+            local_when(T0 - 3_600_000, all[0].ts_ms),
+            local_when(T0, all[0].ts_ms),
+            local_when(T0 - 1_200_000, all[0].ts_ms),
+            local_when(T0, all[0].ts_ms)
+        );
+        assert_eq!(text(&all[0]), want);
+    }
+
+    #[test]
+    fn restart_open_outage_grid_up_known_end() {
+        let mut e = engine()
+            .with_open_outage(Some(T0 - 3_600_000))
+            .with_startup(Startup { last_sample_ms: Some(T0 - 60_000), restored_at_ms: Some(T0 - 1_800_000) });
+        let all = run(&mut e, (0..10).map(|t| (t, true)));
+        assert_eq!(kinds(&all), vec![EventKind::GridRestored]);
+        let d = &all[0].data;
+        assert_eq!(d["end_known"], true);
+        assert_eq!(d["end_ms"], T0 - 1_800_000);
+        assert_eq!(d["outage_s"], 1800);
+        assert!(text(&all[0]).starts_with("🕒 Out "), "{}", text(&all[0]));
+    }
+
+    #[test]
+    fn restart_no_outage_grid_up_is_silent() {
+        let mut e = engine().with_startup(Startup { last_sample_ms: Some(T0 - 60_000), restored_at_ms: None });
+        assert!(run(&mut e, (0..20).map(|t| (t, true))).is_empty());
+    }
+
+    #[test]
+    fn startup_flicker_still_announces_once() {
+        let mut e = engine().with_open_outage(Some(T0 - 3_600_000));
+        let pattern = [true, false, true, true, false, true, true, true, true, true, true, true];
+        let all = run(&mut e, pattern.iter().enumerate().map(|(i, &g)| (i as i64, g)));
+        assert_eq!(kinds(&all), vec![EventKind::GridRestored]);
+        assert_eq!(all[0].data["restart"], true);
+    }
+
+    #[test]
+    fn confirmed_change_before_notice_drops_it() {
+        let mut e = engine().with_open_outage(Some(T0 - 3_600_000));
+        let mut ticks = vec![(0, true)];
+        ticks.extend((1..20).map(|t| (t, false)));
+        let all = run(&mut e, ticks);
+        assert_eq!(kinds(&all), vec![EventKind::GridLost]);
+        assert!(all[0].data.get("restart").is_none(), "{:?}", all[0].data);
+    }
+
+    #[test]
+    fn local_when_adds_date_on_another_day() {
+        let a = chrono::Local.with_ymd_and_hms(2026, 11, 16, 23, 50, 0).unwrap().timestamp_millis();
+        let b = chrono::Local.with_ymd_and_hms(2026, 11, 17, 0, 20, 0).unwrap().timestamp_millis();
+        assert_eq!(local_when(a, b), "16 Nov 23:50");
+        assert_eq!(local_when(b, b), "00:20");
     }
 
     #[test]
