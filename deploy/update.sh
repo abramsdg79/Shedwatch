@@ -108,6 +108,8 @@ if sudo test -e "$db"; then
       echo "  $f -> $f.bak-$rev-$stamp"
     fi
   done
+  # keep the newest 5 backup sets
+  sudo ./deploy/prune-backups.sh "$(dirname "$db")" 5
 else
   echo "  no database at $db yet; nothing to back up"
 fi
