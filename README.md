@@ -2,6 +2,30 @@
 
 A Rust service with a Svelte dashboard that polls a Sunsynk inverter over Modbus RTU (RS-485 via a Moxa UPort 1150), stores samples in SQLite, serves a web dashboard, and sends Discord alerts (grid loss, low SOC, faults, comms lost, backup runtime, daily summary).
 
+Created by [abramsdg79](https://github.com/abramsdg79) · [MIT licence](LICENSE) · [disclaimer](#disclaimer)
+
+![Live tab: power flow between solar, grid, battery and home, today's totals, backup runtime, timeline and events](docs/screenshots/live.png)
+
+<table>
+  <tr>
+    <td width="50%"><img src="docs/screenshots/battery.png" alt="Battery tab: backup runtime, runtime by load, night battery planner and grid outage report"></td>
+    <td width="50%"><img src="docs/screenshots/inverter.png" alt="Inverter tab: health, grid quality, system mode time slots and settings history"></td>
+  </tr>
+  <tr>
+    <td align="center"><b>Battery</b>: runtime, night planner, outages</td>
+    <td align="center"><b>Inverter</b>: health, system mode, settings history</td>
+  </tr>
+</table>
+
+More: [Energy tab](docs/screenshots/energy.png) (daily balance, sizing, cost, solar strings, load heatmap).
+
+## Features
+- **Live**: power flow, today's totals, backup runtime at the current draw and at a typical night, timeline and event log.
+- **Energy**: daily energy balance, "is the system big enough?" for inverter, battery and solar, prepaid cost and savings, solar string comparison, when the home uses power.
+- **Battery**: runtime by load, a night battery planner (what SoC lasts to sunrise), and a grid outage report.
+- **Inverter**: temperatures, grid voltage and frequency (sags and swells), the System Mode time slots, and a history of settings changes. Read-only.
+- **Discord alerts**: grid lost and restored (with an outage summary), low SoC, faults, comms lost, low backup runtime during an outage, an evening "backup short tonight" check, a daily summary, and notices after a restart.
+
 ## Prerequisites
 - Rust (rustup), Node 22 (via fnm), `build-essential`, `pkg-config`, `libudev-dev`, `dkms`.
 
@@ -93,3 +117,14 @@ Reads the inverter once and prints values; compare with the inverter screen (che
 
 ## Uninstall
 `sudo make uninstall` removes the binary, unit and udev rule, but keeps `/etc/sunsynk-monitor` and `/var/lib/sunsynk-monitor`.
+
+## Licence
+MIT, see [LICENSE](LICENSE). Exception: the patched kernel driver in [deploy/uport1150-rs485/](deploy/uport1150-rs485/) is GPL-2.0-or-later, like the Linux driver it is based on (see its [COPYING](deploy/uport1150-rs485/COPYING)).
+
+## Disclaimer
+- **Not affiliated.** This is an independent hobby project. It is not made, endorsed or supported by Sunsynk, Deye, Moxa or Discord. Product names are trademarks of their owners and are used only to say what this works with.
+- **No warranty.** It is provided "as is", without warranty of any kind (see [LICENSE](LICENSE)). You use it at your own risk.
+- **Read-only.** The monitor only reads the inverter's registers; it never writes settings. Changes to the inverter are yours to make on its screen or app.
+- **Electrical safety.** Wiring to the inverter's RS-485 port is low voltage, but the inverter and battery are not. Follow the manufacturer's manual, and use a qualified installer for anything beyond plugging into the communication port. Connecting the wrong pins can damage equipment and may affect your warranty.
+- **Estimates, not guarantees.** Runtime, night planner, sizing, cost and outage figures are estimates from 30 s averages and whole-percent SoC. Don't rely on them, or on the alerts, for anything safety-critical such as medical equipment. Alerts depend on the monitor, the network and Discord all working.
+- **Your data stays local.** Readings are stored in a local SQLite database. Nothing is sent anywhere except the Discord messages you configure.

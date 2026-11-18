@@ -6,7 +6,7 @@ It has no ioctl, module parameter or sysfs attribute to change that. Only the 11
 are forced into RS-485 2-wire. We ship a one-line patched copy of the driver in
 `deploy/uport1150-rs485/` that treats the 1150 like the 1130 (mode byte 0x01, Moxa's "RS-485 2W").
 The driver sets this mode every time a port is opened, so no udev `RUN+=` or `ExecStartPre=` is needed.
-The patch is untested on hardware (medium-high confidence). Research: `.superpowers/sdd/2026-11-13-sunsynk-monitor/task-4-research.md`.
+The patch is in use on the author's UPort 1150 with a Sunsynk 5 kW inverter.
 
 ## Driver (DKMS)
 Full steps are in [`deploy/uport1150-rs485/README.md`](../deploy/uport1150-rs485/README.md). Summary:

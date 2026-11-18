@@ -3,7 +3,9 @@
 Mainline `ti_usb_3410_5052` puts the UPort 1150 (USB 110a:1150) in RS-232 only.
 This package is the in-tree driver with one added `case` so the 1150 is treated like the
 1130/1131: `bUartMode = 0x01` (`TI_UART_485_RECEIVER_DISABLED`, Moxa's "RS-485 2W").
-Untested on hardware. See `../../.superpowers/sdd/2026-11-13-sunsynk-monitor/task-4-research.md`.
+Working on the author's UPort 1150 with a Sunsynk 5 kW inverter.
+
+Licence: GPL-2.0-or-later (see `COPYING`), like the kernel driver it is a copy of. The MIT licence of the rest of the repository does not apply here.
 
 ## Source provenance
 - Ubuntu kernel git, tag `Ubuntu-7.0.0-43.43` (matches `uname -r` = 7.0.0-43-generic), file `drivers/usb/serial/ti_usb_3410_5052.c`:
@@ -20,7 +22,7 @@ The 1150 has the same firmware loader and the same mode byte as the 1130. Conseq
 ## Install
 ```
 sudo apt install dkms
-sudo cp -r /home/dale/Dev/SunsynkMonitor/deploy/uport1150-rs485 /usr/src/uport1150-rs485-1.0
+sudo cp -r deploy/uport1150-rs485 /usr/src/uport1150-rs485-1.0   # from the repo root
 sudo dkms add     -m uport1150-rs485 -v 1.0
 sudo dkms build   -m uport1150-rs485 -v 1.0
 sudo dkms install -m uport1150-rs485 -v 1.0
