@@ -11,15 +11,23 @@ Created by [abramsdg79](https://github.com/abramsdg79) · [MIT licence](LICENSE)
 <table>
   <tr>
     <td width="50%"><img src="docs/screenshots/battery.png" alt="Battery tab: backup runtime, runtime by load, night battery planner and grid outage report"></td>
-    <td width="50%"><img src="docs/screenshots/inverter.png" alt="Inverter tab: health, grid quality, system mode time slots and settings history"></td>
+    <td width="50%"><img src="docs/screenshots/inverter.png" alt="Inverter tab: your system, health, grid quality, system mode time slots and settings history"></td>
   </tr>
   <tr>
     <td align="center"><b>Battery</b>: runtime, night planner, outages</td>
-    <td align="center"><b>Inverter</b>: health, system mode, settings history</td>
+    <td align="center"><b>Inverter</b>: your system, health, system mode</td>
+  </tr>
+  <tr>
+    <td width="50%"><img src="docs/screenshots/energy.png" alt="Energy tab: daily balance, is the system big enough, cost, solar strings and when the home uses power"></td>
+    <td width="50%"><img src="docs/screenshots/settings.png" alt="Settings tab: system details, Discord, alerts and tariff"></td>
+  </tr>
+  <tr>
+    <td align="center"><b>Energy</b>: daily balance, sizing, cost, solar strings</td>
+    <td align="center"><b>Settings</b>: system, Discord, alerts, tariff</td>
   </tr>
 </table>
 
-More: [Energy tab](docs/screenshots/energy.png) (daily balance, sizing, cost, solar strings, load heatmap).
+The dashboard also installs as an app on Android and iPhone (see [Install on a phone](#install-on-a-phone)).
 
 ## Features
 - **Live**: power flow, today's totals, backup runtime at the current draw and at a typical night, timeline and event log.
