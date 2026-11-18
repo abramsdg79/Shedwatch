@@ -428,8 +428,10 @@ impl Config {
             cfg.poll.interval_ms
         );
         anyhow::ensure!(
-            cfg.poll.store_every_s >= 1,
-            "invalid config: poll.store_every_s must be >= 1 (got {})",
+            i64::from(cfg.poll.store_every_s) == crate::energy::SLOT_S,
+            "invalid config: poll.store_every_s must be {} (the energy figures assume {} s samples; got {})",
+            crate::energy::SLOT_S,
+            crate::energy::SLOT_S,
             cfg.poll.store_every_s
         );
         validate_alerts(&cfg.alerts)?;
@@ -574,10 +576,13 @@ panel_w = 550
     }
 
     #[test]
-    fn rejects_zero_store_every() {
-        let e = format!("{:#}", load_str("[poll]\nstore_every_s = 0").unwrap_err());
-        assert!(e.contains("poll.store_every_s"), "{e}");
-        assert!(load_str("[poll]\nstore_every_s = 1").is_ok());
+    fn store_every_must_be_30() {
+        // The energy analysis, outage summary and restore time assume 30 s samples.
+        for bad in [0, 1, 60] {
+            let e = format!("{:#}", load_str(&format!("[poll]\nstore_every_s = {bad}")).unwrap_err());
+            assert!(e.contains("poll.store_every_s") && e.contains("30"), "{e}");
+        }
+        assert!(load_str("[poll]\nstore_every_s = 30").is_ok());
     }
 
     #[test]

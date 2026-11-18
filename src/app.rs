@@ -254,18 +254,25 @@ async fn handle_tick(engine: &mut AlertEngine, t: &Tick, held: &mut Held, store:
 }
 
 /// Summarises a held `grid_restored`, then stores and sends it.
-async fn release(mut e: Event, store: &Store, discord: &DiscordHandle) {
+async fn release(e: Event, store: &Store, discord: &DiscordHandle) {
+    release_with(e, store, discord, summarise_restored).await;
+}
+
+async fn release_with(e: Event, store: &Store, discord: &DiscordHandle, summarise: fn(&Store, &mut Event)) {
     let st = store.clone();
-    e = match tokio::task::spawn_blocking(move || {
-        summarise_restored(&st, &mut e);
+    let plain = e.clone();
+    let mut e = e;
+    let e = match tokio::task::spawn_blocking(move || {
+        summarise(&st, &mut e);
         e
     })
     .await
     {
         Ok(e) => e,
         Err(err) => {
-            tracing::error!("outage summary task failed: {err}");
-            return;
+            // Still tell people the grid is back, just without the summary.
+            tracing::error!("outage summary failed; sending the restore without it: {err}");
+            plain
         }
     };
     emit(store, discord, e).await;
@@ -634,6 +641,17 @@ mod tests {
             message: "m".into(),
             data: serde_json::json!({ "outage_s": (end_ms - start_ms) / 1000, "start_ms": start_ms, "end_ms": end_ms }),
         }
+    }
+
+    #[tokio::test]
+    async fn restore_is_sent_even_if_the_summary_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("t.db")).unwrap();
+        let discord = DiscordNotifier::spawn(None);
+        release_with(restored(1_000, 2_000), &store, &discord, |_, _| panic!("summary bug")).await;
+        let evs = store.events(0, i64::MAX).unwrap();
+        assert_eq!(evs.len(), 1, "the plain restore is still stored and sent");
+        assert_eq!(evs[0].kind, EventKind::GridRestored);
     }
 
     #[test]

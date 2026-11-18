@@ -31,8 +31,9 @@ pub struct OutageSummary {
 const MIX_MIN_SHARE: f64 = 0.02;
 /// Solar surplus above this (kWh) is mentioned.
 const SURPLUS_MIN_KWH: f64 = 0.05;
-/// Coverage under this adds a partial-data note.
-const MIN_COVERAGE: f64 = 0.8;
+/// Coverage under this adds a partial-data note: the kWh only count the
+/// readings there are, so even a few missing ones are worth saying.
+const MIN_COVERAGE: f64 = 0.95;
 
 fn kwh(w: f64) -> f64 {
     w * SLOT_S as f64 / 3_600_000.0
@@ -274,6 +275,19 @@ mod tests {
         assert_eq!(o.coverage, 0.5);
         let t = summary_text(&o, START_MS, end_ms);
         assert_eq!(t.lines().last(), Some("(partial data: 50% of readings)"), "{t}");
+    }
+
+    #[test]
+    fn a_few_missing_readings_are_noted() {
+        // 9 of 10 slots: the kWh only count those, so say so.
+        let (v, _) = outage(&[(1000.0, 0.0); 9]);
+        let end_ms = (START_S + 300) * 1000;
+        let t = summary_text(&summarise(&v, START_MS, end_ms).unwrap(), START_MS, end_ms);
+        assert_eq!(t.lines().last(), Some("(partial data: 90% of readings)"), "{t}");
+        // A complete outage has no note.
+        let (v, end_ms) = outage(&[(1000.0, 0.0); 10]);
+        let t = summary_text(&summarise(&v, START_MS, end_ms).unwrap(), START_MS, end_ms);
+        assert!(!t.contains("partial"), "{t}");
     }
 
     #[test]

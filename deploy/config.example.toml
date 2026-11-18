@@ -6,7 +6,7 @@ timeout_ms = 500
 
 [poll]
 interval_ms = 1000
-store_every_s = 30
+store_every_s = 30     # stored sample length (s); must be 30, the energy figures assume it
 
 [storage]
 path = "/var/lib/shedwatch/shedwatch.db"
