@@ -574,10 +574,10 @@ fn asset_response(path: &str) -> Option<Response> {
 
 async fn static_file(uri: Uri) -> Response {
     let path = uri.path().trim_start_matches('/');
-    if !path.is_empty() {
-        if let Some(r) = asset_response(path) {
-            return r;
-        }
+    if !path.is_empty()
+        && let Some(r) = asset_response(path)
+    {
+        return r;
     }
     asset_response("index.html").unwrap_or_else(|| Html(PLACEHOLDER).into_response())
 }

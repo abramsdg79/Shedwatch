@@ -144,10 +144,10 @@ async fn aggregator_task(
         };
         match tick {
             Ok(t) => {
-                if let Some(reading) = t.reading {
-                    if let Some(s) = agg.push(&reading) {
-                        store_sample(&store, s).await;
-                    }
+                if let Some(reading) = t.reading
+                    && let Some(s) = agg.push(&reading)
+                {
+                    store_sample(&store, s).await;
                 }
             }
             Err(broadcast::error::RecvError::Lagged(n)) => {
@@ -554,6 +554,25 @@ async fn run_app(mut app: RunningApp, shutdown: impl Future<Output = ()>) -> any
     outcome
 }
 
+/// Resolves on Ctrl-C or SIGTERM.
+pub async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let term = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut s) => {
+                s.recv().await;
+            }
+            Err(_) => std::future::pending::<()>().await,
+        }
+    };
+    #[cfg(not(unix))]
+    let term = std::future::pending::<()>();
+    tokio::select! { _ = ctrl_c => {}, _ = term => {} }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -769,23 +788,4 @@ mod tests {
         let app = start(sim_cfg(dir.path())).await.unwrap();
         run_app(app, std::future::ready(())).await.unwrap();
     }
-}
-
-/// Resolves on Ctrl-C or SIGTERM.
-pub async fn shutdown_signal() {
-    let ctrl_c = async {
-        let _ = tokio::signal::ctrl_c().await;
-    };
-    #[cfg(unix)]
-    let term = async {
-        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-            Ok(mut s) => {
-                s.recv().await;
-            }
-            Err(_) => std::future::pending::<()>().await,
-        }
-    };
-    #[cfg(not(unix))]
-    let term = std::future::pending::<()>();
-    tokio::select! { _ = ctrl_c => {}, _ = term => {} }
 }

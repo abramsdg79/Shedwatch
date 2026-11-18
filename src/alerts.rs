@@ -240,11 +240,11 @@ impl AlertEngine {
             Some(r) => {
                 // A gap longer than the debounce window breaks "consecutive":
                 // pending changes must be re-observed from scratch.
-                if let Some(prev) = self.last_good_ms {
-                    if ts - prev > self.cfg.grid_debounce_s as i64 * 1000 {
-                        self.grid_pending = None;
-                        self.fault_pending = None;
-                    }
+                if let Some(prev) = self.last_good_ms
+                    && ts - prev > self.cfg.grid_debounce_s as i64 * 1000
+                {
+                    self.grid_pending = None;
+                    self.fault_pending = None;
                 }
                 self.last_good_ms = Some(ts);
                 self.check_comms_restored(ts, &mut events);
@@ -708,8 +708,7 @@ mod tests {
 
     #[test]
     fn soc_recovery_can_be_disabled() {
-        let mut cfg = AlertsConfig::default();
-        cfg.soc_notify_recovery = false;
+        let cfg = AlertsConfig { soc_notify_recovery: false, ..AlertsConfig::default() };
         let mut e = AlertEngine::new(cfg);
         e.on_tick(&tick(0, true, 60, 0));
         assert_eq!(e.on_tick(&tick(1, true, 50, 0)).len(), 1);
@@ -779,8 +778,7 @@ mod tests {
 
     #[test]
     fn faults_disabled() {
-        let mut cfg = AlertsConfig::default();
-        cfg.faults = false;
+        let cfg = AlertsConfig { faults: false, ..AlertsConfig::default() };
         let mut e = AlertEngine::new(cfg);
         feed(&mut e, 0..2, true, 80, 0);
         assert!(feed(&mut e, 2..20, true, 80, 1).is_empty());
@@ -856,10 +854,7 @@ mod tests {
     }
 
     fn cfg_soc(thresholds: Vec<u8>, h: u8) -> AlertEngine {
-        let mut cfg = AlertsConfig::default();
-        cfg.soc_thresholds = thresholds;
-        cfg.soc_hysteresis = h;
-        AlertEngine::new(cfg)
+        AlertEngine::new(AlertsConfig { soc_thresholds: thresholds, soc_hysteresis: h, ..AlertsConfig::default() })
     }
 
     #[test]

@@ -105,11 +105,11 @@ impl DiscordHandle {
         let Self { tx, worker } = self;
         drop(tx);
         let handle = worker.and_then(|w| w.lock().ok().and_then(|mut g| g.take()));
-        if let Some(mut h) = handle {
-            if tokio::time::timeout(timeout, &mut h).await.is_err() {
-                h.abort();
-                tracing::warn!("discord: queued notifications not sent within {timeout:?}; giving up");
-            }
+        if let Some(mut h) = handle
+            && tokio::time::timeout(timeout, &mut h).await.is_err()
+        {
+            h.abort();
+            tracing::warn!("discord: queued notifications not sent within {timeout:?}; giving up");
         }
     }
 
