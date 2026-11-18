@@ -15,7 +15,8 @@ use crate::alerts::{AlertEngine, BatteryParams, battery_params};
 use crate::clock::now_ms;
 use crate::config::{Config, SystemConfig};
 use crate::discord::{DiscordHandle, DiscordNotifier};
-use crate::event::EventKind;
+use crate::event::{Event, EventKind};
+use tokio::time::Instant;
 use crate::poller::{Hub, SettingsSnapshot, Tick, run_poller};
 use crate::source::Source;
 use crate::store::Store;
@@ -188,12 +189,20 @@ async fn alert_task(
     discord: DiscordHandle,
 ) {
     engine.set_battery(battery.current());
+    let mut held = Held::default();
     // A closed watch channel would make `changed()` return at once forever.
     let (mut settings_open, mut est_open) = (true, true);
     loop {
+        let next_due = held.next_due();
         let tick = tokio::select! {
             r = rx.recv() => r,
             _ = stop.changed() => break,
+            _ = tokio::time::sleep_until(next_due.unwrap_or_else(Instant::now)), if next_due.is_some() => {
+                for e in held.take_due(Instant::now()) {
+                    release(e, &store, &discord).await;
+                }
+                continue;
+            }
             r = battery.settings.changed(), if settings_open => {
                 match r {
                     Ok(()) => engine.set_battery(battery.current()),
@@ -210,7 +219,7 @@ async fn alert_task(
             }
         };
         match tick {
-            Ok(t) => handle_tick(&mut engine, &t, &store, &discord).await,
+            Ok(t) => handle_tick(&mut engine, &t, &mut held, &store, &discord).await,
             Err(broadcast::error::RecvError::Lagged(n)) => {
                 tracing::warn!("alerts lagged; skipped {n} ticks");
             }
@@ -218,21 +227,94 @@ async fn alert_task(
         }
     }
     while let Ok(t) = rx.try_recv() {
-        handle_tick(&mut engine, &t, &store, &discord).await;
+        handle_tick(&mut engine, &t, &mut held, &store, &discord).await;
+    }
+    // Stopping: send held restores now, with whatever samples are stored.
+    for e in held.take_all() {
+        release(e, &store, &discord).await;
     }
     discord.close(DISCORD_FLUSH).await;
 }
 
-async fn handle_tick(engine: &mut AlertEngine, t: &Tick, store: &Store, discord: &DiscordHandle) {
+async fn handle_tick(engine: &mut AlertEngine, t: &Tick, held: &mut Held, store: &Store, discord: &DiscordHandle) {
     for event in engine.on_tick(t) {
-        let st = store.clone();
-        let ev = event.clone();
-        match tokio::task::spawn_blocking(move || st.insert_event(&ev)).await {
-            Ok(Ok(_)) => {}
-            Ok(Err(e)) => tracing::error!("store: insert event failed: {e:#}"),
-            Err(e) => tracing::error!("store: insert event task failed: {e}"),
+        if event.kind == EventKind::GridRestored {
+            held.push(Instant::now() + RESTORE_HOLD, event);
+        } else {
+            emit(store, discord, event).await;
         }
-        discord.notify(event);
+    }
+}
+
+/// Summarises a held `grid_restored`, then stores and sends it.
+async fn release(mut e: Event, store: &Store, discord: &DiscordHandle) {
+    let st = store.clone();
+    e = match tokio::task::spawn_blocking(move || {
+        summarise_restored(&st, &mut e);
+        e
+    })
+    .await
+    {
+        Ok(e) => e,
+        Err(err) => {
+            tracing::error!("outage summary task failed: {err}");
+            return;
+        }
+    };
+    emit(store, discord, e).await;
+}
+
+/// Stores an event and queues it for Discord.
+async fn emit(store: &Store, discord: &DiscordHandle, event: Event) {
+    let st = store.clone();
+    let ev = event.clone();
+    match tokio::task::spawn_blocking(move || st.insert_event(&ev)).await {
+        Ok(Ok(_)) => {}
+        Ok(Err(e)) => tracing::error!("store: insert event failed: {e:#}"),
+        Err(e) => tracing::error!("store: insert event task failed: {e}"),
+    }
+    discord.notify(event);
+}
+
+/// A `grid_restored` is held this long before it is summarised, stored and
+/// sent, so the aggregator has stored the outage's last samples.
+const RESTORE_HOLD: Duration = Duration::from_secs(60);
+
+/// Events waiting for their due time.
+#[derive(Default)]
+struct Held {
+    items: Vec<(Instant, Event)>,
+}
+
+impl Held {
+    fn push(&mut self, due: Instant, e: Event) {
+        self.items.push((due, e));
+    }
+
+    fn next_due(&self) -> Option<Instant> {
+        self.items.iter().map(|(t, _)| *t).min()
+    }
+
+    fn take_due(&mut self, now: Instant) -> Vec<Event> {
+        let (due, rest) = std::mem::take(&mut self.items).into_iter().partition(|(t, _)| *t <= now);
+        self.items = rest;
+        due.into_iter().map(|(_, e)| e).collect::<Vec<_>>()
+    }
+
+    fn take_all(&mut self) -> Vec<Event> {
+        std::mem::take(&mut self.items).into_iter().map(|(_, e)| e).collect()
+    }
+}
+
+/// Adds the outage summary from the stored samples to a `grid_restored`.
+fn summarise_restored(store: &Store, e: &mut Event) {
+    let (Some(start_ms), Some(end_ms)) = (e.data["start_ms"].as_i64(), e.data["end_ms"].as_i64()) else {
+        return;
+    };
+    let (start_s, end_s) = (start_ms.div_euclid(1000), end_ms.div_euclid(1000));
+    match store.history(start_s - 60, end_s + 30, usize::MAX) {
+        Ok(samples) => crate::outage_summary::enrich_restored(e, &samples),
+        Err(e) => tracing::warn!("store: could not read outage samples: {e:#}"),
     }
 }
 
@@ -397,6 +479,62 @@ mod tests {
         assert_eq!(open_outage_state(&store), (Some(10_000), false));
         store.insert_event(&ev(20_000, EventKind::RuntimeLow)).unwrap();
         assert_eq!(open_outage_state(&store), (Some(10_000), true));
+    }
+
+    fn restored(start_ms: i64, end_ms: i64) -> Event {
+        Event {
+            id: None,
+            ts_ms: end_ms + 5000,
+            kind: EventKind::GridRestored,
+            message: "m".into(),
+            data: serde_json::json!({ "outage_s": (end_ms - start_ms) / 1000, "start_ms": start_ms, "end_ms": end_ms }),
+        }
+    }
+
+    #[test]
+    fn held_releases_in_due_order_and_take_all_drains() {
+        let now = Instant::now();
+        let mut h = Held::default();
+        assert_eq!(h.next_due(), None);
+        h.push(now + Duration::from_secs(60), restored(1, 2));
+        h.push(now + Duration::from_secs(30), restored(3, 4));
+        assert_eq!(h.next_due(), Some(now + Duration::from_secs(30)));
+        assert!(h.take_due(now).is_empty());
+        let due = h.take_due(now + Duration::from_secs(30));
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].data["start_ms"], 3);
+        assert_eq!(h.next_due(), Some(now + Duration::from_secs(60)));
+        assert_eq!(h.take_all().len(), 1);
+        assert_eq!(h.next_due(), None);
+    }
+
+    #[test]
+    fn summarise_restored_fills_text_from_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("t.db")).unwrap();
+        let start_s = 1_000_000_020;
+        let (start_ms, end_ms) = (start_s * 1000, (start_s + 90) * 1000);
+        let mut e = restored(start_ms, end_ms);
+        let before = e.clone();
+        summarise_restored(&store, &mut e);
+        assert_eq!(e, before, "no samples: unchanged");
+
+        // One reading per 30 s window: up, three down, up.
+        let mut agg = Aggregator::new(30);
+        for (i, grid) in [true, false, false, false, true, true].into_iter().enumerate() {
+            let ts_ms = (start_s - 10 + 30 * i as i64) * 1000;
+            let mut r = crate::source::sim::SimSource::reading_at(0.0, ts_ms);
+            r.grid_connected = grid;
+            r.load_power_w = 800;
+            r.battery_soc = 70 - i as u8;
+            if let Some(s) = agg.push(&r) {
+                store.insert_sample(&s).unwrap();
+            }
+        }
+        summarise_restored(&store, &mut e);
+        assert_eq!(e.data["soc_start"], 70);
+        assert_eq!(e.data["soc_end"], 67);
+        assert!(e.data["text"].as_str().unwrap().contains("🏠 Home avg 800 W"), "{}", e.data["text"]);
     }
 
     fn sim_cfg(dir: &std::path::Path) -> Config {
