@@ -55,7 +55,7 @@ fn description_for(e: &Event) -> Option<String> {
             let load = d["load_w"].as_f64()?;
             Some(format!("Battery {soc}% · home {}", format_power(load)))
         }
-        EventKind::RuntimeLow | EventKind::BackupShort | EventKind::DailySummary => {
+        EventKind::GridRestored | EventKind::RuntimeLow | EventKind::BackupShort | EventKind::DailySummary => {
             d["text"].as_str().map(String::from)
         }
         _ => None,
@@ -250,6 +250,7 @@ mod tests {
             (EventKind::RuntimeLow, 0xE74C3Cu32),
             (EventKind::BackupShort, 0xF39C12),
             (EventKind::DailySummary, 0x3498DB),
+            (EventKind::GridRestored, 0x2ECC71),
         ] {
             let v = embed_for(&ev_data(k, "t", json!({"text": "hello"})));
             assert_eq!(v["embeds"][0]["color"], c, "{k:?}");
