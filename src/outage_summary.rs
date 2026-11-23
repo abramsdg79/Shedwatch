@@ -23,7 +23,7 @@ pub struct OutageSummary {
     pub solar_kwh: f64,
     /// Solar made beyond the home's use (went to the battery).
     pub surplus_kwh: f64,
-    /// Share of the outage's 30 s slots with a disconnected sample (0..1).
+    /// Share of the outage's 30 s windows with a stored sample (0..1).
     pub coverage: f64,
 }
 
@@ -31,8 +31,8 @@ pub struct OutageSummary {
 const MIX_MIN_SHARE: f64 = 0.02;
 /// Solar surplus above this (kWh) is mentioned.
 const SURPLUS_MIN_KWH: f64 = 0.05;
-/// Coverage under this adds a partial-data note: the kWh only count the
-/// readings there are, so even a few missing ones are worth saying.
+/// Coverage under this adds a partial-data note: samples are missing (the
+/// monitor was down), and the kWh only count the readings there are.
 const MIN_COVERAGE: f64 = 0.95;
 
 fn kwh(w: f64) -> f64 {
@@ -59,7 +59,6 @@ pub fn summarise(samples: &[Sample], start_ms: i64, end_ms: i64) -> Option<Outag
         surplus += kwh((pv - load).max(0.0));
     }
     let load_kwh: f64 = loads.iter().map(|&w| kwh(w)).sum();
-    let slots = ((end_s - start_s) as f64 / SLOT_S as f64).ceil().max(1.0);
     Some(OutageSummary {
         soc_start,
         soc_end: last.soc,
@@ -70,8 +69,21 @@ pub fn summarise(samples: &[Sample], start_ms: i64, end_ms: i64) -> Option<Outag
         battery_kwh: (load_kwh - solar).max(0.0),
         solar_kwh: solar,
         surplus_kwh: surplus,
-        coverage: (down.len() as f64 / slots).min(1.0),
+        coverage: coverage(samples, start_s, end_s),
     })
+}
+
+/// Share of the 30 s windows during `start_s..end_s` with a stored sample of
+/// any grid state, so it only drops for real gaps (the monitor down or
+/// restarting). Windows end on multiples of `SLOT_S`; the one holding the
+/// restore ends after `end_s` and may not be stored yet, so it counts only
+/// when it is there.
+fn coverage(samples: &[Sample], start_s: i64, end_s: i64) -> f64 {
+    let in_range = |lo: i64, hi: i64| samples.iter().filter(|s| s.ts > lo && s.ts <= hi).count();
+    let tail = in_range(end_s, end_s + SLOT_S).min(1);
+    let expected = (end_s.div_euclid(SLOT_S) - start_s.div_euclid(SLOT_S)) as usize + tail;
+    let present = in_range(start_s, end_s) + tail;
+    if expected == 0 { 1.0 } else { (present as f64 / expected as f64).min(1.0) }
 }
 
 fn local(ts_ms: i64) -> Option<chrono::DateTime<Local>> {
@@ -267,26 +279,53 @@ mod tests {
         assert!(line(&t, "☀️").is_none(), "{t}");
     }
 
+    /// A window boundary (`START_S` itself is 10 s past one).
+    const B: i64 = START_S + 20;
+
     #[test]
-    fn gap_marks_partial() {
-        let (v, _) = outage(&[(1000.0, 0.0); 5]);
-        let end_ms = (START_S + 300) * 1000;
-        let o = summarise(&v, START_MS, end_ms).unwrap();
-        assert_eq!(o.coverage, 0.5);
-        let t = summary_text(&o, START_MS, end_ms);
-        assert_eq!(t.lines().last(), Some("(partial data: 50% of readings)"), "{t}");
+    fn short_outage_is_not_partial() {
+        // Out B+5 → B+75: down samples at B+30 and B+60, and the window
+        // holding the restore (B+90) already reads connected.
+        let v = vec![
+            s(B, true, 900.0, 0.0, 99),
+            s(B + 30, false, 960.0, 0.0, 99),
+            s(B + 60, false, 970.0, 0.0, 99),
+            s(B + 90, true, 900.0, 0.0, 99),
+        ];
+        let (start_ms, end_ms) = ((B + 5) * 1000, (B + 75) * 1000);
+        let o = summarise(&v, start_ms, end_ms).unwrap();
+        assert_eq!(o.coverage, 1.0);
+        assert!(!summary_text(&o, start_ms, end_ms).contains("partial"));
+        // Released before the restore's window is stored: still complete.
+        let o = summarise(&v[..3], start_ms, end_ms).unwrap();
+        assert_eq!(o.coverage, 1.0);
     }
 
     #[test]
-    fn a_few_missing_readings_are_noted() {
-        // 9 of 10 slots: the kWh only count those, so say so.
-        let (v, _) = outage(&[(1000.0, 0.0); 9]);
-        let end_ms = (START_S + 300) * 1000;
-        let t = summary_text(&summarise(&v, START_MS, end_ms).unwrap(), START_MS, end_ms);
-        assert_eq!(t.lines().last(), Some("(partial data: 90% of readings)"), "{t}");
-        // A complete outage has no note.
-        let (v, end_ms) = outage(&[(1000.0, 0.0); 10]);
-        let t = summary_text(&summarise(&v, START_MS, end_ms).unwrap(), START_MS, end_ms);
+    fn monitor_gap_marks_partial() {
+        // Out B+5 → B+305 but the monitor stored nothing from B+60 to the restore.
+        let v = vec![
+            s(B, true, 900.0, 0.0, 99),
+            s(B + 30, false, 1000.0, 0.0, 99),
+            s(B + 60, false, 1000.0, 0.0, 98),
+            s(B + 330, true, 900.0, 0.0, 90),
+        ];
+        let (start_ms, end_ms) = ((B + 5) * 1000, (B + 305) * 1000);
+        let o = summarise(&v, start_ms, end_ms).unwrap();
+        // Windows B+30..=B+300 (10) plus the restore's: 3 of 11 stored.
+        assert!((o.coverage - 3.0 / 11.0).abs() < 1e-9, "{}", o.coverage);
+        let t = summary_text(&o, start_ms, end_ms);
+        assert_eq!(t.lines().last(), Some("(partial data: 27% of readings)"), "{t}");
+    }
+
+    #[test]
+    fn one_missing_window_in_a_long_outage_is_not_noted() {
+        // 1 of 60 windows missing (98%) stays under the note's threshold.
+        let mut v = vec![s(B, true, 900.0, 0.0, 99)];
+        v.extend((1..=60).filter(|&i| i != 30).map(|i| s(B + 30 * i, false, 1000.0, 0.0, 90)));
+        v.push(s(B + 30 * 61, true, 900.0, 0.0, 80));
+        let (start_ms, end_ms) = ((B + 5) * 1000, (B + 30 * 60 + 5) * 1000);
+        let t = summary_text(&summarise(&v, start_ms, end_ms).unwrap(), start_ms, end_ms);
         assert!(!t.contains("partial"), "{t}");
     }
 
