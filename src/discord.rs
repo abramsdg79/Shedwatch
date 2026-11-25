@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::time::Duration;
 
 use chrono::DateTime;
@@ -128,20 +129,32 @@ impl DiscordHandle {
 
 pub struct DiscordNotifier;
 
-/// Retry policy for one event: exponential backoff from `initial`, each wait
-/// capped at `cap`, until `budget` total time has been spent.
+/// When Discord can't be reached, alerts wait in a backlog and are retried
+/// with backoff: from `initial`, doubling, each wait capped at `cap` for the
+/// first `slow_after` of a failure streak, then every `slow_interval`. An
+/// alert still unsent after `max_age` is dropped; the backlog holds at most
+/// `max_backlog` alerts (the oldest is dropped first). Alerts sent more than
+/// `late_after` after they were queued get a "sent late" footer.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct RetryPolicy {
     pub initial: Duration,
     pub cap: Duration,
-    pub budget: Duration,
+    pub slow_after: Duration,
+    pub slow_interval: Duration,
+    pub max_age: Duration,
+    pub max_backlog: usize,
+    pub late_after: Duration,
 }
 
 impl RetryPolicy {
     const PRODUCTION: RetryPolicy = RetryPolicy {
         initial: Duration::from_secs(2),
         cap: MAX_RETRY_AFTER,
-        budget: Duration::from_secs(600),
+        slow_after: Duration::from_secs(600),
+        slow_interval: Duration::from_secs(300),
+        max_age: Duration::from_secs(12 * 3600),
+        max_backlog: 200,
+        late_after: Duration::from_secs(120),
     };
 
     fn backoff(&self, attempt: u32) -> Duration {
@@ -149,6 +162,16 @@ impl RetryPolicy {
             .checked_mul(1u32.checked_shl(attempt).unwrap_or(u32::MAX))
             .unwrap_or(self.cap)
             .min(self.cap)
+    }
+
+    /// Wait before the next try, given how many tries in a row have failed
+    /// and how long ago the streak began.
+    fn wait_after(&self, failures: u32, failing_for: Duration) -> Duration {
+        if failing_for >= self.slow_after {
+            self.slow_interval
+        } else {
+            self.backoff(failures.saturating_sub(1))
+        }
     }
 }
 
@@ -195,16 +218,12 @@ impl DiscordNotifier {
         let Some(url) = webhook_url else {
             return DiscordHandle { tx: None, worker: None };
         };
-        let (tx, mut rx) = mpsc::channel::<Event>(100);
+        let (tx, rx) = mpsc::channel::<Event>(100);
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(10))
             .build()
             .expect("reqwest client");
-        let worker = tokio::spawn(async move {
-            while let Some(e) = rx.recv().await {
-                send_with_retry(&client, &url, &embed_for(&e), policy).await;
-            }
-        });
+        let worker = tokio::spawn(run_worker(client, url, rx, policy));
         DiscordHandle {
             tx: Some(tx),
             worker: Some(std::sync::Arc::new(std::sync::Mutex::new(Some(worker)))),
@@ -212,43 +231,121 @@ impl DiscordNotifier {
     }
 }
 
-async fn send_with_retry(client: &reqwest::Client, url: &str, body: &Value, policy: RetryPolicy) {
-    let started = tokio::time::Instant::now();
-    let mut attempt: u32 = 0;
+struct Queued {
+    event: Event,
+    queued_at: tokio::time::Instant,
+}
+
+enum Outcome {
+    Sent,
+    Rejected,
+    /// Try again later; Discord may say how long to wait.
+    Retry(Option<Duration>),
+}
+
+fn push_capped(backlog: &mut VecDeque<Queued>, e: Event, policy: &RetryPolicy) {
+    if backlog.len() >= policy.max_backlog {
+        backlog.pop_front();
+        tracing::warn!("discord backlog full; dropped the oldest unsent notification");
+    }
+    backlog.push_back(Queued { event: e, queued_at: tokio::time::Instant::now() });
+}
+
+/// Body for one queued alert, with a footer when it is going out late.
+fn body_for(q: &Queued, policy: &RetryPolicy) -> Value {
+    let mut body = embed_for(&q.event);
+    if q.queued_at.elapsed() >= policy.late_after {
+        body["embeds"][0]["footer"] = json!({"text": "Sent late: Discord could not be reached at the time"});
+    }
+    body
+}
+
+/// Sends queued alerts in order. While the oldest one can't be sent, newer
+/// ones wait behind it so the channel stays in time order.
+async fn run_worker(client: reqwest::Client, url: String, mut rx: mpsc::Receiver<Event>, policy: RetryPolicy) {
+    let mut backlog: VecDeque<Queued> = VecDeque::new();
+    let mut closed = false;
+    let mut failures: u32 = 0;
+    let mut failing_since: Option<tokio::time::Instant> = None;
     loop {
-        let mut wait = policy.backoff(attempt);
-        attempt += 1;
-        match client.post(url).json(body).send().await {
-            Ok(resp) if resp.status().is_success() => return,
-            Ok(resp) if resp.status().as_u16() == 429 => {
-                let retry_after = resp
-                    .json::<Value>()
-                    .await
-                    .ok()
-                    .and_then(|v| v["retry_after"].as_f64())
-                    .filter(|s| s.is_finite() && *s >= 0.0);
-                if let Some(s) = retry_after {
-                    wait = Duration::try_from_secs_f64(s).unwrap_or(policy.cap).min(policy.cap);
-                }
-                tracing::warn!(attempt, "discord webhook rate limited");
-            }
-            Ok(resp) if resp.status().is_client_error() => {
-                tracing::error!(status = %resp.status(), "discord webhook rejected the notification; not retrying");
+        if backlog.is_empty() {
+            if closed {
                 return;
             }
-            Ok(resp) => {
-                tracing::warn!(attempt, status = %resp.status(), "discord webhook failed");
-            }
-            Err(err) => {
-                // Strip the URL: it contains the webhook secret.
-                tracing::warn!(attempt, error = %err.without_url(), "discord webhook request error");
+            match rx.recv().await {
+                Some(e) => push_capped(&mut backlog, e, &policy),
+                None => return,
             }
         }
-        if started.elapsed() + wait > policy.budget {
-            tracing::error!(attempt, "discord webhook: giving up, retry budget {:?} spent", policy.budget);
-            return;
+        while let Ok(e) = rx.try_recv() {
+            push_capped(&mut backlog, e, &policy);
         }
-        tokio::time::sleep(wait).await;
+        while backlog.front().is_some_and(|q| q.queued_at.elapsed() > policy.max_age) {
+            backlog.pop_front();
+            tracing::error!("discord: dropped a notification unsent after {:?}", policy.max_age);
+        }
+        let Some(head) = backlog.front() else { continue };
+        let body = body_for(head, &policy);
+        let wait = match try_send(&client, &url, &body).await {
+            Outcome::Sent | Outcome::Rejected => {
+                backlog.pop_front();
+                if failures > 0 {
+                    tracing::info!(after_failures = failures, waiting = backlog.len(), "discord webhook reachable again");
+                }
+                failures = 0;
+                failing_since = None;
+                continue;
+            }
+            Outcome::Retry(retry_after) => {
+                failures += 1;
+                let since = *failing_since.get_or_insert_with(tokio::time::Instant::now);
+                let wait = retry_after.unwrap_or_else(|| policy.wait_after(failures, since.elapsed()));
+                tracing::warn!(attempt = failures, waiting = backlog.len(), "discord: will retry in {wait:?}");
+                wait
+            }
+        };
+        // Keep taking new alerts while waiting, so the channel never fills.
+        let sleep = tokio::time::sleep(wait);
+        tokio::pin!(sleep);
+        loop {
+            tokio::select! {
+                _ = &mut sleep => break,
+                msg = rx.recv(), if !closed => match msg {
+                    Some(e) => push_capped(&mut backlog, e, &policy),
+                    None => closed = true,
+                },
+            }
+        }
+    }
+}
+
+async fn try_send(client: &reqwest::Client, url: &str, body: &Value) -> Outcome {
+    match client.post(url).json(body).send().await {
+        Ok(resp) if resp.status().is_success() => Outcome::Sent,
+        Ok(resp) if resp.status().as_u16() == 429 => {
+            let retry_after = resp
+                .json::<Value>()
+                .await
+                .ok()
+                .and_then(|v| v["retry_after"].as_f64())
+                .filter(|s| s.is_finite() && *s >= 0.0)
+                .map(|s| Duration::try_from_secs_f64(s).unwrap_or(MAX_RETRY_AFTER).min(MAX_RETRY_AFTER));
+            tracing::warn!("discord webhook rate limited");
+            Outcome::Retry(retry_after)
+        }
+        Ok(resp) if resp.status().is_client_error() => {
+            tracing::error!(status = %resp.status(), "discord webhook rejected the notification; not retrying");
+            Outcome::Rejected
+        }
+        Ok(resp) => {
+            tracing::warn!(status = %resp.status(), "discord webhook failed");
+            Outcome::Retry(None)
+        }
+        Err(err) => {
+            // Strip the URL: it contains the webhook secret.
+            tracing::warn!(error = %err.without_url(), "discord webhook request error");
+            Outcome::Retry(None)
+        }
     }
 }
 
@@ -300,12 +397,25 @@ mod tests {
         assert_eq!(v["embeds"][0]["color"], 0x2ECC71);
     }
 
-    fn fast(budget_ms: u64) -> RetryPolicy {
+    fn fast(max_age_ms: u64) -> RetryPolicy {
         RetryPolicy {
             initial: Duration::from_millis(5),
             cap: Duration::from_millis(20),
-            budget: Duration::from_millis(budget_ms),
+            slow_after: Duration::from_secs(600),
+            slow_interval: Duration::from_millis(20),
+            max_age: Duration::from_millis(max_age_ms),
+            max_backlog: 200,
+            late_after: Duration::from_secs(600),
         }
+    }
+
+    fn titles(reqs: &[wiremock::Request]) -> Vec<String> {
+        reqs.iter()
+            .map(|r| {
+                let v: Value = serde_json::from_slice(&r.body).unwrap();
+                v["embeds"][0]["title"].as_str().unwrap().to_string()
+            })
+            .collect()
     }
 
     async fn wait_for_requests(server: &MockServer, n: usize) {
@@ -359,7 +469,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn gives_up_when_budget_spent() {
+    async fn gives_up_when_too_old() {
         let server = MockServer::start().await;
         Mock::given(method("POST")).respond_with(ResponseTemplate::new(503)).mount(&server).await;
         let h = DiscordNotifier::spawn_with_policy(Some(server.uri()), fast(100));
@@ -368,7 +478,83 @@ mod tests {
         let n = server.received_requests().await.unwrap().len();
         assert!((2..=25).contains(&n), "requests: {n}");
         tokio::time::sleep(Duration::from_millis(300)).await;
-        assert_eq!(server.received_requests().await.unwrap().len(), n, "kept retrying past budget");
+        assert_eq!(server.received_requests().await.unwrap().len(), n, "kept retrying past max_age");
+    }
+
+    #[tokio::test]
+    async fn backlog_holds_alerts_through_outage_and_sends_in_order() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST")).respond_with(ResponseTemplate::new(503)).up_to_n_times(6).mount(&server).await;
+        Mock::given(method("POST")).respond_with(ResponseTemplate::new(204)).mount(&server).await;
+        let mut p = fast(60_000);
+        p.late_after = Duration::from_millis(30);
+        let h = DiscordNotifier::spawn_with_policy(Some(server.uri()), p);
+        h.notify(ev(EventKind::BackupShort, "a"));
+        h.notify(ev(EventKind::DailySummary, "b"));
+        h.notify(ev(EventKind::GridLost, "c"));
+        wait_for_requests(&server, 9).await;
+        let reqs = server.received_requests().await.unwrap();
+        let all = titles(&reqs);
+        // 6 failed tries are all for the oldest alert, then the three go out in order.
+        assert_eq!(all.len(), 9, "{all:?}");
+        assert!(all[..7].iter().all(|t| t == "a"), "{all:?}");
+        assert_eq!(&all[7..], ["b", "c"]);
+        let late: Value = serde_json::from_slice(&reqs[6].body).unwrap();
+        assert!(late["embeds"][0]["footer"]["text"].as_str().unwrap().contains("late"));
+    }
+
+    #[tokio::test]
+    async fn alerts_sent_on_time_have_no_footer() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST")).respond_with(ResponseTemplate::new(204)).mount(&server).await;
+        let h = DiscordNotifier::spawn_with_policy(Some(server.uri()), fast(5000));
+        h.notify(ev(EventKind::GridLost, "x"));
+        wait_for_requests(&server, 1).await;
+        let reqs = server.received_requests().await.unwrap();
+        let v: Value = serde_json::from_slice(&reqs[0].body).unwrap();
+        assert!(v["embeds"][0].get("footer").is_none());
+    }
+
+    #[tokio::test]
+    async fn rejected_alert_does_not_block_the_next() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST")).respond_with(ResponseTemplate::new(400)).up_to_n_times(1).mount(&server).await;
+        Mock::given(method("POST")).respond_with(ResponseTemplate::new(204)).mount(&server).await;
+        let h = DiscordNotifier::spawn_with_policy(Some(server.uri()), fast(5000));
+        h.notify(ev(EventKind::GridLost, "bad"));
+        h.notify(ev(EventKind::GridRestored, "good"));
+        wait_for_requests(&server, 2).await;
+        assert_eq!(titles(&server.received_requests().await.unwrap()), ["bad", "good"]);
+    }
+
+    #[tokio::test]
+    async fn full_backlog_drops_oldest() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST")).respond_with(ResponseTemplate::new(503)).up_to_n_times(1).mount(&server).await;
+        Mock::given(method("POST")).respond_with(ResponseTemplate::new(204)).mount(&server).await;
+        let mut p = fast(60_000);
+        p.max_backlog = 2;
+        p.initial = Duration::from_millis(200);
+        p.cap = Duration::from_millis(200);
+        let h = DiscordNotifier::spawn_with_policy(Some(server.uri()), p);
+        h.notify(ev(EventKind::GridLost, "1"));
+        wait_for_requests(&server, 1).await; // "1" failed; worker is waiting
+        h.notify(ev(EventKind::GridLost, "2"));
+        h.notify(ev(EventKind::GridLost, "3"));
+        h.notify(ev(EventKind::GridLost, "4"));
+        wait_for_requests(&server, 3).await;
+        // Backlog of 2: "1" and then "2" were pushed out by newer alerts.
+        assert_eq!(titles(&server.received_requests().await.unwrap()), ["1", "3", "4"]);
+    }
+
+    #[test]
+    fn slows_down_after_a_long_streak() {
+        let p = RetryPolicy::PRODUCTION;
+        assert_eq!(p.wait_after(1, Duration::ZERO), Duration::from_secs(2));
+        assert_eq!(p.wait_after(3, Duration::from_secs(10)), Duration::from_secs(8));
+        assert_eq!(p.wait_after(12, Duration::from_secs(599)), Duration::from_secs(60));
+        assert_eq!(p.wait_after(13, Duration::from_secs(600)), Duration::from_secs(300));
+        assert_eq!(p.max_age, Duration::from_secs(12 * 3600));
     }
 
     #[tokio::test]
@@ -377,8 +563,7 @@ mod tests {
         Mock::given(method("POST")).respond_with(ResponseTemplate::new(500)).mount(&server).await;
         let policy = RetryPolicy {
             initial: Duration::from_secs(30),
-            cap: Duration::from_secs(60),
-            budget: Duration::from_secs(600),
+            ..RetryPolicy::PRODUCTION
         };
         let h = DiscordNotifier::spawn_with_policy(Some(server.uri()), policy);
         h.notify(ev(EventKind::GridLost, "x"));
@@ -394,7 +579,6 @@ mod tests {
         let w: Vec<u64> = (0..8).map(|a| p.backoff(a).as_secs()).collect();
         assert_eq!(w, vec![2, 4, 8, 16, 32, 60, 60, 60]);
         assert_eq!(p.backoff(200), Duration::from_secs(60));
-        assert_eq!(p.budget, Duration::from_secs(600));
     }
 
     fn ev_data(kind: EventKind, msg: &str, data: Value) -> Event {
