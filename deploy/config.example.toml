@@ -43,6 +43,12 @@ daily_summary_at = "07:00"  # local time (HH:MM)
 # pv_kwp = 3.3         # solar array size, for reference
 shutdown_soc = 20      # SoC (%) where the inverter cuts the battery
 efficiency = 0.92      # share of battery energy that reaches the home after losses
+# Morning forecast: set a location and the daily summary gets a weather and
+# solar outlook for the day. The name is looked up (Open-Meteo) when saved in
+# the app; or set latitude and longitude by hand. Sent to Open-Meteo only.
+# location = "Suburb, City"
+# latitude = -26.0
+# longitude = 28.0
 
 # What is installed, for the System card (Inverter tab). All fields optional;
 # dates are "YYYY-MM-DD". Repeat a block for each inverter / battery model /
