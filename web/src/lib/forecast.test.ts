@@ -1,5 +1,5 @@
 import { describe, expect, it, vi, afterEach } from 'vitest'
-import { fetchForecast, forecastLines, type Forecast } from './forecast'
+import { fetchForecast, forecastLines, forToday, localDate, type Forecast } from './forecast'
 
 const base: Forecast = {
   for_date: '2026-11-26',
@@ -52,5 +52,24 @@ describe('fetchForecast', () => {
   it('throws on HTTP error so callers keep the last value', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => new Response('x', { status: 500 })))
     await expect(fetchForecast()).rejects.toThrow()
+  })
+})
+
+describe('forToday', () => {
+  const at = (y: number, m: number, d: number, h: number) => new Date(y, m - 1, d, h).getTime()
+  it('formats the local date', () => {
+    expect(localDate(at(2026, 11, 26, 0))).toBe('2026-11-26')
+    expect(localDate(at(2026, 1, 5, 23))).toBe('2026-01-05')
+  })
+  it('keeps a forecast for the local today', () => {
+    expect(forToday(base, at(2026, 11, 26, 7))).toBe(base)
+    expect(forToday(base, at(2026, 11, 26, 23))).toBe(base)
+  })
+  it('hides one for another day', () => {
+    expect(forToday(base, at(2026, 11, 27, 0))).toBeNull()
+    expect(forToday(base, at(2026, 11, 25, 23))).toBeNull()
+  })
+  it('passes null through', () => {
+    expect(forToday(null, at(2026, 11, 26, 7))).toBeNull()
   })
 })

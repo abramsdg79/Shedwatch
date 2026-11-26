@@ -6,7 +6,7 @@
   import Timeline from '../components/Timeline.svelte'
   import TodayTiles from '../components/TodayTiles.svelte'
   import { api } from '../lib/api'
-  import { fetchForecast, type Forecast } from '../lib/forecast'
+  import { FORECAST_POLL_SHOWN_MS, FORECAST_POLL_WAITING_MS, fetchForecast, forToday, type Forecast } from '../lib/forecast'
   import { nightsStore } from '../lib/nights.svelte'
   import { coalesce } from '../lib/coalesce'
   import { isLive, rangeBounds, rangeLabel, type Range } from '../lib/range'
@@ -64,19 +64,27 @@
     const id = setInterval(refreshRangeEvents, 30_000)
     return () => clearInterval(id)
   })
-  // Today's weather strip: held server-side, so a slow refresh is plenty.
-  // A failed fetch keeps the last value.
+  // Today's weather strip, held server-side. Until one is shown (e.g. the
+  // server's first refresh after a restart) look every minute, then every
+  // 15 minutes. A failed fetch keeps the last value; one for another day is hidden.
   let forecast = $state.raw<Forecast | null>(null)
+  let forecastOk = $state(false)
+  const shownForecast = $derived(forToday(forecast, now))
   const refreshForecast = coalesce(async () => {
     try {
       forecast = await fetchForecast()
+      forecastOk = true
     } catch (err) {
       console.warn('could not load forecast', err)
+      forecastOk = false
     }
   })
   $effect(() => {
     untrack(refreshForecast)
-    const id = setInterval(refreshForecast, 15 * 60_000)
+  })
+  const forecastPollMs = $derived(forecastOk && shownForecast ? FORECAST_POLL_SHOWN_MS : FORECAST_POLL_WAITING_MS)
+  $effect(() => {
+    const id = setInterval(refreshForecast, forecastPollMs)
     return () => clearInterval(id)
   })
   // A grid change is logged after the debounce (5 s by default), so look again shortly after too.
@@ -89,7 +97,7 @@
 </script>
 
 <main class="top">
-  <PowerFlow {reading} {stale} {forecast} />
+  <PowerFlow {reading} {stale} forecast={shownForecast} />
   <div class="side">
     <TodayTiles {reading} {now} />
     <div class="runtime" class:first={outage}>
