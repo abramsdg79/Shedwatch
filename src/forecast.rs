@@ -246,6 +246,17 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn geocode_server_error_is_unreachable() {
+        let app = Router::new().route(
+            "/v1/search",
+            get(|| async { (axum::http::StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": true, "reason": "boom"}))) }),
+        );
+        let base = serve(app).await;
+        let c = Client::with_bases(&base, &base);
+        assert!(matches!(c.geocode("Suburb Name").await, Err(LookupError::Unreachable(_))));
+    }
+
+    #[tokio::test]
     async fn fetch_sends_expected_query() {
         let app = Router::new().route(
             "/v1/forecast",
