@@ -383,10 +383,10 @@ async fn config_put(
         Ok(p) => p,
         Err(e) => return api_error(StatusCode::BAD_REQUEST, &format!("{e:#}").replace("invalid config: ", "")),
     };
-    if let crate::overrides::Section::System(spec) = &mut parsed {
-        if let Err(r) = resolve_location(&s, spec).await {
-            return r;
-        }
+    if let crate::overrides::Section::System(spec) = &mut parsed
+        && let Err(r) = resolve_location(&s, spec).await
+    {
+        return r;
     }
     let json = match parsed.to_json() {
         Ok(j) => j,
