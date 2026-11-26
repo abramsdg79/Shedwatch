@@ -467,6 +467,7 @@ pub async fn start(cfg: Config) -> anyhow::Result<RunningApp> {
         hub.settings.clone(),
         cfg.clone(),
         capacity_est,
+        forecast.clone(),
         stop_rx.clone(),
     ));
     let alerts = tokio::spawn(alert_task(

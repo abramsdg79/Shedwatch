@@ -1,8 +1,10 @@
 //! Runs the scheduled alerts: once a minute it checks whether a report is
 //! due and, if so, analyses recent stored data and stores and sends the event.
 //! The daily summary covers yesterday. It also keeps the battery capacity
-//! estimate up to date for the alert task.
+//! estimate up to date for the alert task. With a location configured, the
+//! summary ends with today's forecast and refill estimate.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{Datelike, Local, NaiveDate, NaiveTime, TimeZone};
@@ -15,6 +17,8 @@ use crate::cost::price_days;
 use crate::discord::DiscordHandle;
 use crate::energy::{Analysis, analyse};
 use crate::event::{Event, EventKind};
+use crate::forecast::{ForecastService, Held};
+use crate::outlook::{Outlook, morning_data, morning_text, radiation_between, refill, solar_factor, typical_load};
 use crate::poller::SettingsSnapshot;
 use crate::reports::{MIN_NIGHT_COVERAGE, daily_summary, due, evening_check, local_midnights};
 use crate::store::Store;
@@ -26,6 +30,10 @@ const ANALYSIS_DAYS: usize = 8;
 const MAX_SAMPLE_AGE_S: i64 = 10 * 60;
 /// One stored slot (s); the analysis takes one sample before the first edge.
 const SLOT_S: i64 = 30;
+/// The morning forecast is refreshed first if older than this (ms).
+const MORNING_MAX_AGE_MS: i64 = 1_800_000;
+/// The whole morning forecast step gives up after this; the summary goes without.
+const MORNING_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Analyses the last `ANALYSIS_DAYS` local days up to `now_ms`.
 fn analyse_recent(store: &Store, system: &SystemConfig, now_ms: i64) -> anyhow::Result<Analysis> {
@@ -136,6 +144,95 @@ fn summary(store: &Store, system: &SystemConfig, tariffs: &[Tariff], now_ms: i64
     Ok(Event { id: None, ts_ms: now_ms, kind: EventKind::DailySummary, message, data })
 }
 
+/// Today's outlook from a held forecast, the battery capacity (kWh), the
+/// latest SoC and the typical hourly load. A refill estimate needs the SoC,
+/// the capacity and a solar factor.
+fn build_outlook(
+    h: &Held,
+    pv_kwp: Option<f64>,
+    soc: Option<u8>,
+    capacity_kwh: Option<f64>,
+    load: &[Option<f64>],
+    now_ms: i64,
+) -> Outlook {
+    let edges = local_midnights(h.raw.today.date, 1);
+    let (day_start, day_end) = (edges[0], edges[1]);
+    let rad = &h.raw.radiation;
+    let factor = solar_factor(&h.calibration, pv_kwp);
+    let solar_kwh = factor.map(|(f, _)| f * radiation_between(rad, day_start, day_end));
+    let refill = match (soc, capacity_kwh, factor) {
+        (Some(soc), Some(cap), Some((f, _))) => {
+            Some(refill(now_ms.div_euclid(1000), soc, cap, f, rad, day_end, load, day_start))
+        }
+        _ => None,
+    };
+    Outlook {
+        weather: h.raw.today.clone(),
+        solar_kwh,
+        calibrated: factor.is_some_and(|(_, c)| c),
+        soc,
+        refill,
+    }
+}
+
+/// Today's outlook for the morning summary: the forecast refreshed if older
+/// than 30 min, plus the battery state from the store. None when no forecast
+/// is available or the whole step takes longer than `MORNING_TIMEOUT`.
+async fn morning_outlook(
+    store: &Store,
+    system: &SystemConfig,
+    forecast: &ForecastService,
+    now_ms: i64,
+) -> Option<Outlook> {
+    let step = async {
+        let h = forecast.fresh(now_ms, MORNING_MAX_AGE_MS).await?;
+        let (st, sys) = (store.clone(), system.clone());
+        let (capacity, load, soc) = blocking("morning outlook", move || {
+            let a = analyse_recent(&st, &sys, now_ms)?;
+            let capacity = sys.battery_kwh.or_else(|| estimate_kwh(&a));
+            let soc = latest_state(&st, now_ms)?.map(|(soc, _)| soc);
+            Ok((capacity, typical_load(&a.days), soc))
+        })
+        .await?;
+        Some(build_outlook(&h, system.pv_kwp, soc, capacity, &load, now_ms))
+    };
+    match tokio::time::timeout(MORNING_TIMEOUT, step).await {
+        Ok(o) => o,
+        Err(_) => {
+            tracing::warn!("scheduler: morning forecast timed out; summary sent without it");
+            None
+        }
+    }
+}
+
+/// Appends the forecast lines to the summary text and puts the forecast in its data.
+fn add_forecast(text_and_data: &mut (String, serde_json::Value), o: Option<&Outlook>) {
+    let (text, data) = text_and_data;
+    text.push_str("\n\n");
+    text.push_str(&morning_text(o));
+    data["text"] = serde_json::Value::String(text.clone());
+    data["forecast"] = morning_data(o);
+}
+
+/// The summary event with today's forecast added, only when a location is configured.
+async fn with_forecast(
+    mut event: Event,
+    store: &Store,
+    system: &SystemConfig,
+    forecast: &ForecastService,
+    now_ms: i64,
+) -> Event {
+    if !forecast.configured() {
+        return event;
+    }
+    let o = morning_outlook(store, system, forecast, now_ms).await;
+    let text = event.data["text"].as_str().unwrap_or("").to_string();
+    let mut td = (text, std::mem::take(&mut event.data));
+    add_forecast(&mut td, o.as_ref());
+    event.data = td.1;
+    event
+}
+
 fn local_day(ts_ms: i64) -> Option<NaiveDate> {
     Local.timestamp_millis_opt(ts_ms).single().map(|d| d.date_naive())
 }
@@ -163,6 +260,7 @@ pub async fn run(
     settings: watch::Receiver<Option<SettingsSnapshot>>,
     cfg: Config,
     est_tx: watch::Sender<Option<f64>>,
+    forecast: Arc<ForecastService>,
     mut stop: watch::Receiver<bool>,
 ) {
     let system = cfg.system.clone();
@@ -233,6 +331,7 @@ pub async fn run(
                 continue; // retried next minute while still due
             };
             last_summary = Some(local_now.date());
+            let event = with_forecast(event, &store, &system, &forecast, now).await;
             tracing::info!("scheduler: daily summary: {}", event.data["text"].as_str().unwrap_or("").replace('\n', "; "));
             let (st, e) = (store.clone(), event.clone());
             blocking("storing daily summary event", move || st.insert_event(&e)).await;
@@ -356,7 +455,8 @@ mod tests {
         let (_set_tx, set_rx) = watch::channel(None);
         let (stop_tx, stop_rx) = watch::channel(false);
         let discord = crate::discord::DiscordNotifier::spawn(None);
-        let task = tokio::spawn(run(store, discord, set_rx, Config::default(), est_tx, stop_rx));
+        let forecast = forecast_svc(&store, None);
+        let task = tokio::spawn(run(store, discord, set_rx, Config::default(), est_tx, forecast, stop_rx));
         tokio::time::timeout(Duration::from_secs(5), async {
             while est_rx.borrow().is_some() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -415,5 +515,79 @@ mod tests {
         let expect = (10.0 * 2.9046 + 10.0 * 3.3318) * 1.15;
         assert!((cost - expect).abs() < 1e-6, "{cost} vs {expect}");
         assert_eq!(ev.data["outages"], 1, "{}", ev.data);
+    }
+
+    fn forecast_svc(store: &Store, location: Option<crate::config::Location>) -> Arc<ForecastService> {
+        let client = crate::forecast::Client::with_bases("http://127.0.0.1:9", "http://127.0.0.1:9");
+        ForecastService::new(client, location, store.clone(), SystemConfig::default())
+    }
+
+    fn coords() -> Option<crate::config::Location> {
+        Some(crate::config::Location { name: None, coords: Some((-26.5, 28.25)) })
+    }
+
+    #[tokio::test]
+    async fn summary_includes_unavailable_when_offline() {
+        let (_d, store) = tmp();
+        let svc = forecast_svc(&store, coords());
+        let now = now_ms();
+        let sys = SystemConfig::default();
+        let o = tokio::time::timeout(Duration::from_secs(25), morning_outlook(&store, &sys, &svc, now))
+            .await
+            .expect("bounded");
+        assert!(o.is_none());
+        let ev = summary(&store, &sys, &[], now).unwrap();
+        let ev = with_forecast(ev, &store, &sys, &svc, now).await;
+        let text = ev.data["text"].as_str().unwrap();
+        assert!(text.ends_with("\n\nToday: forecast unavailable"), "{text}");
+        assert!(ev.data["forecast"].is_null(), "{}", ev.data);
+        assert!(ev.data.get("forecast").is_some());
+    }
+
+    #[tokio::test]
+    async fn summary_unchanged_without_location() {
+        let (_d, store) = tmp();
+        let svc = forecast_svc(&store, None);
+        let now = now_ms();
+        let sys = SystemConfig::default();
+        let plain = summary(&store, &sys, &[], now).unwrap();
+        let ev = with_forecast(plain.clone(), &store, &sys, &svc, now).await;
+        assert_eq!(ev.message, plain.message);
+        assert_eq!(ev.data, plain.data);
+        assert!(!ev.data["text"].as_str().unwrap().contains("Today:"));
+        assert!(ev.data.get("forecast").is_none());
+    }
+
+    #[tokio::test]
+    async fn summary_includes_outlook_when_held() {
+        let (_d, store) = tmp();
+        let svc = forecast_svc(&store, coords());
+        let now = now_ms();
+        let date = local_day(now).unwrap();
+        let start = local_midnights(date, 1)[0];
+        svc.set_held_for_test(crate::forecast::Held {
+            raw: crate::forecast::RawForecast {
+                fetched_ms: now,
+                today: crate::outlook::TodayWeather { date, code: 0, temp_min: 12.0, temp_max: 26.0, rain_pct: Some(10) },
+                radiation: (1..=24).map(|h| (start + h * 3600, if (8..=16).contains(&h) { 600.0 } else { 0.0 })).collect(),
+            },
+            calibration: crate::outlook::Calibration { factor: Some(0.004), hours: 40, days: 5 },
+        });
+        store.insert_sample(&sample(now / 1000 - 30, 60)).unwrap();
+        let sys = SystemConfig { battery_kwh: Some(10.0), ..SystemConfig::default() };
+        let o = morning_outlook(&store, &sys, &svc, now).await.expect("outlook");
+        assert_eq!(o.soc, Some(60));
+        assert!(o.calibrated);
+        assert!(o.refill.is_some());
+        // 9 hours × 600 Wh/m² × 0.004 kWh per Wh/m².
+        assert!((o.solar_kwh.unwrap() - 21.6).abs() < 1e-9, "{o:?}");
+        let ev = summary(&store, &sys, &[], now).unwrap();
+        let ev = with_forecast(ev, &store, &sys, &svc, now).await;
+        let text = ev.data["text"].as_str().unwrap();
+        assert!(text.contains("\n\nToday: Clear"), "{text}");
+        assert!(text.contains("Solar ≈ 22 kWh"), "{text}");
+        assert!(text.ends_with("(estimate from a weather forecast; actual sun may differ)"), "{text}");
+        assert_eq!(ev.data["forecast"]["soc"], 60);
+        assert_eq!(ev.data["forecast"]["calibrated"], true);
     }
 }
