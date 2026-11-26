@@ -4,7 +4,7 @@
 
 **Goal:** A location setting drives an Open-Meteo forecast. It adds a "Today" block (weather, calibrated solar estimate, refill verdict) to the 07:00 Discord summary, and a weather + solar strip to the Live tab's power-flow panel.
 
-**Architecture:** `src/forecast.rs` holds the HTTP side: geocoding, the forecast fetch and parse, and a `ForecastService` that keeps today's forecast and calibration in memory, refreshed hourly. `src/outlook.rs` is pure: calibration, expected solar, refill walk, message text and JSON. The scheduler, the `/api/forecast` endpoint and the System settings save all use the service. The location is never exposed on unauthenticated endpoints.
+**Architecture:** `src/forecast.rs` holds the HTTP side: geocoding, the forecast fetch and parse, and a `ForecastService` that keeps today's forecast and calibration in memory, refreshed every 30 minutes. `src/outlook.rs` is pure: calibration, expected solar, refill walk, message text and JSON. The scheduler, the `/api/forecast` endpoint and the System settings save all use the service. The location is never exposed on unauthenticated endpoints.
 
 **Tech Stack:** Rust (tokio, axum, reqwest, chrono, serde_json), Svelte 5 + Vitest.
 
@@ -171,7 +171,7 @@ Algorithm notes (the signatures don't settle these):
 - [ ] **Step 4:** `cargo test forecast`. Expected: PASS.
 - [ ] **Step 5: Commit** `feat: Open-Meteo geocoding and forecast client`
 
-### Task 5: `ForecastService`, `/api/forecast` and app wiring
+### Task 5: `ForecastService` (30-min refresh), `/api/forecast` and app wiring
 
 **Files:**
 - Modify: `src/forecast.rs`, `src/web.rs` (route + `AppState.forecast`), `src/app.rs` (spawn, pass to router and scheduler, stop on shutdown)
@@ -188,7 +188,7 @@ Algorithm notes (the signatures don't settle these):
       pub fn today(&self, now_ms: i64) -> Option<Held>;            // only if raw.today.date == local date of now_ms
       pub async fn refresh(&self, now_ms: i64) -> anyhow::Result<()>; // geocode if no coords (cache result), fetch, calibrate (spawn_blocking over the last 14 local days), store
       pub async fn fresh(&self, now_ms: i64, max_age_ms: i64) -> Option<Held>; // today() if younger than max_age, else refresh then today()
-      pub async fn run(self: Arc<Self>, stop: watch::Receiver<bool>);  // refresh at start, then every hour; failures logged, last good kept
+      pub async fn run(self: Arc<Self>, stop: watch::Receiver<bool>);  // refresh at start, then every 30 min (`REFRESH_EVERY = 30 min`); failures logged, last good kept
   }
   pub fn dashboard_json(h: &Held, pv_kwp: Option<f64>) -> serde_json::Value;
   // {for_date, code, condition, emoji, temp_min, temp_max, rain_pct, solar_kwh, calibrated}; solar_kwh null when no factor
@@ -205,7 +205,7 @@ Algorithm notes (the signatures don't settle these):
 - [ ] **Step 2:** `cargo test forecast web::tests::forecast`. Expected: FAIL.
 - [ ] **Step 3: Implement.** Add a test-only setter `pub fn set_held_for_test(&self, h: Held)` behind `#[cfg(test)]`. In `app.rs`, build the service from `cfg.system.location` with `Client::new()`, spawn `run` with `stop_rx` and await it in shutdown like the other tasks. Update every `AppState { … }` construction (including tests) to include `forecast`.
 - [ ] **Step 4:** `cargo test`. Expected: PASS.
-- [ ] **Step 5: Commit** `feat: hourly forecast service and /api/forecast`
+- [ ] **Step 5: Commit** `feat: 30-minute forecast service and /api/forecast`
 
 ### Task 6: Look up the location when the System section is saved
 
@@ -238,7 +238,7 @@ Algorithm notes (the signatures don't settle these):
 **Interfaces:**
 - Consumes: `ForecastService::{configured, fresh}`, `outlook::{solar_factor, radiation_between, typical_load, refill, morning_text, morning_data, Outlook}`, the existing `analyse_recent`, `estimate_kwh`, `latest_state`.
 - `run(…, forecast: Arc<ForecastService>, stop)`, with the new parameter before `stop`.
-- New `async fn morning_outlook(store, system, forecast, now_ms) -> Option<Outlook>`: `fresh(now, 3_600_000)` bounded by `tokio::time::timeout(20 s)`. Then, in `blocking`: run `analyse_recent` for capacity (`system.battery_kwh` or `estimate_kwh`) and `typical_load(&a.days)`, and `latest_state` for SoC. Then build the `Outlook`. `refill` needs soc, capacity and factor all present.
+- New `async fn morning_outlook(store, system, forecast, now_ms) -> Option<Outlook>`: `fresh(now, 1_800_000)` bounded by `tokio::time::timeout(20 s)`. Then, in `blocking`: run `analyse_recent` for capacity (`system.battery_kwh` or `estimate_kwh`) and `typical_load(&a.days)`, and `latest_state` for SoC. Then build the `Outlook`. `refill` needs soc, capacity and factor all present.
 - In the summary branch, only when `forecast.configured()`: append `"\n\n" + morning_text(o)` to `data["text"]` and set `data["forecast"] = morning_data(o)`. Do this before storing and notifying. The Discord embed description and the Events log both read `data.text` (`discord.rs:63`), so updating it is enough.
 
 - [ ] **Step 1: Write failing tests:**
@@ -282,7 +282,7 @@ Algorithm notes (the signatures don't settle these):
   // weather: "⛅ Partly cloudy · 14–27 °C · rain 20%"; solar: "Solar today ≈ 18 kWh (est.)" | "(rough est.)" | null
   export async function fetchForecast(): Promise<Forecast | null>
   ```
-- LiveTab fetches on mount and every 30 min and passes `forecast` to `PowerFlow`. PowerFlow renders the strip only when `forecast` is non-null. The strip is a row at the bottom of the panel: on desktop it sits in the empty space below Battery/Home (`margin-top: auto` in a column-flex figure, or equivalent). On narrow screens it adds a row under the diagram. Weather on the left, solar on the right, a divider between them, wrapping to two lines when narrow. Muted text, using the panel's existing tokens.
+- LiveTab fetches on mount and every 15 min and passes `forecast` to `PowerFlow`. PowerFlow renders the strip only when `forecast` is non-null. The strip is a row at the bottom of the panel: on desktop it sits in the empty space below Battery/Home (`margin-top: auto` in a column-flex figure, or equivalent). On narrow screens it adds a row under the diagram. Weather on the left, solar on the right, a divider between them, wrapping to two lines when narrow. Muted text, using the panel's existing tokens.
 
 - [ ] **Step 1: Write failing tests** in `forecast.test.ts`: the exact weather line, the line without rain, solar `(est.)` vs `(rough est.)`, `solar_kwh: null` → `solar: null`, and kWh formatting (18.4 → `18`, 6.25 → `6.3`).
 - [ ] **Step 2:** `cd web && npx vitest run src/lib/forecast.test.ts`. Expected: FAIL.

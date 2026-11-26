@@ -189,7 +189,7 @@ location is configured and a forecast is held. It never shows the location.
 - No "full by" time: it would keep shifting as SoC changes during the day.
   That stays in the morning message.
 - The server keeps the latest forecast in memory, fetched at start-up and
-  then hourly (and at the daily summary). After a failed fetch, the last good
+  then every 30 minutes (and at the daily summary). After a failed fetch, the last good
   forecast is kept while it is still for today. After that, the strip is
   hidden.
 - Served by a new `GET /api/forecast` (same access as the other dashboard
@@ -197,7 +197,7 @@ location is configured and a forecast is held. It never shows the location.
   and **no location or coordinates**. It returns 204/`null` when there is no
   location or no forecast for today.
 - The morning message reuses the in-memory forecast when it is for today and
-  less than an hour old. Otherwise it fetches fresh, with the same
+  less than 30 minutes old. Otherwise it fetches fresh, with the same
   never-delay rule.
 
 ## Left to the builder
