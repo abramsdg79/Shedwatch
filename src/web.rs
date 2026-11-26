@@ -331,6 +331,9 @@ async fn resolve_location(s: &AppState, spec: &mut crate::config::SystemSpec) ->
     let current = &s.config.effective.system_spec;
     let unchanged = current.location.as_deref().is_some_and(|c| c.trim().eq_ignore_ascii_case(&name));
     if unchanged && spec.latitude.is_some() && spec.longitude.is_some() {
+        if spec.location_label.is_none() {
+            spec.location_label = current.location_label.clone();
+        }
         return Ok(());
     }
     match s.forecast.client().geocode(&name).await {
@@ -928,12 +931,16 @@ mod tests {
         cfg.system_spec.location = Some("Suburb, City".into());
         cfg.system_spec.latitude = Some(-26.5);
         cfg.system_spec.longitude = Some(28.25);
+        cfg.system_spec.location_label = Some("Suburb, Province, Country".into());
         let mut f = fx_geo("http://127.0.0.1:9", cfg);
         let cookie = setup(&f).await;
         let body = json!({"name": "Cabin", "location": "suburb, city", "latitude": -26.5, "longitude": 28.25});
         let r = send(&f.app, "PUT", "/api/config/system", Some(body), Some(&cookie), true).await;
         assert_eq!(r.status, StatusCode::OK, "{}", r.body);
-        assert!(system_override(&f).is_some());
+        let v = system_override(&f).expect("saved");
+        assert_eq!(v["latitude"], -26.5);
+        assert_eq!(v["longitude"], 28.25);
+        assert_eq!(v["location_label"], "Suburb, Province, Country");
         assert!(f.restart_rx.try_recv().is_ok());
     }
 
