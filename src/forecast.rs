@@ -69,19 +69,53 @@ impl Client {
         }
     }
 
+    /// Looks a place name up. Open-Meteo only understands a comma when what
+    /// follows is a region or country, so a "Suburb, City" that finds nothing
+    /// is retried as "Suburb", preferring a result in the named region.
     pub async fn geocode(&self, name: &str) -> Result<Place, LookupError> {
+        let results = self.search(name, 1).await?;
+        if let Some(p) = results.first().and_then(place) {
+            return Ok(p);
+        }
+        let Some((head, rest)) = name.split_once(',') else {
+            return Err(LookupError::NotFound);
+        };
+        let head = head.trim();
+        if head.is_empty() {
+            return Err(LookupError::NotFound);
+        }
+        let hints: Vec<String> =
+            rest.split(',').map(|h| h.trim().to_lowercase()).filter(|h| !h.is_empty()).collect();
+        let results = self.search(head, 10).await?;
+        let in_region = |r: &&serde_json::Value| {
+            ["admin1", "admin2", "country"].iter().any(|k| {
+                r.get(*k)
+                    .and_then(|x| x.as_str())
+                    .is_some_and(|v| hints.iter().any(|h| v.to_lowercase().contains(h.as_str())))
+            })
+        };
+        results
+            .iter()
+            .filter(in_region)
+            .chain(results.iter())
+            .find_map(place)
+            .ok_or(LookupError::NotFound)
+    }
+
+    async fn search(&self, name: &str, count: u8) -> Result<Vec<serde_json::Value>, LookupError> {
         let unreachable = |e: reqwest::Error| LookupError::Unreachable(e.without_url().to_string());
+        let count = count.to_string();
         let resp = self
             .http
             .get(format!("{}/v1/search", self.geo_base))
-            .query(&[("name", name), ("count", "1"), ("language", "en"), ("format", "json")])
+            .query(&[("name", name), ("count", count.as_str()), ("language", "en"), ("format", "json")])
             .send()
             .await
             .map_err(unreachable)?
             .error_for_status()
             .map_err(unreachable)?;
         let v: serde_json::Value = resp.json().await.map_err(unreachable)?;
-        parse_geocode(&v).ok_or(LookupError::NotFound)
+        Ok(v.get("results").and_then(|r| r.as_array()).cloned().unwrap_or_default())
     }
 
     pub async fn fetch(&self, lat: f64, lon: f64, now_ms: i64) -> anyhow::Result<RawForecast> {
@@ -120,8 +154,7 @@ impl Default for Client {
     }
 }
 
-fn parse_geocode(v: &serde_json::Value) -> Option<Place> {
-    let r = v.get("results")?.as_array()?.first()?;
+fn place(r: &serde_json::Value) -> Option<Place> {
     let lat = r.get("latitude")?.as_f64()?;
     let lon = r.get("longitude")?.as_f64()?;
     let label = ["name", "admin1", "country"]
@@ -413,6 +446,90 @@ mod tests {
         assert_eq!(c.geocode("Nowhere").await, Err(LookupError::NotFound));
         let dead = Client::with_bases("http://127.0.0.1:9", "http://127.0.0.1:9");
         assert!(matches!(dead.geocode("x").await, Err(LookupError::Unreachable(_))));
+    }
+
+    /// A search mock that records each query's (name, count).
+    async fn search_mock(
+        respond: fn(&str) -> (axum::http::StatusCode, serde_json::Value),
+    ) -> (String, std::sync::Arc<Mutex<Vec<(String, String)>>>) {
+        let seen = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let s2 = seen.clone();
+        let app = Router::new().route(
+            "/v1/search",
+            get(move |Query(q): Query<HashMap<String, String>>| async move {
+                let name = q.get("name").cloned().unwrap_or_default();
+                s2.lock().unwrap().push((name.clone(), q.get("count").cloned().unwrap_or_default()));
+                let (code, body) = respond(&name);
+                (code, Json(body))
+            }),
+        );
+        (serve(app).await, seen)
+    }
+
+    #[tokio::test]
+    async fn geocode_suburb_city_falls_back_to_suburb_in_that_city() {
+        let (base, seen) = search_mock(|name| {
+            let ok = axum::http::StatusCode::OK;
+            match name {
+                "Suburb" => (
+                    ok,
+                    json!({"results": [
+                        {"name": "Suburb", "admin1": "Elsewhere", "admin2": "Othertown", "country": "Country",
+                         "latitude": 1.0, "longitude": 2.0},
+                        {"name": "Suburb", "admin1": "Province", "admin2": "City", "country": "Country",
+                         "latitude": -26.5, "longitude": 28.25}
+                    ]}),
+                ),
+                _ => (ok, json!({})),
+            }
+        })
+        .await;
+        let c = Client::with_bases(&base, &base);
+        let p = c.geocode("Suburb, City").await.unwrap();
+        assert_eq!((p.lat, p.lon), (-26.5, 28.25));
+        assert_eq!(p.label, "Suburb, Province, Country");
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen, vec![("Suburb, City".into(), "1".into()), ("Suburb".into(), "10".into())]);
+    }
+
+    #[tokio::test]
+    async fn geocode_fallback_without_a_region_match_takes_the_first() {
+        let (base, _) = search_mock(|name| {
+            let ok = axum::http::StatusCode::OK;
+            match name {
+                "Suburb" => (
+                    ok,
+                    json!({"results": [
+                        {"name": "Suburb", "admin1": "Elsewhere", "latitude": 1.0, "longitude": 2.0},
+                        {"name": "Suburb", "admin1": "Further", "latitude": 3.0, "longitude": 4.0}
+                    ]}),
+                ),
+                _ => (ok, json!({})),
+            }
+        })
+        .await;
+        let c = Client::with_bases(&base, &base);
+        assert_eq!(c.geocode("Suburb, City").await.unwrap().lat, 1.0);
+        assert_eq!(c.geocode("Nowhere, City").await, Err(LookupError::NotFound));
+    }
+
+    #[tokio::test]
+    async fn geocode_no_comma_no_results_is_not_found_after_one_query() {
+        let (base, seen) = search_mock(|_| (axum::http::StatusCode::OK, json!({}))).await;
+        let c = Client::with_bases(&base, &base);
+        assert_eq!(c.geocode("Nowhere").await, Err(LookupError::NotFound));
+        assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn geocode_server_error_on_fallback_is_unreachable() {
+        let (base, _) = search_mock(|name| match name {
+            "Suburb" => (axum::http::StatusCode::INTERNAL_SERVER_ERROR, json!({"error": true})),
+            _ => (axum::http::StatusCode::OK, json!({})),
+        })
+        .await;
+        let c = Client::with_bases(&base, &base);
+        assert!(matches!(c.geocode("Suburb, City").await, Err(LookupError::Unreachable(_))));
     }
 
     #[tokio::test]

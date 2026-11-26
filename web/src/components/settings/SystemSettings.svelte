@@ -40,7 +40,7 @@
   >
     <div class="grid">
       <label class="wide">Name <input bind:value={s.name} maxlength="40" placeholder="Shedwatch" /></label>
-      <label class="wide">Location <input bind:value={s.location} maxlength="100" placeholder="Suburb, City" /></label>
+      <label class="wide">Location <input bind:value={s.location} maxlength="100" placeholder="Suburb, Province" /></label>
       <p class="hint wide">For the morning forecast; looked up when you save.</p>
       <label>Latitude <input type="number" step="any" bind:value={s.latitude} /></label>
       <label>Longitude <input type="number" step="any" bind:value={s.longitude} /></label>
