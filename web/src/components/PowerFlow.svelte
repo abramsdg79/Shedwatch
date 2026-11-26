@@ -293,23 +293,26 @@
     .flow { --pad: 24px; }
   }
 
+  /* Narrow panel: the two parts stack, no divider. */
   .weather {
     margin-top: auto;
-    padding-top: 12px;
+    padding-top: 20px;
     display: flex;
-    flex-wrap: wrap;
-    justify-content: space-between;
-    gap: 4px 0;
+    flex-direction: column;
+    gap: 2px;
     font-size: clamp(0.6875rem, 2.5cqi, 0.8125rem);
     color: var(--muted);
     line-height: 1.5;
   }
-  .sol {
-    margin-left: auto;
-    text-align: right;
-  }
-  @media (min-width: 380px) {
-    .wx + .sol {
+  /* Wide enough for both on one line: weather left, solar right, divider. */
+  @container (min-width: 520px) {
+    .weather {
+      flex-direction: row;
+      justify-content: space-between;
+      padding-top: 12px;
+    }
+    .sol {
+      text-align: right;
       border-left: 1px solid var(--line-strong);
       padding-left: 0.9em;
       margin-left: 0.9em;
