@@ -423,7 +423,7 @@ mod tests {
             get(|Query(q): Query<HashMap<String, String>>| async move {
                 if q.get("name").map(String::as_str) == Some("Suburb Name") {
                     Json(json!({"results": [{
-                        "name": "Stellenbosch", "admin1": "Western Cape", "country": "South Africa",
+                        "name": "Springfield", "admin1": "Region", "country": "Country",
                         "latitude": -26.09, "longitude": 28.0
                     }]}))
                 } else {
@@ -434,7 +434,7 @@ mod tests {
         let base = serve(app).await;
         let c = Client::with_bases(&base, &base);
         let p = c.geocode("Suburb Name").await.unwrap();
-        assert_eq!(p.label, "Stellenbosch, Western Cape, South Africa");
+        assert_eq!(p.label, "Springfield, Region, Country");
         assert_eq!(p.lat, -26.09);
         assert_eq!(p.lon, 28.0);
         assert_eq!(c.geocode("Nowhere").await, Err(LookupError::NotFound));

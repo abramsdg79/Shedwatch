@@ -85,8 +85,8 @@ survives an app save, which replaces the whole section).
 changed location name, the server geocodes it *before* saving and restarting.
 The resolved latitude, longitude and place label (name, region, country) are
 saved with the setting. That way nothing depends on a lookup after the restart,
-and the Settings tab can show the match ("Found: Stellenbosch, Western Cape, South
-Africa"). If the name matches nothing, the save is rejected with "No place
+and the Settings tab can show the match ("Found: Springfield, Region,
+Country"). If the name matches nothing, the save is rejected with "No place
 found for '…'". If the lookup can't reach the service, the save is rejected
 with "Couldn't look up the location (no internet?); try again". The other
 System fields can still be saved by leaving the location unchanged. If the

@@ -164,7 +164,7 @@ Algorithm notes (the signatures don't settle these):
 - [ ] **Step 1: Write failing tests:**
   - `parse_forecast_takes_last_daily_and_hour_ends`: a small inline JSON with 2 daily entries and 3 hourly entries (one null) and `utc_offset_seconds: 7200`. Assert date, code, temps, rain, and that `radiation` has 2 entries with the input times.
   - `parse_forecast_missing_daily_errors`.
-  - `geocode_found_not_found_unreachable`: spin up an axum mock on `127.0.0.1:0` returning a result (`label == "Stellenbosch, Western Cape, South Africa"`) for one name and `{}` for another, which gives `NotFound`. `Client::with_bases("http://127.0.0.1:9", …)` gives `Unreachable`.
+  - `geocode_found_not_found_unreachable`: spin up an axum mock on `127.0.0.1:0` returning a result (`label == "Springfield, Region, Country"`) for one name and `{}` for another, which gives `NotFound`. `Client::with_bases("http://127.0.0.1:9", …)` gives `Unreachable`.
   - `fetch_sends_expected_query`: the mock asserts `past_days=14`, `timeformat=unixtime`, and the hourly and daily lists. It returns the fixture, and the parse succeeds.
 - [ ] **Step 2:** `cargo test forecast`. Expected: FAIL.
 - [ ] **Step 3: Implement.** Add the `url` encoding via `reqwest`'s `.query()`.
