@@ -162,8 +162,11 @@ open dashboards.
   address): **slow down instead of locking out** (owner's choice). Each
   recent failure from that address adds a delay before the next attempt is
   checked, growing up to a few seconds, and decaying as the failures age out
-  of the window. A guesser gets few tries per hour; the household still gets
-  in, at worst after a short wait. Exact curve and cap are the builder's call
+  of the window. A guesser is held to about one try every 5 s (roughly 700 an
+  hour), so in this mode the User and Admin passwords should be long and not
+  guessable; the household still gets in, at worst after a short wait (a
+  determined attacker retrying the moment each wait ends can make that take a
+  few attempts). Exact curve and cap are the builder's call
   (aim: a correct password after an attack waits no more than about 5 s).
 - No global lockout on failed logins: it would let one attacker lock everyone
   out again, which is the problem being fixed.
