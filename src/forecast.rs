@@ -1,15 +1,28 @@
 //! Open-Meteo client: geocoding a place name and fetching the recent and
 //! current-day forecast. No API key is needed.
 
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, anyhow};
-use chrono::DateTime;
+use chrono::{DateTime, Local, TimeZone};
+use serde_json::json;
+use tokio::sync::watch;
 
-use crate::outlook::TodayWeather;
+use crate::config::{Location, SystemConfig};
+use crate::outlook::{Calibration, TodayWeather, calibrate, condition, radiation_between, solar_factor};
+use crate::reports::local_midnights;
+use crate::store::Store;
 
 const GEO_BASE: &str = "https://geocoding-api.open-meteo.com";
 const API_BASE: &str = "https://api.open-meteo.com";
+
+/// How often the service fetches a new forecast.
+pub const REFRESH_EVERY: Duration = Duration::from_secs(30 * 60);
+/// Local days of history the solar factor is calibrated on.
+const CALIBRATION_DAYS: usize = 14;
+/// One stored slot (s); the analysis takes one sample before the first edge.
+const SLOT_S: i64 = 30;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Place {
@@ -160,11 +173,168 @@ pub fn parse_forecast(v: &serde_json::Value, fetched_ms: i64) -> anyhow::Result<
     })
 }
 
+/// A fetched forecast with the solar calibration worked out when it was fetched.
+#[derive(Clone)]
+pub struct Held {
+    pub raw: RawForecast,
+    pub calibration: Calibration,
+}
+
+/// Keeps today's forecast: fetched at start and every `REFRESH_EVERY`, the
+/// last good one kept while a refresh fails. Never logs the location.
+pub struct ForecastService {
+    client: Client,
+    location: Option<Location>,
+    store: Store,
+    system: SystemConfig,
+    /// Coordinates once known (configured, or geocoded from the name).
+    coords: Mutex<Option<(f64, f64)>>,
+    held: Mutex<Option<Held>>,
+}
+
+fn local_date(ts_ms: i64) -> Option<chrono::NaiveDate> {
+    Local.timestamp_millis_opt(ts_ms).single().map(|d| d.date_naive())
+}
+
+impl ForecastService {
+    pub fn new(client: Client, location: Option<Location>, store: Store, system: SystemConfig) -> Arc<Self> {
+        let coords = location.as_ref().and_then(|l| l.coords);
+        Arc::new(ForecastService {
+            client,
+            location,
+            store,
+            system,
+            coords: Mutex::new(coords),
+            held: Mutex::new(None),
+        })
+    }
+
+    pub fn client(&self) -> &Client {
+        &self.client
+    }
+
+    /// Whether there is a location to forecast for.
+    pub fn configured(&self) -> bool {
+        self.location.as_ref().is_some_and(|l| l.coords.is_some() || l.name.as_deref().is_some_and(|n| !n.is_empty()))
+    }
+
+    /// The held forecast, only if it is for the local day of `now_ms`.
+    pub fn today(&self, now_ms: i64) -> Option<Held> {
+        let held = self.held.lock().unwrap().clone()?;
+        (Some(held.raw.today.date) == local_date(now_ms)).then_some(held)
+    }
+
+    #[cfg(test)]
+    pub fn set_held_for_test(&self, h: Held) {
+        *self.held.lock().unwrap() = Some(h);
+    }
+
+    async fn resolve(&self) -> anyhow::Result<(f64, f64)> {
+        if let Some(c) = *self.coords.lock().unwrap() {
+            return Ok(c);
+        }
+        let name = self
+            .location
+            .as_ref()
+            .and_then(|l| l.name.as_deref())
+            .filter(|n| !n.is_empty())
+            .context("no location configured")?;
+        let place = match self.client.geocode(name).await {
+            Ok(p) => p,
+            Err(LookupError::NotFound) => anyhow::bail!("place not found"),
+            Err(LookupError::Unreachable(e)) => anyhow::bail!("geocoding unreachable: {e}"),
+        };
+        let c = (place.lat, place.lon);
+        *self.coords.lock().unwrap() = Some(c);
+        Ok(c)
+    }
+
+    /// Fetches a new forecast and calibrates it on the last `CALIBRATION_DAYS`
+    /// local days. On error the held forecast is left as it was.
+    pub async fn refresh(&self, now_ms: i64) -> anyhow::Result<()> {
+        let (lat, lon) = self.resolve().await?;
+        let raw = self.client.fetch(lat, lon, now_ms).await?;
+        let today = local_date(now_ms).with_context(|| format!("invalid time {now_ms}"))?;
+        let first = today - chrono::Days::new(CALIBRATION_DAYS as u64);
+        let (store, system, rad) = (self.store.clone(), self.system.clone(), raw.radiation.clone());
+        let calibration = tokio::task::spawn_blocking(move || -> anyhow::Result<Calibration> {
+            let edges = local_midnights(first, CALIBRATION_DAYS);
+            let samples = store.history(edges[0] - SLOT_S, edges[CALIBRATION_DAYS] - 1, usize::MAX)?;
+            let a = crate::energy::analyse(&samples, &edges, &system);
+            Ok(calibrate(&a.days, &rad))
+        })
+        .await
+        .context("calibration task failed")??;
+        *self.held.lock().unwrap() = Some(Held { raw, calibration });
+        Ok(())
+    }
+
+    /// Today's forecast, refreshed first if the held one is older than `max_age_ms`
+    /// (or missing). A failed refresh falls back to what is held for today.
+    pub async fn fresh(&self, now_ms: i64, max_age_ms: i64) -> Option<Held> {
+        if let Some(h) = self.today(now_ms).filter(|h| now_ms - h.raw.fetched_ms < max_age_ms) {
+            return Some(h);
+        }
+        if self.configured()
+            && let Err(e) = self.refresh(now_ms).await
+        {
+            tracing::warn!("forecast refresh failed: {e:#}");
+        }
+        self.today(now_ms)
+    }
+
+    /// Refreshes at start and every `REFRESH_EVERY` until `stop` is set.
+    pub async fn run(self: Arc<Self>, mut stop: watch::Receiver<bool>) {
+        if !self.configured() {
+            tracing::info!("forecast: no location set; disabled");
+            let _ = stop.wait_for(|s| *s).await;
+            return;
+        }
+        let mut every = tokio::time::interval(REFRESH_EVERY);
+        every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                _ = every.tick() => {}
+                _ = stop.wait_for(|s| *s) => return,
+            }
+            tokio::select! {
+                r = self.refresh(crate::clock::now_ms()) => {
+                    if let Err(e) = r {
+                        tracing::warn!("forecast refresh failed: {e:#}");
+                    }
+                }
+                _ = stop.wait_for(|s| *s) => return,
+            }
+        }
+    }
+}
+
+/// Today's forecast for the dashboard. Carries no location.
+pub fn dashboard_json(h: &Held, pv_kwp: Option<f64>) -> serde_json::Value {
+    let w = &h.raw.today;
+    let (text, emoji) = condition(w.code);
+    let factor = solar_factor(&h.calibration, pv_kwp);
+    let edges = local_midnights(w.date, 1);
+    let solar_kwh =
+        factor.map(|(f, _)| (f * radiation_between(&h.raw.radiation, edges[0], edges[1]) * 10.0).round() / 10.0);
+    json!({
+        "for_date": w.date.to_string(),
+        "code": w.code,
+        "condition": text,
+        "emoji": emoji,
+        "temp_min": w.temp_min,
+        "temp_max": w.temp_max,
+        "rain_pct": w.rain_pct,
+        "solar_kwh": solar_kwh,
+        "calibrated": factor.is_some_and(|(_, c)| c),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use axum::{Json, Router, extract::Query, routing::get};
-    use chrono::NaiveDate;
+    use chrono::{NaiveDate, TimeZone};
     use serde_json::json;
     use std::collections::HashMap;
 
@@ -254,6 +424,154 @@ mod tests {
         let base = serve(app).await;
         let c = Client::with_bases(&base, &base);
         assert!(matches!(c.geocode("Suburb Name").await, Err(LookupError::Unreachable(_))));
+    }
+
+    fn local_today(now_ms: i64) -> NaiveDate {
+        chrono::Local.timestamp_millis_opt(now_ms).single().unwrap().date_naive()
+    }
+
+    /// A forecast response whose last daily entry is `date` (UTC offset 0).
+    fn fixture_for(date: NaiveDate) -> serde_json::Value {
+        let t = date.and_time(chrono::NaiveTime::MIN).and_utc().timestamp();
+        json!({
+            "utc_offset_seconds": 0,
+            "daily": {
+                "time": [t],
+                "weather_code": [2],
+                "temperature_2m_max": [26.0],
+                "temperature_2m_min": [12.0],
+                "precipitation_probability_max": [20]
+            },
+            "hourly": {"time": [t + 3600 * 12], "shortwave_radiation": [600.0]}
+        })
+    }
+
+    fn held_for(date: NaiveDate, fetched_ms: i64) -> Held {
+        Held {
+            raw: RawForecast {
+                fetched_ms,
+                today: TodayWeather { date, code: 3, temp_min: 10.0, temp_max: 20.0, rain_pct: Some(40) },
+                radiation: vec![],
+            },
+            calibration: Calibration { factor: None, hours: 0, days: 0 },
+        }
+    }
+
+    fn tmp_store() -> (tempfile::TempDir, Store) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("f.db")).unwrap();
+        (dir, store)
+    }
+
+    fn coords() -> Option<Location> {
+        Some(Location { name: None, coords: Some((-26.5, 28.25)) })
+    }
+
+    #[test]
+    fn today_ignores_yesterdays_forecast() {
+        let (_d, store) = tmp_store();
+        let svc = ForecastService::new(Client::new(), coords(), store, SystemConfig::default());
+        let now = crate::clock::now_ms();
+        let today = local_today(now);
+        svc.set_held_for_test(held_for(today.pred_opt().unwrap(), now));
+        assert!(svc.today(now).is_none());
+        svc.set_held_for_test(held_for(today, now));
+        assert!(svc.today(now).is_some());
+    }
+
+    #[test]
+    fn configured_needs_a_name_or_coords() {
+        let (_d, store) = tmp_store();
+        let sys = SystemConfig::default();
+        assert!(!ForecastService::new(Client::new(), None, store.clone(), sys.clone()).configured());
+        let empty = Some(Location { name: None, coords: None });
+        assert!(!ForecastService::new(Client::new(), empty, store.clone(), sys.clone()).configured());
+        assert!(ForecastService::new(Client::new(), coords(), store, sys).configured());
+    }
+
+    #[test]
+    fn dashboard_json_shape() {
+        let today = NaiveDate::from_ymd_opt(2026, 11, 26).unwrap();
+        let mut h = held_for(today, 0);
+        let start = crate::reports::local_midnights(today, 1)[0];
+        h.raw.radiation = vec![(start, 999.0), (start + 3600 * 10, 500.0), (start + 3600 * 11, 300.0)];
+        let v = dashboard_json(&h, None);
+        assert_eq!(v["for_date"], "2026-11-26");
+        assert_eq!(v["condition"], "Overcast");
+        assert_eq!(v["rain_pct"], 40);
+        assert!(v["solar_kwh"].is_null());
+        assert_eq!(v["calibrated"], false);
+        h.calibration.factor = Some(0.01);
+        let v = dashboard_json(&h, None);
+        // 800 Wh/m² × 0.01 (the hour ending at midnight belongs to yesterday).
+        assert_eq!(v["solar_kwh"], 8.0);
+        assert_eq!(v["calibrated"], true);
+    }
+
+    #[tokio::test]
+    async fn refresh_against_mock_holds_today() {
+        let now = crate::clock::now_ms();
+        let today = local_today(now);
+        let app = Router::new().route("/v1/forecast", get(move || async move { Json(fixture_for(today)) }));
+        let base = serve(app).await;
+        let (_d, store) = tmp_store();
+        let svc = ForecastService::new(Client::with_bases(&base, &base), coords(), store, SystemConfig::default());
+        svc.refresh(now).await.unwrap();
+        let h = svc.today(now).expect("held for today");
+        assert_eq!(h.raw.today.code, 2);
+        assert_eq!(h.calibration.factor, None);
+        // fresh() returns the held one without refetching while it is young.
+        assert!(svc.fresh(now, 60_000).await.is_some());
+    }
+
+    #[tokio::test]
+    async fn refresh_geocodes_a_name_once() {
+        let now = crate::clock::now_ms();
+        let today = local_today(now);
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let h2 = hits.clone();
+        let app = Router::new()
+            .route(
+                "/v1/search",
+                get(move || {
+                    h2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    async { Json(json!({"results": [{"name": "Place", "latitude": -26.0, "longitude": 28.0}]})) }
+                }),
+            )
+            .route("/v1/forecast", get(move || async move { Json(fixture_for(today)) }));
+        let base = serve(app).await;
+        let (_d, store) = tmp_store();
+        let loc = Some(Location { name: Some("Suburb Name".into()), coords: None });
+        let svc = ForecastService::new(Client::with_bases(&base, &base), loc, store, SystemConfig::default());
+        svc.refresh(now).await.unwrap();
+        svc.refresh(now).await.unwrap();
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(svc.today(now).is_some());
+    }
+
+    #[tokio::test]
+    async fn refresh_failure_keeps_last_good() {
+        let now = crate::clock::now_ms();
+        let today = local_today(now);
+        let (_d, store) = tmp_store();
+        let dead = Client::with_bases("http://127.0.0.1:9", "http://127.0.0.1:9");
+        let svc = ForecastService::new(dead, coords(), store, SystemConfig::default());
+        svc.set_held_for_test(held_for(today, now - 3_600_000));
+        assert!(svc.refresh(now).await.is_err());
+        let h = svc.today(now).expect("last good kept");
+        assert_eq!(h.raw.fetched_ms, now - 3_600_000);
+        // fresh() tries again when it is stale, and still falls back to it.
+        assert!(svc.fresh(now, 60_000).await.is_some());
+    }
+
+    #[tokio::test]
+    async fn run_stops_when_asked() {
+        let (_d, store) = tmp_store();
+        let svc = ForecastService::new(Client::new(), None, store, SystemConfig::default());
+        let (stop, rx) = watch::channel(false);
+        let task = tokio::spawn(svc.run(rx));
+        stop.send(true).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), task).await.unwrap().unwrap();
     }
 
     #[tokio::test]

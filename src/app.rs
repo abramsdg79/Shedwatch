@@ -42,6 +42,8 @@ pub struct RunningApp {
     alerts: JoinHandle<()>,
     settings_log: JoinHandle<()>,
     scheduler: JoinHandle<()>,
+    /// Not a core task: the app runs on without a forecast.
+    forecast_task: JoinHandle<()>,
     /// The web app asks for a restart after settings are saved.
     restart_rx: Option<mpsc::UnboundedReceiver<()>>,
 }
@@ -80,6 +82,9 @@ impl RunningApp {
         let _ = self.alerts.await;
         let _ = self.settings_log.await;
         let _ = self.scheduler.await;
+        if let Err(e) = self.forecast_task.await {
+            tracing::error!("forecast task failed: {e}");
+        }
         tracing::info!("shutdown complete");
     }
 }
@@ -446,6 +451,14 @@ pub async fn start(cfg: Config) -> anyhow::Result<RunningApp> {
         store.clone(),
         stop_rx.clone(),
     ));
+    // Its own task, so a slow or failing forecast never holds anything up.
+    let forecast = crate::forecast::ForecastService::new(
+        crate::forecast::Client::new(),
+        cfg.system.location.clone(),
+        store.clone(),
+        cfg.system.clone(),
+    );
+    let forecast_task = tokio::spawn(forecast.clone().run(stop_rx.clone()));
     // The scheduler sends the capacity estimate; the alert task uses it.
     let (capacity_est, capacity_est_rx) = watch::channel::<Option<f64>>(None);
     let scheduler = tokio::spawn(crate::scheduler::run(
@@ -499,6 +512,7 @@ pub async fn start(cfg: Config) -> anyhow::Result<RunningApp> {
         setup_code: Default::default(),
         hash_permits: Arc::new(tokio::sync::Semaphore::new(1)),
         restart: restart_tx,
+        forecast,
     });
     let (http_stop, http_stop_rx) = oneshot::channel::<()>();
     let http = tokio::spawn(async move {
@@ -524,6 +538,7 @@ pub async fn start(cfg: Config) -> anyhow::Result<RunningApp> {
         alerts,
         settings_log,
         scheduler,
+        forecast_task,
         restart_rx: Some(restart_rx),
     })
 }

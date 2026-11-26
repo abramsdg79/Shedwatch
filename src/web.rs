@@ -22,6 +22,7 @@ use tokio_stream::wrappers::BroadcastStream;
 use crate::clock::now_ms;
 use crate::config::{SystemConfig, Tariff};
 use crate::energy::{Analysis, SLOT_S, analyse};
+use crate::forecast::{ForecastService, dashboard_json};
 use crate::poller::{SettingsSnapshot, Tick};
 use crate::store::Store;
 
@@ -52,12 +53,15 @@ pub struct AppState {
     pub hash_permits: std::sync::Arc<tokio::sync::Semaphore>,
     /// Asks the app to restart (to apply saved settings).
     pub restart: tokio::sync::mpsc::UnboundedSender<()>,
+    /// Today's weather forecast (refreshed by its own task).
+    pub forecast: std::sync::Arc<ForecastService>,
 }
 
 pub fn router(state: AppState) -> Router {
     std::sync::LazyLock::force(&STARTED_MS);
     Router::new()
         .route("/api/latest", get(latest))
+        .route("/api/forecast", get(forecast))
         .route("/api/live", get(live))
         .route("/api/history", get(history))
         .route("/api/events", get(events))
@@ -405,6 +409,15 @@ fn internal(e: impl std::fmt::Display) -> Response {
     api_error(StatusCode::INTERNAL_SERVER_ERROR, "internal error")
 }
 
+/// Today's forecast for the dashboard, or `null` without a location or a
+/// forecast for today. Never carries the location.
+async fn forecast(State(s): State<AppState>) -> Json<Option<serde_json::Value>> {
+    if !s.forecast.configured() {
+        return Json(None);
+    }
+    Json(s.forecast.today(now_ms()).map(|h| dashboard_json(&h, s.system.pv_kwp)))
+}
+
 async fn latest(State(s): State<AppState>) -> Json<Option<Tick>> {
     Json(s.latest.borrow().clone())
 }
@@ -586,6 +599,7 @@ async fn static_file(uri: Uri) -> Response {
 mod tests {
     use super::*;
     use crate::aggregate::Sample;
+    use crate::forecast::Client;
     use crate::event::{Event, EventKind};
     use crate::poller::{CommsStatus, Hub, HubWriter};
     use crate::source::SimSource;
@@ -614,6 +628,8 @@ mod tests {
         let store = Store::open(&dir.path().join("t.db")).unwrap();
         let (hub, writer) = Hub::new();
         let (restart_tx, restart_rx) = tokio::sync::mpsc::unbounded_channel();
+        let forecast =
+            ForecastService::new(Client::new(), effective.system.location.clone(), store.clone(), effective.system.clone());
         let state = AppState {
             hub_tx: hub.tx,
             latest: hub.latest,
@@ -626,6 +642,7 @@ mod tests {
             setup_code: Default::default(),
             hash_permits: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
             restart: restart_tx,
+            forecast,
         };
         let app = router(state.clone());
         Fx { app, state, store, writer, restart_rx, _dir: dir }
@@ -863,6 +880,65 @@ mod tests {
         let (s, b) = get(f.app, "/api/info").await;
         assert_eq!(s, StatusCode::OK);
         for k in ["location", "latitude", "longitude", "Suburb"] {
+            assert!(!b.contains(k), "{k} leaked: {b}");
+        }
+    }
+
+    /// The fixture with a configured forecast service (placeholder coordinates).
+    fn fx_forecast() -> Fx {
+        let mut f = fx();
+        let loc = crate::config::Location { name: Some("Suburb Name".into()), coords: Some((-26.5, 28.25)) };
+        f.state.forecast = ForecastService::new(Client::new(), Some(loc), f.store.clone(), f.state.system.clone());
+        f.app = router(f.state.clone());
+        f
+    }
+
+    fn held(date: chrono::NaiveDate) -> crate::forecast::Held {
+        let start = crate::reports::local_midnights(date, 1)[0];
+        crate::forecast::Held {
+            raw: crate::forecast::RawForecast {
+                fetched_ms: now_ms(),
+                today: crate::outlook::TodayWeather { date, code: 61, temp_min: 14.0, temp_max: 24.0, rain_pct: Some(70) },
+                radiation: vec![(start + 3600 * 12, 400.0)],
+            },
+            calibration: crate::outlook::Calibration { factor: Some(0.02), hours: 30, days: 5 },
+        }
+    }
+
+    fn local_today() -> chrono::NaiveDate {
+        chrono::Local::now().date_naive()
+    }
+
+    #[tokio::test]
+    async fn forecast_endpoint_null_when_unconfigured() {
+        let f = fx();
+        // Even a held forecast is not shown without a location.
+        f.state.forecast.set_held_for_test(held(local_today()));
+        let (s, b) = get(f.app, "/api/forecast").await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(b, "null");
+    }
+
+    #[tokio::test]
+    async fn forecast_today_ignores_yesterdays_forecast() {
+        let f = fx_forecast();
+        f.state.forecast.set_held_for_test(held(local_today().pred_opt().unwrap()));
+        let (s, b) = get(f.app, "/api/forecast").await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(b, "null");
+    }
+
+    #[tokio::test]
+    async fn forecast_endpoint_has_weather_no_location() {
+        let f = fx_forecast();
+        f.state.forecast.set_held_for_test(held(local_today()));
+        let (s, b) = get(f.app, "/api/forecast").await;
+        assert_eq!(s, StatusCode::OK);
+        let v: Value = serde_json::from_str(&b).unwrap();
+        assert_eq!(v["condition"], "Rain");
+        assert_eq!(v["solar_kwh"], 8.0);
+        assert_eq!(v["calibrated"], true);
+        for k in ["location", "latitude", "longitude", "label", "Suburb", "-26.5", "28.25"] {
             assert!(!b.contains(k), "{k} leaked: {b}");
         }
     }
