@@ -145,16 +145,35 @@ pub fn typical_load(days: &[Day]) -> Vec<Option<f64>> {
 
 /// Round unix s to the nearest half hour of local wall-clock time.
 fn round_half_hour_local(t: i64) -> i64 {
-    let off = Local
-        .timestamp_opt(t, 0)
-        .single()
-        .map_or(0, |d| i64::from(d.offset().fix().local_minus_utc()));
+    let off = local_offset(t);
     (t + off + 900).div_euclid(1800) * 1800 - off
+}
+
+/// Round unix s up to the next local half hour (unchanged if already on one).
+fn ceil_half_hour_local(t: i64) -> i64 {
+    let off = local_offset(t);
+    (t + off + 1799).div_euclid(1800) * 1800 - off
+}
+
+fn local_offset(t: i64) -> i64 {
+    Local.timestamp_opt(t, 0).single().map_or(0, |d| i64::from(d.offset().fix().local_minus_utc()))
+}
+
+/// SoC expected at sunset: `pct` rounded to 5, at least `soc` rounded down
+/// to 5 (never shown below now), at most 95 unless that floor is higher.
+fn reaches(soc: u8, pct: f64) -> Refill {
+    let floor = soc / 5 * 5;
+    let n = ((pct / 5.0).round() * 5.0).clamp(0.0, 95.0) as u8;
+    Refill::Reaches(n.max(floor))
 }
 
 /// Walk today's hours from `now_s` to `day_end_s`, putting the solar surplus
 /// over the typical load into the battery. `load` is W per hour slot from
 /// `day_start_s`; radiation is keyed by hour end.
+///
+/// Callers should give no refill verdict (pass no capacity) when the capacity
+/// is unknown. Defensively, a capacity that is <= 0 or not finite gives
+/// `Reaches` at the current SoC (rounded to 5).
 #[allow(clippy::too_many_arguments)]
 pub fn refill(
     now_s: i64,
@@ -168,6 +187,9 @@ pub fn refill(
 ) -> Refill {
     if soc >= 99 {
         return Refill::Full;
+    }
+    if !(capacity_kwh.is_finite() && capacity_kwh > 0.0) {
+        return reaches(soc, f64::from(soc));
     }
     let need = f64::from(100 - soc) / 100.0 * capacity_kwh;
     let by_end: HashMap<i64, f64> = rad.iter().copied().collect();
@@ -185,14 +207,14 @@ pub fn refill(
         let surplus = (factor * r * fraction - load_w / 1000.0 * fraction).max(0.0);
         if surplus > 0.0 && charged + surplus >= need {
             let at = t as f64 + (need - charged) / surplus * (hour_end - t) as f64;
-            return Refill::FullBy(round_half_hour_local(at.round() as i64) * 1000);
+            let at = round_half_hour_local(at.round() as i64).max(ceil_half_hour_local(now_s));
+            return Refill::FullBy(at * 1000);
         }
         charged += surplus;
         t = hour_end;
     }
     let pct = f64::from(soc) + charged / capacity_kwh * 100.0;
-    let round5 = ((pct / 5.0).round() * 5.0) as i64;
-    Refill::Reaches(round5.min(95) as u8)
+    reaches(soc, pct)
 }
 
 /// `≥ 10` → whole number, else one decimal.
@@ -209,8 +231,9 @@ pub fn morning_text(o: Option<&Outlook>) -> String {
     let mut weather = format!(
         "Today: {} · {:.0}–{:.0} °C",
         condition(w.code).0,
-        w.temp_min.round(),
-        w.temp_max.round()
+        // `+ 0.0` turns -0.0 into 0.0 so the line never shows "-0".
+        w.temp_min.round() + 0.0,
+        w.temp_max.round() + 0.0
     );
     if let Some(p) = w.rain_pct {
         weather.push_str(&format!(" · rain {p}%"));
@@ -465,6 +488,55 @@ mod tests {
         let start = local_s(D0, 0, 0);
         let r = refill(local_s(D0, 8, 0), 99, 10.0, 0.004, &[], start + 86_400, &load, start);
         assert_eq!(r, Refill::Full);
+    }
+
+    #[test]
+    fn refill_zero_capacity_reports_current_soc() {
+        let load = vec![Some(0.0); 24];
+        let start = local_s(D0, 0, 0);
+        let rad = rad_from_8(&[1000.0, 1000.0]);
+        for cap in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            let r = refill(local_s(D0, 8, 0), 62, cap, 0.004, &rad, start + 86_400, &load, start);
+            assert_eq!(r, Refill::Reaches(60), "cap {cap}");
+        }
+        let r = refill(local_s(D0, 8, 0), 98, 0.0, 0.004, &rad, start + 86_400, &load, start);
+        assert_eq!(r, Refill::Reaches(95));
+    }
+
+    #[test]
+    fn refill_full_by_never_before_now() {
+        let load = vec![Some(0.0); 24];
+        let start = local_s(D0, 0, 0);
+        // From 11:05, 1 kWh at 12 kWh/h fills in 5 min → 11:10, which would round to 11:00.
+        let rad = vec![(local_s(D0, 12, 0), 12.0 / 0.004)];
+        let r = refill(local_s(D0, 11, 5), 90, 10.0, 0.004, &rad, start + 86_400, &load, start);
+        assert_eq!(r, Refill::FullBy(local_s(D0, 11, 30) * 1000));
+    }
+
+    #[test]
+    fn refill_reaches_not_below_current_soc() {
+        let load = vec![Some(0.0); 24];
+        let start = local_s(D0, 0, 0);
+        let end = local_s(D0, 19, 0);
+        // No sun: 97% and 98% give 95 (the cap and the floor of SoC to 5), 61% gives 60.
+        assert_eq!(refill(local_s(D0, 8, 0), 97, 10.0, 0.004, &[], end, &load, start), Refill::Reaches(95));
+        assert_eq!(refill(local_s(D0, 8, 0), 98, 10.0, 0.004, &[], end, &load, start), Refill::Reaches(95));
+        assert_eq!(refill(local_s(D0, 8, 0), 61, 10.0, 0.004, &[], end, &load, start), Refill::Reaches(60));
+        // 62% + 0.5% → 62.5 rounds to 65 (round half up), never below 60.
+        let rad = rad_from_8(&[12.5]);
+        assert_eq!(refill(local_s(D0, 8, 0), 62, 10.0, 0.004, &rad, end, &load, start), Refill::Reaches(65));
+    }
+
+    #[test]
+    fn morning_text_no_negative_zero() {
+        let mut o = outlook(None, false, None, None);
+        // -0.4 rounds to -0.0, which `{:.0}` prints as "-0".
+        o.weather = TodayWeather { temp_min: -0.4, temp_max: -0.2, rain_pct: None, ..weather(None) };
+        assert_eq!(morning_text(Some(&o)), "Today: Partly cloudy · 0–0 °C");
+        o.weather.temp_max = 0.0;
+        assert_eq!(morning_text(Some(&o)), "Today: Partly cloudy · 0–0 °C");
+        o.weather.temp_min = -1.6;
+        assert_eq!(morning_text(Some(&o)), "Today: Partly cloudy · -2–0 °C");
     }
 
     fn weather(rain: Option<u8>) -> TodayWeather {
