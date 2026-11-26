@@ -320,15 +320,25 @@ fn request_restart(s: &AppState) -> Response {
 }
 
 /// Looks the System section's place name up (before anything is saved) when it
-/// changed or has no coordinates yet; clears the label when the name is cleared.
+/// changed or has no coordinates yet, and stores the name trimmed. Clearing the
+/// name clears the label, and also the coordinates when they are still the
+/// looked-up ones; different coordinates are kept as a coordinates-only setup.
 /// The name is never logged.
 async fn resolve_location(s: &AppState, spec: &mut crate::config::SystemSpec) -> Result<(), Response> {
     let new = spec.location.as_deref().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string);
+    spec.location = new.clone();
+    let current = &s.config.effective.system_spec;
     let Some(name) = new else {
+        let looked_up = current.location_label.is_some()
+            && spec.latitude == current.latitude
+            && spec.longitude == current.longitude;
+        if looked_up {
+            spec.latitude = None;
+            spec.longitude = None;
+        }
         spec.location_label = None;
         return Ok(());
     };
-    let current = &s.config.effective.system_spec;
     let unchanged = current.location.as_deref().is_some_and(|c| c.trim().eq_ignore_ascii_case(&name));
     if unchanged && spec.latitude.is_some() && spec.longitude.is_some() {
         if spec.location_label.is_none() {
@@ -898,7 +908,48 @@ mod tests {
         assert_eq!(v["latitude"], -26.5);
         assert_eq!(v["longitude"], 28.25);
         assert_eq!(v["location_label"], "Suburb, Province, Country");
+        assert_eq!(v["location"], "Suburb, City");
         assert!(f.restart_rx.try_recv().is_ok());
+    }
+
+    fn looked_up() -> crate::config::Config {
+        let mut cfg = crate::config::Config::default();
+        cfg.system_spec.location = Some("Suburb, Province".into());
+        cfg.system_spec.latitude = Some(-26.5);
+        cfg.system_spec.longitude = Some(28.25);
+        cfg.system_spec.location_label = Some("Suburb, Province, Country".into());
+        cfg
+    }
+
+    fn absent(v: &Value, k: &str) -> bool {
+        v.get(k).is_none_or(Value::is_null)
+    }
+
+    #[tokio::test]
+    async fn system_save_cleared_location_drops_looked_up_coords() {
+        let mut f = fx_geo("http://127.0.0.1:9", looked_up());
+        let cookie = setup(&f).await;
+        let body = json!({"location": "  ", "latitude": -26.5, "longitude": 28.25});
+        let r = send(&f.app, "PUT", "/api/config/system", Some(body), Some(&cookie), true).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+        let v = system_override(&f).expect("saved");
+        for k in ["location", "latitude", "longitude", "location_label"] {
+            assert!(absent(&v, k), "{k} kept: {v}");
+        }
+        assert!(f.restart_rx.try_recv().is_ok());
+    }
+
+    #[tokio::test]
+    async fn system_save_cleared_location_keeps_new_coords() {
+        let f = fx_geo("http://127.0.0.1:9", looked_up());
+        let cookie = setup(&f).await;
+        let body = json!({"location": "", "latitude": -30.0, "longitude": 25.5});
+        let r = send(&f.app, "PUT", "/api/config/system", Some(body), Some(&cookie), true).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+        let v = system_override(&f).expect("saved");
+        assert_eq!(v["latitude"], -30.0);
+        assert_eq!(v["longitude"], 25.5);
+        assert!(absent(&v, "location") && absent(&v, "location_label"), "{v}");
     }
 
     #[tokio::test]
