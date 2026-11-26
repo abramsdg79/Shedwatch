@@ -852,6 +852,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn info_hides_location() {
+        let mut cfg = crate::config::Config::default();
+        cfg.system_spec.location = Some("Suburb, City".into());
+        cfg.system_spec.latitude = Some(-26.1);
+        cfg.system_spec.longitude = Some(28.0);
+        cfg.system = cfg.system_spec.resolve().unwrap();
+        assert!(cfg.system.location.is_some());
+        let f = fx_with(cfg, crate::overrides::Sources::default());
+        let (s, b) = get(f.app, "/api/info").await;
+        assert_eq!(s, StatusCode::OK);
+        for k in ["location", "latitude", "longitude", "Suburb"] {
+            assert!(!b.contains(k), "{k} leaked: {b}");
+        }
+    }
+
+    #[tokio::test]
     async fn latest_null_before_first_tick() {
         let f = fx();
         let (s, b) = get(f.app, "/api/latest").await;

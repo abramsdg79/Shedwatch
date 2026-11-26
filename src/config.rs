@@ -194,6 +194,20 @@ pub struct SystemSpec {
     pub inverter: Vec<Inverter>,
     pub battery: Vec<Battery>,
     pub solar: Vec<SolarString>,
+    /// Where the system is, for the weather forecast.
+    pub location: Option<String>,
+    pub latitude: Option<f64>,
+    pub longitude: Option<f64>,
+    /// Name of the place the coordinates were looked up from.
+    pub location_label: Option<String>,
+}
+
+/// Where the system is: a place name, coordinates, or both.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Location {
+    pub name: Option<String>,
+    /// (latitude, longitude) in degrees.
+    pub coords: Option<(f64, f64)>,
 }
 
 fn check_date(field: &str, v: &Option<String>) -> anyhow::Result<()> {
@@ -237,6 +251,35 @@ impl SystemSpec {
         }
         let name = self.name.as_deref().map(str::trim).filter(|n| !n.is_empty());
         anyhow::ensure!(name.is_none_or(|n| n.chars().count() <= 40), "invalid config: system.name must be at most 40 characters");
+        let loc_name = self.location.as_deref().map(str::trim).filter(|n| !n.is_empty());
+        anyhow::ensure!(
+            loc_name.is_none_or(|n| n.chars().count() <= 100),
+            "invalid config: system location must be at most 100 characters"
+        );
+        anyhow::ensure!(
+            self.location_label.as_deref().is_none_or(|n| n.chars().count() <= 200),
+            "invalid config: system location_label must be at most 200 characters"
+        );
+        let coords = match (self.latitude, self.longitude) {
+            (None, None) => None,
+            (Some(lat), Some(lon)) => {
+                anyhow::ensure!(
+                    (-90.0..=90.0).contains(&lat),
+                    "invalid config: system latitude must be between -90 and 90"
+                );
+                anyhow::ensure!(
+                    (-180.0..=180.0).contains(&lon),
+                    "invalid config: system longitude must be between -180 and 180"
+                );
+                Some((lat, lon))
+            }
+            _ => anyhow::bail!("invalid config: system latitude and longitude must be set together"),
+        };
+        let location = if loc_name.is_none() && coords.is_none() {
+            None
+        } else {
+            Some(Location { name: loc_name.map(String::from), coords })
+        };
         let d = SystemConfig::default();
         let inverter_w = self.inverter_w.or_else(|| {
             sum_parts(self.inverter.iter().map(|v| v.rated_kw.map(|k| k * 1000.0 * f64::from(v.count))))
@@ -256,6 +299,7 @@ impl SystemSpec {
             inverter: self.inverter.clone(),
             battery: self.battery.clone(),
             solar: self.solar.clone(),
+            location,
         };
         validate_system(&sys)?;
         Ok(sys)
@@ -281,6 +325,9 @@ pub struct SystemConfig {
     pub inverter: Vec<Inverter>,
     pub battery: Vec<Battery>,
     pub solar: Vec<SolarString>,
+    /// Kept out of the unauthenticated `/api/info`.
+    #[serde(skip)]
+    pub location: Option<Location>,
 }
 
 impl Default for SystemConfig {
@@ -295,6 +342,7 @@ impl Default for SystemConfig {
             inverter: Vec::new(),
             battery: Vec::new(),
             solar: Vec::new(),
+            location: None,
         }
     }
 }
@@ -615,6 +663,41 @@ panel_w = 550
         let p = dir.path().join("c.toml");
         std::fs::write(&p, text).unwrap();
         Config::load(&p)
+    }
+
+    #[test]
+    fn location_parses_and_resolves() {
+        let c = load_str("[system]\nlocation = \"Suburb, City\"\nlatitude = -26.1\nlongitude = 28.0").unwrap();
+        assert_eq!(
+            c.system.location,
+            Some(Location { name: Some("Suburb, City".into()), coords: Some((-26.1, 28.0)) })
+        );
+    }
+
+    #[test]
+    fn location_name_only_has_no_coords() {
+        let c = load_str("[system]\nlocation = \"Suburb, City\"").unwrap();
+        assert_eq!(c.system.location, Some(Location { name: Some("Suburb, City".into()), coords: None }));
+        assert_eq!(load_str("[system]").unwrap().system.location, None);
+    }
+
+    #[test]
+    fn location_blank_resolves_to_none() {
+        assert_eq!(load_str("[system]\nlocation = \"  \"").unwrap().system.location, None);
+    }
+
+    #[test]
+    fn location_rejects_half_coords_and_out_of_range() {
+        let e = format!("{:#}", load_str("[system]\nlatitude = -26.1").unwrap_err());
+        assert!(e.contains("latitude and longitude"), "{e}");
+        assert!(load_str("[system]\nlongitude = 28.0").is_err());
+        assert!(load_str("[system]\nlatitude = 91\nlongitude = 0").is_err());
+        assert!(load_str("[system]\nlatitude = 0\nlongitude = -181").is_err());
+        assert!(load_str("[system]\nlatitude = -90\nlongitude = 180").is_ok());
+        let long = "x".repeat(101);
+        assert!(load_str(&format!("[system]\nlocation = \"{long}\"")).is_err());
+        let long = "x".repeat(201);
+        assert!(load_str(&format!("[system]\nlocation_label = \"{long}\"")).is_err());
     }
 
     #[test]
