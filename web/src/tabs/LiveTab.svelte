@@ -6,6 +6,7 @@
   import Timeline from '../components/Timeline.svelte'
   import TodayTiles from '../components/TodayTiles.svelte'
   import { api } from '../lib/api'
+  import { fetchForecast, type Forecast } from '../lib/forecast'
   import { nightsStore } from '../lib/nights.svelte'
   import { coalesce } from '../lib/coalesce'
   import { isLive, rangeBounds, rangeLabel, type Range } from '../lib/range'
@@ -63,6 +64,21 @@
     const id = setInterval(refreshRangeEvents, 30_000)
     return () => clearInterval(id)
   })
+  // Today's weather strip: held server-side, so a slow refresh is plenty.
+  // A failed fetch keeps the last value.
+  let forecast = $state.raw<Forecast | null>(null)
+  const refreshForecast = coalesce(async () => {
+    try {
+      forecast = await fetchForecast()
+    } catch (err) {
+      console.warn('could not load forecast', err)
+    }
+  })
+  $effect(() => {
+    untrack(refreshForecast)
+    const id = setInterval(refreshForecast, 15 * 60_000)
+    return () => clearInterval(id)
+  })
   // A grid change is logged after the debounce (5 s by default), so look again shortly after too.
   $effect(() => {
     if (gridConnected === null) return
@@ -73,7 +89,7 @@
 </script>
 
 <main class="top">
-  <PowerFlow {reading} {stale} />
+  <PowerFlow {reading} {stale} {forecast} />
   <div class="side">
     <TodayTiles {reading} {now} />
     <div class="runtime" class:first={outage}>

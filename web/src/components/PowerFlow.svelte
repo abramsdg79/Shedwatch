@@ -1,12 +1,18 @@
 <script lang="ts">
   import { flows, type Flow } from '../lib/flow'
+  import { forecastLines, type Forecast } from '../lib/forecast'
   import { power } from '../lib/format'
   import { DOT_PERIOD, TRICKLE_SPEED, advance, flowWidth } from '../lib/motion'
   import { flowSummary } from '../lib/summary'
   import type { Reading } from '../lib/types'
   import NodeIcon from './NodeIcon.svelte'
 
-  let { reading, stale }: { reading: Reading | null; stale: boolean } = $props()
+  let {
+    reading,
+    stale,
+    forecast = null,
+  }: { reading: Reading | null; stale: boolean; forecast?: Forecast | null } = $props()
+  const lines = $derived(forecast ? forecastLines(forecast) : null)
 
   type Key = 'pv' | 'grid' | 'battery' | 'load'
 
@@ -183,6 +189,13 @@
     <span class="name">Home</span>
     <span class="value mono">{lN}<small>{lU}</small></span>
   </div>
+
+  {#if lines}
+    <div class="weather">
+      <span class="wx">{lines.weather}</span>
+      {#if lines.solar}<span class="sol">{lines.solar}</span>{/if}
+    </div>
+  {/if}
 </figure>
 
 <style>
@@ -193,6 +206,8 @@
     --pad: 16px;
     padding: var(--pad);
     container-type: inline-size;
+    display: flex;
+    flex-direction: column;
     transition: opacity 0.4s, filter 0.4s;
   }
   .flow.stale {
@@ -276,6 +291,29 @@
   .bl, .br { top: calc(var(--pad) + 100cqi * 264 / 440); }
   @media (min-width: 900px) {
     .flow { --pad: 24px; }
+  }
+
+  .weather {
+    margin-top: auto;
+    padding-top: 12px;
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    gap: 4px 0;
+    font-size: clamp(0.6875rem, 2.5cqi, 0.8125rem);
+    color: var(--muted);
+    line-height: 1.5;
+  }
+  .sol {
+    margin-left: auto;
+    text-align: right;
+  }
+  @media (min-width: 380px) {
+    .wx + .sol {
+      border-left: 1px solid var(--line-strong);
+      padding-left: 0.9em;
+      margin-left: 0.9em;
+    }
   }
 
   .name {
