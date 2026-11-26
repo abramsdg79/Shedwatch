@@ -10,7 +10,7 @@ use serde_json::json;
 use tokio::sync::watch;
 
 use crate::config::{Location, SystemConfig};
-use crate::outlook::{Calibration, TodayWeather, calibrate, condition, radiation_between, solar_factor};
+use crate::outlook::{Calibration, TodayWeather, calibrate, condition, day_radiation, solar_factor};
 use crate::reports::local_midnights;
 use crate::store::Store;
 
@@ -187,18 +187,12 @@ pub fn parse_forecast(v: &serde_json::Value, fetched_ms: i64) -> anyhow::Result<
         .and_then(|x| x.as_f64())
         .map(|p| p.clamp(0.0, 100.0) as u8);
 
-    let mut radiation = Vec::new();
-    if let Some(h) = v.get("hourly") {
-        let ht = h.get("time").and_then(|x| x.as_array());
-        let hr = h.get("shortwave_radiation").and_then(|x| x.as_array());
-        if let (Some(ht), Some(hr)) = (ht, hr) {
-            for (t, r) in ht.iter().zip(hr) {
-                if let (Some(t), Some(r)) = (t.as_i64(), r.as_f64()) {
-                    radiation.push((t, r));
-                }
-            }
-        }
-    }
+    let hourly = v.get("hourly").context("no hourly block")?;
+    let ht = hourly.get("time").and_then(|x| x.as_array()).context("no hourly.time")?;
+    let hr = hourly.get("shortwave_radiation").and_then(|x| x.as_array()).context("no hourly.shortwave_radiation")?;
+    let radiation: Vec<(i64, f64)> =
+        ht.iter().zip(hr).filter_map(|(t, r)| Some((t.as_i64()?, r.as_f64()?))).collect();
+    anyhow::ensure!(!radiation.is_empty(), "no usable hourly.shortwave_radiation");
     Ok(RawForecast {
         fetched_ms,
         today: TodayWeather { date, code, temp_min, temp_max, rain_pct },
@@ -348,8 +342,8 @@ pub fn dashboard_json(h: &Held, pv_kwp: Option<f64>) -> serde_json::Value {
     let (text, emoji) = condition(w.code);
     let factor = solar_factor(&h.calibration, pv_kwp);
     let edges = local_midnights(w.date, 1);
-    let solar_kwh =
-        factor.map(|(f, _)| (f * radiation_between(&h.raw.radiation, edges[0], edges[1]) * 10.0).round() / 10.0);
+    let rad = day_radiation(&h.raw.radiation, edges[0], edges[1]);
+    let solar_kwh = factor.zip(rad).map(|((f, _), r)| (f * r * 10.0).round() / 10.0);
     json!({
         "for_date": w.date.to_string(),
         "code": w.code,
@@ -446,6 +440,19 @@ mod tests {
         assert_eq!(c.geocode("Nowhere").await, Err(LookupError::NotFound));
         let dead = Client::with_bases("http://127.0.0.1:9", "http://127.0.0.1:9");
         assert!(matches!(dead.geocode("x").await, Err(LookupError::Unreachable(_))));
+    }
+
+    #[test]
+    fn parse_forecast_without_radiation_errors() {
+        let mut v = fixture();
+        v.as_object_mut().unwrap().remove("hourly");
+        assert!(parse_forecast(&v, 0).is_err());
+        let mut v = fixture();
+        v["hourly"]["shortwave_radiation"] = json!([null, null, null]);
+        assert!(parse_forecast(&v, 0).is_err());
+        let mut v = fixture();
+        v["hourly"] = json!({"time": "x", "shortwave_radiation": 5});
+        assert!(parse_forecast(&v, 0).is_err());
     }
 
     /// A search mock that records each query's (name, count).
@@ -623,6 +630,9 @@ mod tests {
         // 800 Wh/m² × 0.01 (the hour ending at midnight belongs to yesterday).
         assert_eq!(v["solar_kwh"], 8.0);
         assert_eq!(v["calibrated"], true);
+        // No radiation hour inside today: unknown, not 0.
+        h.raw.radiation = vec![(start, 999.0)];
+        assert!(dashboard_json(&h, None)["solar_kwh"].is_null());
     }
 
     #[tokio::test]

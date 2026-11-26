@@ -122,6 +122,12 @@ pub fn radiation_between(rad: &Radiation, from_s: i64, to_s: i64) -> f64 {
     rad.iter().filter(|(end, _)| *end > from_s && *end <= to_s).map(|(_, r)| r).sum()
 }
 
+/// Like `radiation_between`, but None when no hour ends in the window, so a
+/// forecast without radiation for the day is not read as a sunless one.
+pub fn day_radiation(rad: &Radiation, from_s: i64, to_s: i64) -> Option<f64> {
+    rad.iter().any(|(end, _)| *end > from_s && *end <= to_s).then(|| radiation_between(rad, from_s, to_s))
+}
+
 fn median(mut v: Vec<f64>) -> Option<f64> {
     if v.is_empty() {
         return None;
@@ -405,6 +411,8 @@ mod tests {
         assert_eq!(radiation_between(&rad, local_s(D0, 7, 0), local_s(D0, 8, 0)), 200.0);
         assert_eq!(radiation_between(&rad, local_s(D0, 6, 0), local_s(D0, 9, 0)), 700.0);
         assert_eq!(radiation_between(&rad, local_s(D0, 8, 0), local_s(D0, 8, 30)), 0.0);
+        assert_eq!(day_radiation(&rad, local_s(D0, 6, 0), local_s(D0, 9, 0)), Some(700.0));
+        assert_eq!(day_radiation(&rad, local_s(D0, 9, 0), local_s(D0, 12, 0)), None);
     }
 
     #[test]

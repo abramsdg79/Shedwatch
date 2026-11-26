@@ -18,7 +18,7 @@ use crate::discord::DiscordHandle;
 use crate::energy::{Analysis, analyse};
 use crate::event::{Event, EventKind};
 use crate::forecast::{ForecastService, Held};
-use crate::outlook::{Outlook, morning_data, morning_text, radiation_between, refill, solar_factor, typical_load};
+use crate::outlook::{Outlook, day_radiation, morning_data, morning_text, refill, solar_factor, typical_load};
 use crate::poller::SettingsSnapshot;
 use crate::reports::{MIN_NIGHT_COVERAGE, daily_summary, due, evening_check, local_midnights};
 use crate::store::Store;
@@ -159,8 +159,8 @@ fn build_outlook(
     let (day_start, day_end) = (edges[0], edges[1]);
     let rad = &h.raw.radiation;
     let factor = solar_factor(&h.calibration, pv_kwp);
-    let solar_kwh = factor.map(|(f, _)| f * radiation_between(rad, day_start, day_end));
-    let refill = match (soc, capacity_kwh, factor) {
+    let solar_kwh = factor.zip(day_radiation(rad, day_start, day_end)).map(|((f, _), r)| f * r);
+    let refill = match (soc, capacity_kwh, factor.filter(|_| solar_kwh.is_some())) {
         (Some(soc), Some(cap), Some((f, _))) => {
             Some(refill(now_ms.div_euclid(1000), soc, cap, f, rad, day_end, load, day_start))
         }
@@ -177,7 +177,8 @@ fn build_outlook(
 
 /// Today's outlook for the morning summary: the forecast refreshed if older
 /// than 30 min, plus the battery state from the store. None when no forecast
-/// is available or the whole step takes longer than `MORNING_TIMEOUT`.
+/// is available or the whole step takes longer than `MORNING_TIMEOUT`. If the
+/// battery state can't be read the weather and solar still go out, without SoC.
 async fn morning_outlook(
     store: &Store,
     system: &SystemConfig,
@@ -193,7 +194,9 @@ async fn morning_outlook(
             let soc = latest_state(&st, now_ms)?.map(|(soc, _)| soc);
             Ok((capacity, typical_load(&a.days), soc))
         })
-        .await?;
+        .await
+        // `blocking` has logged the error (it never carries the location).
+        .unwrap_or_else(|| (system.battery_kwh, Vec::new(), None));
         Some(build_outlook(&h, system.pv_kwp, soc, capacity, &load, now_ms))
     };
     match tokio::time::timeout(MORNING_TIMEOUT, step).await {
@@ -558,21 +561,53 @@ mod tests {
         assert!(ev.data.get("forecast").is_none());
     }
 
+    fn held_today(now: i64, radiation: bool) -> crate::forecast::Held {
+        let date = local_day(now).unwrap();
+        let start = local_midnights(date, 1)[0];
+        let rad = if radiation {
+            (1..=24).map(|h| (start + h * 3600, if (8..=16).contains(&h) { 600.0 } else { 0.0 })).collect()
+        } else {
+            // Only yesterday's last hour: nothing for today.
+            vec![(start, 500.0)]
+        };
+        crate::forecast::Held {
+            raw: crate::forecast::RawForecast {
+                fetched_ms: now,
+                today: crate::outlook::TodayWeather { date, code: 0, temp_min: 12.0, temp_max: 26.0, rain_pct: Some(10) },
+                radiation: rad,
+            },
+            calibration: crate::outlook::Calibration { factor: Some(0.004), hours: 40, days: 5 },
+        }
+    }
+
+    #[test]
+    fn outlook_without_battery_state_keeps_solar() {
+        let now = now_ms();
+        let o = build_outlook(&held_today(now, true), None, None, None, &[], now);
+        assert_eq!(o.soc, None);
+        assert!(o.refill.is_none());
+        assert!((o.solar_kwh.unwrap() - 21.6).abs() < 1e-9, "{o:?}");
+        let text = morning_text(Some(&o));
+        assert!(text.contains("Solar ≈ 22 kWh"), "{text}");
+        assert!(!text.contains("battery"), "{text}");
+    }
+
+    #[test]
+    fn outlook_without_radiation_for_today_has_no_solar() {
+        let now = now_ms();
+        let o = build_outlook(&held_today(now, false), None, Some(50), Some(10.0), &[], now);
+        assert_eq!(o.solar_kwh, None);
+        assert!(o.refill.is_none());
+        let text = morning_text(Some(&o));
+        assert!(!text.contains("Solar"), "{text}");
+    }
+
     #[tokio::test]
     async fn summary_includes_outlook_when_held() {
         let (_d, store) = tmp();
         let svc = forecast_svc(&store, coords());
         let now = now_ms();
-        let date = local_day(now).unwrap();
-        let start = local_midnights(date, 1)[0];
-        svc.set_held_for_test(crate::forecast::Held {
-            raw: crate::forecast::RawForecast {
-                fetched_ms: now,
-                today: crate::outlook::TodayWeather { date, code: 0, temp_min: 12.0, temp_max: 26.0, rain_pct: Some(10) },
-                radiation: (1..=24).map(|h| (start + h * 3600, if (8..=16).contains(&h) { 600.0 } else { 0.0 })).collect(),
-            },
-            calibration: crate::outlook::Calibration { factor: Some(0.004), hours: 40, days: 5 },
-        });
+        svc.set_held_for_test(held_today(now, true));
         store.insert_sample(&sample(now / 1000 - 30, 60)).unwrap();
         let sys = SystemConfig { battery_kwh: Some(10.0), ..SystemConfig::default() };
         let o = morning_outlook(&store, &sys, &svc, now).await.expect("outlook");
