@@ -319,6 +319,37 @@ fn request_restart(s: &AppState) -> Response {
     Json(json!({ "restarting": true })).into_response()
 }
 
+/// Looks the System section's place name up (before anything is saved) when it
+/// changed or has no coordinates yet; clears the label when the name is cleared.
+/// The name is never logged.
+async fn resolve_location(s: &AppState, spec: &mut crate::config::SystemSpec) -> Result<(), Response> {
+    let new = spec.location.as_deref().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string);
+    let Some(name) = new else {
+        spec.location_label = None;
+        return Ok(());
+    };
+    let current = &s.config.effective.system_spec;
+    let unchanged = current.location.as_deref().is_some_and(|c| c.trim().eq_ignore_ascii_case(&name));
+    if unchanged && spec.latitude.is_some() && spec.longitude.is_some() {
+        return Ok(());
+    }
+    match s.forecast.client().geocode(&name).await {
+        Ok(p) => {
+            spec.latitude = Some(p.lat);
+            spec.longitude = Some(p.lon);
+            spec.location_label = Some(p.label);
+            Ok(())
+        }
+        Err(crate::forecast::LookupError::NotFound) => {
+            Err(api_error(StatusCode::BAD_REQUEST, &format!("No place found for \"{name}\"")))
+        }
+        Err(crate::forecast::LookupError::Unreachable(_)) => Err(api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Couldn't look up the location (no internet?); try again",
+        )),
+    }
+}
+
 async fn config_put(
     State(s): State<AppState>,
     Path(section): Path<String>,
@@ -335,10 +366,15 @@ async fn config_put(
         );
     }
     let text = String::from_utf8_lossy(&body);
-    let parsed = match crate::overrides::parse_section(&section, &text) {
+    let mut parsed = match crate::overrides::parse_section(&section, &text) {
         Ok(p) => p,
         Err(e) => return api_error(StatusCode::BAD_REQUEST, &format!("{e:#}").replace("invalid config: ", "")),
     };
+    if let crate::overrides::Section::System(spec) = &mut parsed {
+        if let Err(r) = resolve_location(&s, spec).await {
+            return r;
+        }
+    }
     let json = match parsed.to_json() {
         Ok(j) => j,
         Err(e) => return internal(e),
@@ -811,6 +847,94 @@ mod tests {
         assert_eq!(reset.status, StatusCode::OK);
         assert!(f.store.get_overrides().unwrap().is_empty());
         assert!(f.restart_rx.try_recv().is_ok(), "restart after reset");
+    }
+
+    /// A fixture whose forecast client talks to `geo` for lookups.
+    fn fx_geo(geo: &str, effective: crate::config::Config) -> Fx {
+        let mut f = fx_with(effective, crate::overrides::Sources::default());
+        f.state.forecast = ForecastService::new(
+            Client::with_bases(geo, geo),
+            None,
+            f.store.clone(),
+            f.state.system.clone(),
+        );
+        f.app = router(f.state.clone());
+        f
+    }
+
+    async fn geo_mock(found: bool) -> wiremock::MockServer {
+        use wiremock::matchers::path;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        let body = if found {
+            json!({"results": [{"name": "Suburb", "admin1": "Province", "country": "Country", "latitude": -26.5, "longitude": 28.25}]})
+        } else {
+            json!({})
+        };
+        Mock::given(path("/v1/search")).respond_with(ResponseTemplate::new(200).set_body_json(body)).mount(&server).await;
+        server
+    }
+
+    fn system_override(f: &Fx) -> Option<Value> {
+        f.store
+            .get_overrides()
+            .unwrap()
+            .into_iter()
+            .find(|(k, _)| k == "system")
+            .map(|(_, v)| serde_json::from_str(&v).unwrap())
+    }
+
+    #[tokio::test]
+    async fn system_save_geocodes_new_location() {
+        let server = geo_mock(true).await;
+        let mut f = fx_geo(&server.uri(), crate::config::Config::default());
+        let cookie = setup(&f).await;
+        let r = send(&f.app, "PUT", "/api/config/system", Some(json!({"location": " Suburb, City "})), Some(&cookie), true).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+        let v = system_override(&f).expect("saved");
+        assert_eq!(v["latitude"], -26.5);
+        assert_eq!(v["longitude"], 28.25);
+        assert_eq!(v["location_label"], "Suburb, Province, Country");
+        assert!(f.restart_rx.try_recv().is_ok());
+    }
+
+    #[tokio::test]
+    async fn system_save_unknown_place_is_400_and_not_saved() {
+        let server = geo_mock(false).await;
+        let mut f = fx_geo(&server.uri(), crate::config::Config::default());
+        let cookie = setup(&f).await;
+        let r = send(&f.app, "PUT", "/api/config/system", Some(json!({"location": "Suburb, City"})), Some(&cookie), true).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+        let msg = serde_json::from_str::<Value>(&r.body).unwrap()["error"].as_str().unwrap().to_string();
+        assert_eq!(msg, "No place found for \"Suburb, City\"");
+        assert!(system_override(&f).is_none());
+        assert!(f.restart_rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn system_save_unreachable_is_503_and_not_saved() {
+        let mut f = fx_geo("http://127.0.0.1:9", crate::config::Config::default());
+        let cookie = setup(&f).await;
+        let r = send(&f.app, "PUT", "/api/config/system", Some(json!({"location": "Suburb, City"})), Some(&cookie), true).await;
+        assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{}", r.body);
+        assert!(r.body.contains("Couldn't look up the location (no internet?); try again"), "{}", r.body);
+        assert!(system_override(&f).is_none());
+        assert!(f.restart_rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn system_save_unchanged_location_needs_no_lookup() {
+        let mut cfg = crate::config::Config::default();
+        cfg.system_spec.location = Some("Suburb, City".into());
+        cfg.system_spec.latitude = Some(-26.5);
+        cfg.system_spec.longitude = Some(28.25);
+        let mut f = fx_geo("http://127.0.0.1:9", cfg);
+        let cookie = setup(&f).await;
+        let body = json!({"name": "Cabin", "location": "suburb, city", "latitude": -26.5, "longitude": 28.25});
+        let r = send(&f.app, "PUT", "/api/config/system", Some(body), Some(&cookie), true).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+        assert!(system_override(&f).is_some());
+        assert!(f.restart_rx.try_recv().is_ok());
     }
 
     #[tokio::test]
