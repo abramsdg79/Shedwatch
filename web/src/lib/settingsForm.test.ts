@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { blankBattery, numOrNull, parseThresholds, tidyAlerts, tidySystem, tidyTariffs } from './settingsForm'
+import { blankBattery, numOrNull, parseThresholds, setLocation, tidyAlerts, tidySystem, tidyTariffs } from './settingsForm'
 import type { AlertsSettings, SystemSettings } from './types'
 
 describe('numOrNull', () => {
@@ -52,12 +52,12 @@ describe('tidySystem location', () => {
     inverter: [], battery: [], solar: [],
   }
   it('round-trips the four fields', () => {
-    const s = { ...base, location: 'Suburb, City', latitude: -26.2, longitude: 28.04, location_label: 'Suburb, City, Country' }
+    const s = { ...base, location: 'Suburb, Province', latitude: -26.2, longitude: 28.04, location_label: 'Suburb, Province, Country' }
     const t = tidySystem(s)
-    expect(t.location).toBe('Suburb, City')
+    expect(t.location).toBe('Suburb, Province')
     expect(t.latitude).toBe(-26.2)
     expect(t.longitude).toBe(28.04)
-    expect(t.location_label).toBe('Suburb, City, Country')
+    expect(t.location_label).toBe('Suburb, Province, Country')
   })
   it('blank strings become null', () => {
     const t = tidySystem({ ...base, location: '  ', latitude: '' as unknown as null, longitude: '' as unknown as null, location_label: '' })
@@ -67,6 +67,28 @@ describe('tidySystem location', () => {
     const t = tidySystem({ ...base, latitude: '-26.2' as unknown as number, longitude: '28.04' as unknown as number })
     expect(t.latitude).toBe(-26.2)
     expect(t.longitude).toBe(28.04)
+  })
+})
+
+describe('setLocation', () => {
+  const looked = (): SystemSettings => ({
+    name: null, inverter_w: null, battery_kwh: null, pv_kwp: null, shutdown_soc: null, efficiency: null,
+    location: 'Suburb, Province', latitude: -26.5, longitude: 28.25, location_label: 'Suburb, Province, Country',
+    inverter: [], battery: [], solar: [],
+  })
+  it('clearing the name clears the coordinates and label', () => {
+    for (const blank of ['', '   ', null]) {
+      const s = looked()
+      setLocation(s, blank)
+      expect([s.latitude, s.longitude, s.location_label]).toEqual([null, null, null])
+      expect(s.location).toBe(blank)
+    }
+  })
+  it('editing the name keeps them (the server looks the new one up)', () => {
+    const s = looked()
+    setLocation(s, 'Suburb, Prov')
+    expect(s.location).toBe('Suburb, Prov')
+    expect([s.latitude, s.longitude]).toEqual([-26.5, 28.25])
   })
 })
 

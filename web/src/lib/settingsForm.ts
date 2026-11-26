@@ -28,6 +28,18 @@ const dates = (p: { installed: string | null; warranty_until: string | null }) =
 const isEmpty = (o: object) =>
   Object.entries(o).every(([k, v]) => k === 'count' || v === null)
 
+/** Sets the Location field. Clearing it also clears the coordinates and the
+ * found label, so the save turns the forecast off rather than keeping the
+ * looked-up place. */
+export function setLocation(s: SystemSettings, location: string | null): void {
+  s.location = location
+  if (!location || !location.trim()) {
+    s.latitude = null
+    s.longitude = null
+    s.location_label = null
+  }
+}
+
 /** The System form as the server expects it: blanks are null, empty parts dropped. */
 export function tidySystem(s: SystemSettings): SystemSettings {
   const inverter = s.inverter

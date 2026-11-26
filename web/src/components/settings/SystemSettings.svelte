@@ -1,6 +1,6 @@
 <script lang="ts">
   import { untrack } from 'svelte'
-  import { blankBattery, blankInverter, blankSolar, tidySystem } from '../../lib/settingsForm'
+  import { blankBattery, blankInverter, blankSolar, setLocation, tidySystem } from '../../lib/settingsForm'
   import type { SettingsSource, SystemSettings } from '../../lib/types'
   import SectionHead from './SectionHead.svelte'
 
@@ -40,7 +40,7 @@
   >
     <div class="grid">
       <label class="wide">Name <input bind:value={s.name} maxlength="40" placeholder="Shedwatch" /></label>
-      <label class="wide">Location <input bind:value={s.location} maxlength="100" placeholder="Suburb, Province" /></label>
+      <label class="wide">Location <input bind:value={() => s.location, (v) => setLocation(s, v)} maxlength="100" placeholder="Suburb, Province" /></label>
       <p class="hint wide">For the morning forecast; looked up when you save.</p>
       <label>Latitude <input type="number" step="any" bind:value={s.latitude} /></label>
       <label>Longitude <input type="number" step="any" bind:value={s.longitude} /></label>
