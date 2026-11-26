@@ -8,6 +8,7 @@ pub mod cost;
 pub mod discord;
 pub mod energy;
 pub mod event;
+pub mod forecast;
 pub mod outage_summary;
 pub mod outlook;
 pub mod overrides;
