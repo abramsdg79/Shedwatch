@@ -44,6 +44,10 @@ export function tidySystem(s: SystemSettings): SystemSettings {
     .filter((p) => !isEmpty(p))
   return {
     name: str(s.name),
+    location: str(s.location),
+    latitude: numOrNull(s.latitude),
+    longitude: numOrNull(s.longitude),
+    location_label: str(s.location_label),
     inverter_w: numOrNull(s.inverter_w),
     battery_kwh: numOrNull(s.battery_kwh),
     pv_kwp: numOrNull(s.pv_kwp),

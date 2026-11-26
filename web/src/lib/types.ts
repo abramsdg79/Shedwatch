@@ -218,6 +218,10 @@ export interface SystemInfo extends SystemSpec {
 /** `[system]` as entered (Settings): totals null = worked out from the parts. */
 export interface SystemSettings {
   name: string | null
+  location: string | null
+  latitude: number | null
+  longitude: number | null
+  location_label: string | null
   inverter_w: number | null
   battery_kwh: number | null
   pv_kwp: number | null

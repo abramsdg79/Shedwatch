@@ -30,16 +30,43 @@ describe('tidySystem', () => {
   it('blanks become null, counts default to 1, empty parts are dropped', () => {
     const s: SystemSettings = {
       name: '  Home ', inverter_w: null, battery_kwh: '' as unknown as null, pv_kwp: null, shutdown_soc: null, efficiency: null,
+      location: null, latitude: null, longitude: null, location_label: null,
       inverter: [{ make: '', model: '5K', rated_kw: '5' as unknown as number, count: 0, installed: '', warranty_until: '2034-03-01' }],
       battery: [blankBattery()],
       solar: [],
     }
     expect(tidySystem(s)).toEqual({
       name: 'Home', inverter_w: null, battery_kwh: null, pv_kwp: null, shutdown_soc: null, efficiency: null,
+      location: null, latitude: null, longitude: null, location_label: null,
       inverter: [{ make: null, model: '5K', rated_kw: 5, count: 1, installed: null, warranty_until: '2034-03-01' }],
       battery: [],
       solar: [],
     })
+  })
+})
+
+describe('tidySystem location', () => {
+  const base: SystemSettings = {
+    name: null, inverter_w: null, battery_kwh: null, pv_kwp: null, shutdown_soc: null, efficiency: null,
+    location: null, latitude: null, longitude: null, location_label: null,
+    inverter: [], battery: [], solar: [],
+  }
+  it('round-trips the four fields', () => {
+    const s = { ...base, location: 'Suburb, City', latitude: -26.2, longitude: 28.04, location_label: 'Suburb, City, Country' }
+    const t = tidySystem(s)
+    expect(t.location).toBe('Suburb, City')
+    expect(t.latitude).toBe(-26.2)
+    expect(t.longitude).toBe(28.04)
+    expect(t.location_label).toBe('Suburb, City, Country')
+  })
+  it('blank strings become null', () => {
+    const t = tidySystem({ ...base, location: '  ', latitude: '' as unknown as null, longitude: '' as unknown as null, location_label: '' })
+    expect([t.location, t.latitude, t.longitude, t.location_label]).toEqual([null, null, null, null])
+  })
+  it('numeric strings become numbers', () => {
+    const t = tidySystem({ ...base, latitude: '-26.2' as unknown as number, longitude: '28.04' as unknown as number })
+    expect(t.latitude).toBe(-26.2)
+    expect(t.longitude).toBe(28.04)
   })
 })
 
