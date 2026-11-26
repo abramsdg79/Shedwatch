@@ -87,6 +87,10 @@ pub struct Day {
     pub outage_soc_drop: u8,
     /// Mean home load (W) per hour slot `[start + h*3600, +3600)`; None under 50% coverage.
     pub load_hourly: Vec<Option<f64>>,
+    /// Mean solar (W) per hour slot, same rule as `load_hourly`.
+    pub pv_hourly: Vec<Option<f64>>,
+    /// Per hour slot: any sample had the battery full (SoC >= FULL_SOC).
+    pub full_hourly: Vec<bool>,
     /// Solar per string, integrated from the samples.
     pub pv1_kwh: f64,
     pub pv2_kwh: f64,
@@ -161,7 +165,8 @@ pub fn analyse(samples: &[Sample], edges: &[i64], system: &SystemConfig) -> Anal
     let mut days: Vec<Day> = (0..n_days)
         .map(|i| Day { start: edges[i], end: edges[i + 1], ..Default::default() })
         .collect();
-    let mut hourly = vec![[(0.0f64, 0u32); 24]; n_days];
+    // Per hour: (load sum, solar sum, sample count, battery full).
+    let mut hourly = vec![[(0.0f64, 0.0f64, 0u32, false); 24]; n_days];
     // Index range of each day's samples.
     let mut ranges = vec![(0usize, 0usize); n_days];
     let day_of = |ts: i64| -> Option<usize> {
@@ -219,7 +224,9 @@ pub fn analyse(samples: &[Sample], edges: &[i64], system: &SystemConfig) -> Anal
         if h < 24 {
             let c = &mut hourly[di][h];
             c.0 += s.load_w as f64;
-            c.1 += 1;
+            c.1 += pv.max(0.0);
+            c.2 += 1;
+            c.3 |= s.soc >= FULL_SOC;
         }
 
         // Counters: rises since the previous sample; a drop is the daily reset.
@@ -298,7 +305,12 @@ pub fn analyse(samples: &[Sample], edges: &[i64], system: &SystemConfig) -> Anal
     end_run(&mut run);
 
     for ((d, hs), t) in days.iter_mut().zip(&hourly).zip(throttled) {
-        d.load_hourly = hs.iter().map(|&(sum, n)| (n >= HOUR_MIN_SAMPLES).then(|| sum / f64::from(n))).collect();
+        let mean = |pick: fn(&(f64, f64, u32, bool)) -> f64| -> Vec<Option<f64>> {
+            hs.iter().map(|c| (c.2 >= HOUR_MIN_SAMPLES).then(|| pick(c) / f64::from(c.2))).collect()
+        };
+        d.load_hourly = mean(|c| c.0);
+        d.pv_hourly = mean(|c| c.1);
+        d.full_hourly = hs.iter().map(|c| c.3).collect();
         let slots = ((d.end - d.start) / SLOT_S).max(1) as f64;
         d.coverage = (d.coverage / slots).min(1.0);
         d.throttled_kwh = (d.coverage >= THROTTLED_MIN_COVERAGE).then_some(t);
@@ -498,6 +510,20 @@ mod tests {
         assert_eq!(h[0], Some(500.0));
         assert_eq!(h[1], None);
         assert_eq!(h[2], None);
+    }
+
+    #[test]
+    fn pv_hourly_and_full_hourly() {
+        let h = 3600;
+        let mut v: Vec<Sample> = (0..120).map(|k| s(9 * h + k * SLOT_S, 1200.0, 500.0, 0.0, 0.0, 80)).collect();
+        v.extend((0..120).map(|k| s(10 * h + k * SLOT_S, 2000.0, 500.0, 0.0, 0.0, if k == 5 { 100 } else { 80 })));
+        v.push(s(11 * h, 900.0, 500.0, 0.0, 0.0, 80));
+        let d = &analyse(&v, &[0, DAY], &sys()).days[0];
+        assert_eq!(d.pv_hourly[9], Some(1200.0));
+        assert_eq!(d.pv_hourly[10], Some(2000.0));
+        assert_eq!(d.pv_hourly[11], None);
+        assert!(!d.full_hourly[9] && d.full_hourly[10]);
+        assert_eq!((d.pv_hourly.len(), d.full_hourly.len()), (24, 24));
     }
 
     #[test]
