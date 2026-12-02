@@ -1,0 +1,9 @@
+Shedwatch
+Copyright (c) 2026 abramsdg79
+
+The MIT licence in LICENSE covers this repository, with one exception.
+
+The files in deploy/uport1150-rs485/ are a modified copy of the
+Linux kernel's ti_usb_3410_5052 driver and are licensed under the GNU General
+Public License, version 2 or later (GPL-2.0-or-later). See
+deploy/uport1150-rs485/COPYING. The MIT licence does not apply to them.

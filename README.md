@@ -188,7 +188,7 @@ Reads the inverter once and prints values; compare with the inverter screen (che
 When, or whether, this happens depends on time, components and other systems to test with.
 
 ## Licence
-MIT, see [LICENSE](LICENSE). Exception: the patched kernel driver in [deploy/uport1150-rs485/](deploy/uport1150-rs485/) is GPL-2.0-or-later, like the Linux driver it is based on (see its [COPYING](deploy/uport1150-rs485/COPYING)).
+MIT, see [LICENSE](LICENSE) and [NOTICE](NOTICE). Exception: the patched kernel driver in [deploy/uport1150-rs485/](deploy/uport1150-rs485/) is GPL-2.0-or-later, like the Linux driver it is based on (see its [COPYING](deploy/uport1150-rs485/COPYING)).
 
 ## Disclaimer
 - **Not affiliated.** This is an independent hobby project. It is not made, endorsed or supported by Sunsynk, Deye, Moxa or Discord. Product names are trademarks of their owners and are used only to say what this works with.
