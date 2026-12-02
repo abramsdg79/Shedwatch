@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { blankBattery, numOrNull, parseThresholds, setLocation, tidyAlerts, tidySystem, tidyTariffs } from './settingsForm'
+import { accessStatusText, blankBattery, numOrNull, parseThresholds, setLocation, tidyAlerts, tidySystem, tidyTariffs } from './settingsForm'
 import type { AlertsSettings, SystemSettings } from './types'
 
 describe('numOrNull', () => {
@@ -104,5 +104,12 @@ describe('tidyTariffs', () => {
     expect(
       tidyTariffs([{ from: '2026-07-01', vat: '0.15' as unknown as number, fixed_monthly: 210, fixed_daily: 0, blocks: [['350', '2.9'] as unknown as [number, number], [null, null] as unknown as [number, number]] }]),
     ).toEqual([{ from: '2026-07-01', vat: 0.15, fixed_monthly: 210, fixed_daily: 0, blocks: [[350, 2.9]] }])
+  })
+})
+
+describe('accessStatusText', () => {
+  it('says whether viewing needs a login', () => {
+    expect(accessStatusText(false)).toBe('Dashboard is open to anyone who can reach it.')
+    expect(accessStatusText(true)).toBe('Viewing needs a login.')
   })
 })

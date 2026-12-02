@@ -95,3 +95,8 @@ export function tidyTariffs(ts: Tariff[]): Tariff[] {
       .map(([size, price]) => [size ?? 0, price as number] as [number, number]),
   }))
 }
+
+/** The Access section's status line. */
+export function accessStatusText(locked: boolean): string {
+  return locked ? 'Viewing needs a login.' : 'Dashboard is open to anyone who can reach it.'
+}

@@ -1,9 +1,11 @@
 <script lang="ts">
+  import AccessSettings from '../components/settings/AccessSettings.svelte'
   import AlertsSettings from '../components/settings/AlertsSettings.svelte'
   import DiscordSettings from '../components/settings/DiscordSettings.svelte'
   import SystemSettings from '../components/settings/SystemSettings.svelte'
   import TariffSettings from '../components/settings/TariffSettings.svelte'
   import { api } from '../lib/api'
+  import { loadSession, session } from '../lib/session.svelte'
   import { settingsApi, waitForRestart, type AuthStatus } from '../lib/settingsApi'
   import type { ConfigResponse, SettingsSection } from '../lib/types'
 
@@ -39,7 +41,7 @@
     try {
       await (auth?.setup_needed ? settingsApi.setup(password, code.trim()) : settingsApi.login(password))
       password = confirm = code = ''
-      await refresh()
+      await Promise.all([refresh(), loadSession()])
     } catch (err) {
       formError = err instanceof Error ? err.message : String(err)
     } finally {
@@ -49,7 +51,7 @@
 
   async function logout() {
     await settingsApi.logout().catch(() => {})
-    await refresh()
+    await Promise.all([refresh(), loadSession()])
   }
 
   /** Saves (or resets) a section, then waits for the monitor to restart and reloads. */
@@ -86,6 +88,8 @@
           at least 8 characters. To prove you have access to the monitor itself, also enter the setup code from its
           log: run <code>sudo journalctl -u shedwatch | grep 'setup code'</code> on the monitor. Forgot the password later?
           Run <code>sudo -u shedwatch shedwatch reset-password</code> there.
+        {:else if auth.role === 'user'}
+          You're logged in to view. Log in as admin to change settings.
         {:else}
           Enter the settings password.
         {/if}
@@ -108,6 +112,7 @@
         {/if}
         {#if formError}<p class="error" role="alert">{formError}</p>{/if}
         <div class="actions">
+          {#if auth.role === 'user'}<button type="button" onclick={logout}>Log out</button>{/if}
           <button type="submit" class="primary" disabled={busy}>{auth.setup_needed ? 'Create password' : 'Log in'}</button>
         </div>
       </form>
@@ -117,6 +122,7 @@
       <p class="hint">Saving a section restarts the monitor (about 10 s) to apply it. Settings saved here replace that section of the config file.</p>
       <button type="button" onclick={logout}>Log out</button>
     </div>
+    <AccessSettings locked={session.status?.locked ?? auth.locked} />
     <SystemSettings value={cfg.system} source={cfg.sources.system} onSave={save('system')} onReset={reset('system')} />
     <DiscordSettings
       configured={cfg.discord.configured}
