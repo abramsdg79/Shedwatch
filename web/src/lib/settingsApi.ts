@@ -1,17 +1,33 @@
 import type { ConfigResponse, SettingsSection } from './types'
 
-/** Calls for the Settings tab. Writes carry JSON and X-Shedwatch, which the
- *  server requires (it blocks cross-site requests that way). */
-async function call<T>(method: string, url: string, body?: unknown): Promise<T> {
+/** An error reply. `body` is its JSON, or null if it had none. */
+export class ApiError extends Error {
+  readonly status: number
+  readonly body: unknown
+
+  constructor(message: string, status: number, body: unknown) {
+    super(message)
+    this.status = status
+    this.body = body
+  }
+}
+
+/** Calls for the Settings tab. Writes carry JSON (or a file as it is) and
+ *  X-Shedwatch, which the server requires (it blocks cross-site requests that
+ *  way). */
+export async function call<T>(method: string, url: string, body?: unknown): Promise<T> {
   const write = method !== 'GET'
+  const file = body instanceof Blob
   const res = await fetch(url, {
     method,
     credentials: 'same-origin',
-    headers: write ? { 'Content-Type': 'application/json', 'X-Shedwatch': '1' } : undefined,
-    body: write ? JSON.stringify(body ?? {}) : undefined,
+    headers: write
+      ? { 'Content-Type': file ? 'application/octet-stream' : 'application/json', 'X-Shedwatch': '1' }
+      : undefined,
+    body: write ? (file ? body : JSON.stringify(body ?? {})) : undefined,
   })
   const data = await res.json().catch(() => null)
-  if (!res.ok) throw new Error((data as { error?: string } | null)?.error ?? `HTTP ${res.status}`)
+  if (!res.ok) throw new ApiError((data as { error?: string } | null)?.error ?? `HTTP ${res.status}`, res.status, data)
   return data as T
 }
 
