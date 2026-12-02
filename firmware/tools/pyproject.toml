@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "shedwatch-esp32"
+version = "0.1.0"
+description = "USB flash and configuration tool for the Shedwatch ESP32 platform"
+requires-python = ">=3.10"
+license = "MIT"
+dependencies = [
+    "esptool>=5,<6",
+    "pyserial>=3.5",
+]
+
+[project.scripts]
+shedwatch-esp32 = "shedwatch_esp32.cli:main"
+
+[tool.setuptools]
+packages = ["shedwatch_esp32"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+python_files = ["test_*.py"]
+pythonpath = ["."]

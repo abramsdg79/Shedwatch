@@ -1,0 +1,47 @@
+"""Runs esptool as a separate process.
+
+esptool is GPL-2.0-or-later. It's a dependency that the user installs (pip does,
+for this tool), never bundled or copied, and it is only ever run through its
+command line, with an argument list and no shell."""
+
+import importlib.util
+import re
+import subprocess
+import sys
+
+MIN_FLASH = 4 * 1024 * 1024
+_CHIP = re.compile(r"Chip type:\s*(ESP\S+)")
+_FLASH = re.compile(r"Detected flash size:\s*(\d+)\s*(KB|MB|GB)", re.IGNORECASE)
+_OTHER_FAMILY = re.compile(r"ESP32-[SCHPE]\d")  # S2, S3, C3, C6, H2, P4 ... are not the classic ESP32
+_UNITS = {"KB": 1024, "MB": 1024 * 1024, "GB": 1024 * 1024 * 1024}
+
+
+class Esptool:
+    def available(self):
+        return importlib.util.find_spec("esptool") is not None
+
+    def run(self, args, capture=True):
+        """(exit code, output). Without capture the output goes straight to the terminal."""
+        cmd = [sys.executable, "-m", "esptool", *map(str, args)]
+        if capture:
+            p = subprocess.run(
+                cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, encoding="utf-8", errors="replace",
+            )
+            return p.returncode, p.stdout
+        p = subprocess.run(cmd, stdin=subprocess.DEVNULL)
+        return p.returncode, ""
+
+
+def parse_chip(text):
+    m = _CHIP.search(text)
+    return m.group(1) if m else None
+
+
+def is_classic_esp32(chip):
+    return bool(chip) and chip.startswith("ESP32") and not _OTHER_FAMILY.match(chip)
+
+
+def parse_flash_bytes(text):
+    m = _FLASH.search(text)
+    return int(m.group(1)) * _UNITS[m.group(2).upper()] if m else None
