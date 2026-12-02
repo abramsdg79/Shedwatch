@@ -1,7 +1,9 @@
+import { unauthorized } from './session.svelte'
 import type { EnergyAnalysis, Event, Health, Info, Sample, SettingsSnapshot, Tick } from './types'
 
 async function getJson<T>(url: string): Promise<T> {
   const res = await fetch(url)
+  if (res.status === 401) unauthorized()
   if (!res.ok) throw new Error(`${url}: HTTP ${res.status}`)
   return (await res.json()) as T
 }

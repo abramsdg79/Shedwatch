@@ -15,9 +15,13 @@ async function call<T>(method: string, url: string, body?: unknown): Promise<T> 
   return data as T
 }
 
+export type Role = 'admin' | 'user'
+
 export interface AuthStatus {
   setup_needed: boolean
-  logged_in: boolean
+  /** A User password exists, so viewing needs a login. */
+  locked: boolean
+  role: Role | null
 }
 
 export const settingsApi = {
@@ -25,6 +29,9 @@ export const settingsApi = {
   setup: (password: string, code: string) => call<{ ok: true }>('POST', '/api/auth/setup', { password, code }),
   login: (password: string) => call<{ ok: true }>('POST', '/api/auth/login', { password }),
   logout: () => call<{ ok: true }>('POST', '/api/auth/logout'),
+  setUserPassword: (password: string) => call<{ ok: true }>('PUT', '/api/auth/user-password', { password }),
+  removeUserPassword: () => call<{ ok: true }>('DELETE', '/api/auth/user-password'),
+  logoutUsers: () => call<{ ok: true }>('DELETE', '/api/auth/user-sessions'),
   config: () => call<ConfigResponse>('GET', '/api/config'),
   save: (section: SettingsSection, value: unknown) => call<{ restarting: boolean }>('PUT', `/api/config/${section}`, value),
   reset: (section: SettingsSection) => call<{ restarting: boolean }>('DELETE', `/api/config/${section}`),

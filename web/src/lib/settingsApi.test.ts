@@ -30,6 +30,22 @@ describe('settingsApi', () => {
     await settingsApi.setup('longenough', '7F3A-91C2')
     expect((f.mock.calls[0] as unknown as [string, RequestInit])[1].body).toBe('{"password":"longenough","code":"7F3A-91C2"}')
   })
+  it('sets the User password with PUT and the guard headers', async () => {
+    const f = stubFetch(200, { ok: true })
+    await settingsApi.setUserPassword('longenough')
+    const [url, init] = f.mock.calls[0] as unknown as [string, RequestInit]
+    expect(url).toBe('/api/auth/user-password')
+    expect(init.method).toBe('PUT')
+    expect(init.body).toBe('{"password":"longenough"}')
+    expect(new Headers(init.headers).get('X-Shedwatch')).toBe('1')
+  })
+  it('logs out Users with DELETE', async () => {
+    const f = stubFetch(200, { ok: true })
+    await settingsApi.logoutUsers()
+    const [url, init] = f.mock.calls[0] as unknown as [string, RequestInit]
+    expect(url).toBe('/api/auth/user-sessions')
+    expect(init.method).toBe('DELETE')
+  })
   it('resets a section with DELETE', async () => {
     const f = stubFetch(200, { restarting: true })
     expect(await settingsApi.reset('alerts')).toEqual({ restarting: true })

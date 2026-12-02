@@ -1,3 +1,4 @@
+import { canView, loadSession, session } from './session.svelte'
 import { pushWindow, WINDOW_MS } from './runtime'
 import type { Reading, Tick } from './types'
 
@@ -67,9 +68,22 @@ export const live = $state<LiveState>({
 })
 
 let attempt = 0
+let started = false
+
+/** Opens the live stream; safe to call again. */
+export function startLive() {
+  if (started) return
+  started = true
+  start()
+}
 
 function start() {
   if (typeof EventSource === 'undefined') return
+  // A logged-out viewer reconnects once the session says they may view.
+  if (!canView(session.status)) {
+    setTimeout(start, retryDelay(attempt++))
+    return
+  }
   const es = new EventSource('/api/live')
   let heardAt = Date.now()
   let done = false
@@ -80,6 +94,7 @@ function start() {
     clearInterval(watchdog)
     es.close()
     live.connected = false
+    void loadSession()
     setTimeout(start, retryDelay(attempt++))
   }
   const watchdog = setInterval(check, 2000)
@@ -102,4 +117,3 @@ function start() {
   })
 }
 
-start()

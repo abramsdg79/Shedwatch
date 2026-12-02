@@ -21,7 +21,7 @@
     loadError = null
     try {
       auth = await settingsApi.status()
-      cfg = auth.logged_in ? await settingsApi.config() : null
+      cfg = auth.role === 'admin' ? await settingsApi.config() : null
     } catch (e) {
       loadError = e instanceof Error ? e.message : String(e)
     }
@@ -77,7 +77,7 @@
     <p class="panel box">Could not load the settings: {loadError}</p>
   {:else if !auth}
     <p class="panel box">Loading…</p>
-  {:else if !auth.logged_in}
+  {:else if auth.role !== 'admin'}
     <section class="panel box gate" aria-labelledby="gate-h">
       <h2 id="gate-h">{auth.setup_needed ? 'Create a settings password' : 'Settings'}</h2>
       <p class="hint">
