@@ -13,9 +13,11 @@ path = "/var/lib/shedwatch/shedwatch.db"
 
 [http]
 bind = "0.0.0.0:8080"
-# Reverse proxies whose X-Forwarded-For is believed (addresses or networks), so
-# login attempts are counted per real visitor. Leave unset unless you use one.
-# trusted_proxies = ["100.64.0.0/10"]
+# Reverse proxies whose X-Forwarded-For is believed, so login attempts are
+# counted per real visitor. Leave unset unless you use one. List a proxy only
+# if it appends the real client address to X-Forwarded-For. Prefer its single
+# address: trusting a range lets anyone in it forge client addresses.
+# trusted_proxies = ["192.0.2.10"]
 
 [discord]
 # Set your Discord webhook URL here (it is a secret), or set the

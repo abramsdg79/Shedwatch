@@ -101,11 +101,16 @@ The Settings tab edits the system description, the Discord webhook, the alerts a
 If you reach the monitor through a reverse proxy, list the proxy under `[http]` in the config file (this setting is file-only, not in the app):
 ```
 [http]
-trusted_proxies = ["192.0.2.10", "198.51.100.0/24"]
+trusted_proxies = ["192.0.2.10"]
 ```
-Entries are addresses or CIDR ranges. For a request that comes from a trusted proxy, the client address is the rightmost entry in `X-Forwarded-For` that is not itself a trusted proxy; the header from any other client is ignored. Which of these two modes you get depends on whether your proxy sends `X-Forwarded-For`:
-- **Real client address known:** 5 wrong passwords lock that one device out for 15 minutes.
-- **Not known** (no `trusted_proxies`, or the proxy sends no usable `X-Forwarded-For`): everyone coming through it counts as one visitor, so wrong passwords make the next attempt wait, up to 5 s, and never lock anyone out. About one guess every 5 s still gets through, so use long passwords.
+Entries are addresses or CIDR ranges. List a proxy only if it appends the real client address to `X-Forwarded-For` (or never forwards that header at all). A proxy that passes on a header the visitor sent, unchanged, lets every visitor choose their own address, so don't list it. Prefer the proxy's single address to a range: anyone at an address inside a trusted range can forge client addresses.
+
+For a request that comes from a trusted proxy, the client address is the rightmost entry in `X-Forwarded-For` that is not itself a trusted proxy. The header's contents are never believed from any other address. Which mode you get:
+- **Real client address known** (a trusted proxy sent it): 5 wrong passwords lock that one device out for 15 minutes. IPv6 visitors are counted by their /64 network, since one device can change addresses within it.
+- **Not known**: everyone coming through the proxy counts as one visitor, so wrong passwords make the next attempt wait, up to 5 s, and never lock anyone out. About one guess every 5 s still gets through, so use long passwords. This happens when the trusted proxy sends no usable `X-Forwarded-For`, and also when requests carrying `X-Forwarded-For` arrive from an address that is *not* in `trusted_proxies` (an unconfigured proxy): the monitor logs a warning once, suggesting you add it.
+- **Always:** every wrong password, from anyone, also adds to a short shared wait (up to 5 s, never a lockout), so changing addresses doesn't let anyone guess faster than about once every 5 s.
+
+A proxy that is not listed *and* sends no `X-Forwarded-For` looks like a single visitor at the proxy's address: 5 wrong passwords would lock everyone behind it out for 15 minutes. List it.
 
 ### System
 The `[system]` section describes the installation: a `name` for the header, and `[[system.inverter]]`, `[[system.battery]]` and `[[system.solar]]` blocks with make, model, size, install date and warranty end (see the example config). The Inverter tab shows them on a System card, with how long each warranty has left. The totals (`inverter_w`, `battery_kwh`, `pv_kwp`) are worked out from these parts unless you set them; set `battery_kwh` when the usable capacity is less than the label. The dashboard has five tabs: Live, Energy, Battery, Inverter and Settings. Clicking a Today tile on Live opens the Energy tab on that figure: daily history, an "is it big enough?" check, solar strings and the load heatmap, plus the cost card when a `[[tariff]]` is set (below). The Battery tab has the backup runtime, the night battery planner and the grid outage report; the Inverter tab has the health panel (with the inverter's clock), the system mode and time-of-use slots, and the settings history. Set `battery_kwh` to the usable battery size; until then it is estimated from discharges once there is enough to go on.
@@ -149,7 +154,7 @@ sudo shedwatch --config /etc/shedwatch/config.toml test-alert
 sudo systemctl enable --now shedwatch
 journalctl -u shedwatch -f
 ```
-Dashboard: `http://<host>:8080`. Viewing needs no login unless you set a User password; changing settings always needs the Admin password. For remote access use a private network such as NetBird or Tailscale; do not expose the port to the internet.
+Dashboard: `http://<host>:8080`. Viewing needs no login unless you set a User password; changing settings always needs the Admin password. For remote access use a private network such as NetBird or Tailscale. Expose it to the internet only through an HTTPS reverse proxy, with a User password set and the proxy listed in `trusted_proxies` (see "Behind a reverse proxy"); never expose the port directly.
 
 ## Install on a phone
 The dashboard is an installable web app (PWA). Phones only install it from an HTTPS address, so put it behind HTTPS first: for example a reverse proxy, or a private network such as NetBird or Tailscale that provides HTTPS. Then:

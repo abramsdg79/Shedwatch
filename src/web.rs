@@ -61,7 +61,8 @@ pub struct AppState {
 
 /// Every `/api` route is in exactly one group: `read` (behind the viewing
 /// lock), `admin` (each handler calls `require_admin`) or `public`. The
-/// `every_api_route_is_classified` test counts the `.route` calls here.
+/// `every_api_route_is_classified` test counts the methods on the `.route`
+/// calls here.
 pub fn router(state: AppState) -> Router {
     std::sync::LazyLock::force(&STARTED_MS);
     let read = Router::new()
@@ -124,16 +125,32 @@ fn guard_write(h: &HeaderMap) -> Result<(), Response> {
     if json && marked { Ok(()) } else { Err(api_error(StatusCode::FORBIDDEN, "forbidden")) }
 }
 
+/// The connecting peer; unspecified when unknown (tests).
+fn peer(ext: &axum::http::Extensions) -> std::net::IpAddr {
+    ext.get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map_or(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), |c| c.0.ip().to_canonical())
+}
+
 /// Who is logging in: the connecting peer, or (from a trusted proxy) the
-/// client it forwarded. The peer is unspecified when unknown (tests).
+/// client it forwarded.
 fn client(s: &AppState, ext: &axum::http::Extensions, h: &HeaderMap) -> crate::auth::ClientKey {
-    let peer = ext
-        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
-        .map_or(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), |c| c.0.ip().to_canonical());
+    let peer = peer(ext);
     let xff: Vec<&str> = h.get_all("x-forwarded-for").iter().filter_map(|v| v.to_str().ok()).collect();
     let key = crate::auth::client_key(peer, &xff, &s.config.effective.http.trusted_proxies);
     tracing::debug!(?key, "login client");
     key
+}
+
+/// Whether the session cookie should be `Secure`: the request came through a
+/// trusted proxy that says the browser used HTTPS. (Plain HTTP on the LAN
+/// must keep working, so it is not set otherwise.)
+fn secure_cookie(s: &AppState, ext: &axum::http::Extensions, h: &HeaderMap) -> bool {
+    let peer = peer(ext);
+    s.config.effective.http.trusted_proxies.iter().any(|n| n.contains(&peer))
+        && h.get("x-forwarded-proto")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.rsplit(',').next())
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("https"))
 }
 
 fn session_token(h: &HeaderMap) -> Option<String> {
@@ -181,15 +198,16 @@ async fn require_viewer(State(s): State<AppState>, req: Request, next: Next) -> 
 }
 
 /// Starts a session with the role and returns the response that sets its cookie.
-fn start_session(s: &AppState, role: Role) -> Response {
+fn start_session(s: &AppState, role: Role, secure: bool) -> Response {
     let token = crate::auth::new_token();
     if let Err(e) = s.store.put_session(&crate::auth::token_hash(&token), role, now_ms() + crate::auth::SESSION_MS) {
         return internal(e);
     }
     let cookie = format!(
-        "{}={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={}",
+        "{}={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={}{}",
         crate::auth::COOKIE,
-        crate::auth::SESSION_MS / 1000
+        crate::auth::SESSION_MS / 1000,
+        if secure { "; Secure" } else { "" }
     );
     ([(header::SET_COOKIE, cookie)], Json(json!({ "ok": true }))).into_response()
 }
@@ -287,7 +305,13 @@ async fn auth_setup(State(s): State<AppState>, ext: axum::http::Extensions, h: H
     match s.store.set_admin_hash_if_none(&hash) {
         Ok(true) => {
             s.limiter.succeeded(ip);
-            start_session(&s, Role::Admin)
+            // A session this browser still had is replaced, not left behind.
+            if let Some(t) = session_token(&h)
+                && let Err(e) = s.store.delete_session(&crate::auth::token_hash(&t))
+            {
+                return internal(e);
+            }
+            start_session(&s, Role::Admin, secure_cookie(&s, &ext, &h))
         }
         Ok(false) => api_error(StatusCode::CONFLICT, "a password is already set; log in instead"),
         Err(e) => internal(e),
@@ -342,7 +366,7 @@ async fn auth_login(State(s): State<AppState>, ext: axum::http::Extensions, h: H
     {
         return internal(e);
     }
-    start_session(&s, role)
+    start_session(&s, role, secure_cookie(&s, &ext, &h))
 }
 
 /// Sets or replaces the shared User (view-only) password; logs every User out.
@@ -413,7 +437,7 @@ async fn user_sessions_delete(State(s): State<AppState>, h: HeaderMap) -> Respon
     }
 }
 
-async fn auth_logout(State(s): State<AppState>, h: HeaderMap) -> Response {
+async fn auth_logout(State(s): State<AppState>, ext: axum::http::Extensions, h: HeaderMap) -> Response {
     if let Err(r) = guard_write(&h) {
         return r;
     }
@@ -422,7 +446,11 @@ async fn auth_logout(State(s): State<AppState>, h: HeaderMap) -> Response {
     {
         return internal(e);
     }
-    let cookie = format!("{}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0", crate::auth::COOKIE);
+    let cookie = format!(
+        "{}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0{}",
+        crate::auth::COOKIE,
+        if secure_cookie(&s, &ext, &h) { "; Secure" } else { "" }
+    );
     ([(header::SET_COOKIE, cookie)], Json(json!({ "ok": true }))).into_response()
 }
 
@@ -862,7 +890,8 @@ mod tests {
             system: effective.system.clone(),
             tariffs: effective.tariff.clone(),
             config: std::sync::Arc::new(ConfigState { effective, sources }),
-            limiter: Default::default(),
+            // Tests make failures in quick succession; the floor has its own tests.
+            limiter: std::sync::Arc::new(crate::auth::LoginLimiter::without_global_floor()),
             setup_code: Default::default(),
             hash_permits: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
             restart: restart_tx,
@@ -1658,18 +1687,44 @@ mod tests {
             assert_ne!(status(&f, m, p, None, body).await, StatusCode::UNAUTHORIZED, "public {m} {p}");
         }
         assert_eq!(status(&f, "GET", "/api/ping", None, None).await, StatusCode::OK);
-        // Each listed path (query dropped) stands for one `.route` call: a new
-        // `/api` route that is in none of the lists fails here.
-        let mut paths: Vec<&str> = READ_PATHS
+        // Each listed (method, path) (query dropped) stands for one method on
+        // one `.route` call: a new `/api` route, or a new method on an existing
+        // one, that is in none of the lists fails here.
+        let mut pairs: Vec<(&str, &str)> = READ_PATHS
             .iter()
-            .copied()
-            .chain(ADMIN_PATHS.iter().map(|(_, p)| *p))
-            .chain(PUBLIC_PATHS.iter().map(|(_, p)| *p))
-            .map(|p| p.split('?').next().unwrap())
+            .map(|p| ("GET", *p))
+            .chain(ADMIN_PATHS.iter().copied())
+            .chain(PUBLIC_PATHS.iter().copied())
+            .map(|(m, p)| (m, p.split('?').next().unwrap()))
             .collect();
-        paths.sort_unstable();
-        paths.dedup();
-        assert_eq!(router_source().matches(".route(\"/api").count(), paths.len(), "{paths:?}");
+        pairs.sort_unstable();
+        pairs.dedup();
+        assert_eq!(routed_methods(router_source()), pairs.len(), "{pairs:?}");
+    }
+
+    /// How many (method, path) pairs the `/api` routes in `src` serve: each
+    /// `get(`/`post(`/`put(`/`delete(` (not part of a longer name) on a
+    /// `.route("/api` line.
+    fn routed_methods(src: &str) -> usize {
+        let ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
+        src.lines()
+            .filter(|l| l.trim_start().starts_with(".route(\"/api"))
+            .map(|l| {
+                ["get(", "post(", "put(", "delete(", "patch("]
+                    .iter()
+                    .map(|m| l.match_indices(m).filter(|(i, _)| !l[..*i].ends_with(ident)).count())
+                    .sum::<usize>()
+            })
+            .sum()
+    }
+
+    #[test]
+    fn routed_methods_counts_each_method() {
+        assert_eq!(routed_methods(".route(\"/api/x\", get(config_get))"), 1);
+        assert_eq!(routed_methods(".route(\"/api/x\", put(config_put).delete(config_delete))"), 2);
+        assert_eq!(routed_methods(".route(\"/api/x\", get(a).post(b))"), 2);
+        assert_eq!(routed_methods(".route(\"/api/x\", get(|| async { forget(x) }))"), 1);
+        assert_eq!(routed_methods(".route(\"/other\", get(a))"), 0);
     }
 
     #[tokio::test]
@@ -1776,5 +1831,90 @@ mod tests {
         let r = send(&f.app, "GET", "/api/ping", None, None, false).await;
         assert_eq!(r.status, StatusCode::OK);
         assert_eq!(serde_json::from_str::<Value>(&r.body).unwrap(), json!({"ok": true}));
+    }
+
+    /// The full Set-Cookie of a request sent from `peer` with extra headers.
+    async fn set_cookie_from(f: &Fx, uri: &str, body: Option<Value>, cookie: Option<&str>, peer: &str, headers: &[(&str, &str)]) -> (StatusCode, String) {
+        let mut b = Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header("content-type", "application/json")
+            .header("x-shedwatch", "1")
+            .extension(axum::extract::ConnectInfo(peer.parse::<std::net::SocketAddr>().unwrap()));
+        for (k, v) in headers {
+            b = b.header(*k, *v);
+        }
+        if let Some(c) = cookie {
+            b = b.header("cookie", c);
+        }
+        let req = b.body(body.map_or_else(Body::empty, |v| Body::from(v.to_string()))).unwrap();
+        let res = f.app.clone().oneshot(req).await.unwrap();
+        let sc = res.headers().get("set-cookie").map(|v| v.to_str().unwrap().to_string()).unwrap_or_default();
+        (res.status(), sc)
+    }
+
+    fn behind_proxy() -> Fx {
+        let mut cfg = crate::config::Config::default();
+        cfg.http.trusted_proxies = vec!["192.0.2.10/32".parse().unwrap()];
+        fx_with(cfg, Default::default())
+    }
+
+    #[tokio::test]
+    async fn cookie_is_secure_only_via_trusted_https_proxy() {
+        let f = behind_proxy();
+        setup(&f).await;
+        let pw = Some(json!({"password": "longenough"}));
+        let https = [("x-forwarded-proto", "https"), ("x-forwarded-for", "198.51.100.7")];
+        let (st, c) = set_cookie_from(&f, "/api/auth/login", pw.clone(), None, "192.0.2.10:4000", &https).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(c.ends_with("; Secure"), "{c}");
+        let token = c.split(';').next().unwrap().to_string();
+        let (_, out) = set_cookie_from(&f, "/api/auth/logout", None, Some(&token), "192.0.2.10:4000", &https).await;
+        assert!(out.contains("Max-Age=0") && out.ends_with("; Secure"), "{out}");
+        // Plain HTTP through the proxy, or the header from an untrusted peer: no Secure.
+        let http = [("x-forwarded-proto", "http"), ("x-forwarded-for", "198.51.100.7")];
+        for (peer, h) in [("192.0.2.10:4000", &http[..]), ("198.51.100.8:4000", &https[..]), ("198.51.100.9:4000", &[][..])] {
+            let (st, c) = set_cookie_from(&f, "/api/auth/login", pw.clone(), None, peer, h).await;
+            assert_eq!(st, StatusCode::OK, "{peer}");
+            assert!(!c.contains("Secure"), "{peer}: {c}");
+            let token = c.split(';').next().unwrap().to_string();
+            let (_, out) = set_cookie_from(&f, "/api/auth/logout", None, Some(&token), peer, h).await;
+            assert!(out.contains("Max-Age=0") && !out.contains("Secure"), "{peer}: {out}");
+        }
+    }
+
+    #[tokio::test]
+    async fn setup_replaces_the_presented_session() {
+        let f = fx();
+        // A session left from before (e.g. a User's, kept across a password reset by hand).
+        let old = "a".repeat(64);
+        f.store.put_session(&crate::auth::token_hash(&old), Role::User, now_ms() + 60_000).unwrap();
+        let code = f.state.setup_code.get_or_create();
+        let cookie = format!("{}={old}", crate::auth::COOKIE);
+        let r = send(&f.app, "POST", "/api/auth/setup", Some(json!({"password": "longenough", "code": code})), Some(&cookie), true).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+        assert_eq!(f.store.session_role(&crate::auth::token_hash(&old), now_ms()).unwrap(), None, "old session deleted");
+        assert_eq!(auth_json(&f, Some(&r.cookie.unwrap())).await["role"], "admin");
+    }
+
+    #[tokio::test]
+    async fn global_floor_slows_other_clients_over_http() {
+        let mut f = behind_proxy();
+        f.state.limiter = std::sync::Arc::new(crate::auth::LoginLimiter::default());
+        f.app = router(f.state.clone());
+        setup(&f).await;
+        // Failures from many other addresses...
+        for i in 0..5u8 {
+            let c = crate::auth::ClientKey::Known(std::net::IpAddr::V4(std::net::Ipv4Addr::new(198, 51, 100, 100 + i)));
+            f.state.limiter.failed(c, now_ms());
+        }
+        // ...slow a fresh client for a few seconds, never longer.
+        let xff = [("x-forwarded-for", "198.51.100.7")];
+        let r = set_cookie_from(&f, "/api/auth/login", Some(json!({"password": "longenough"})), None, "192.0.2.10:4000", &xff).await;
+        assert_eq!(r.0, StatusCode::TOO_MANY_REQUESTS);
+        let res = send(&f.app, "POST", "/api/auth/login", Some(json!({"password": "longenough"})), None, true).await;
+        assert_eq!(res.status, StatusCode::TOO_MANY_REQUESTS);
+        let msg = error_of(&res);
+        assert!(msg.ends_with(" s") && !msg.contains("min"), "{msg}");
     }
 }

@@ -3,6 +3,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Shortest admin password accepted.
 pub const MIN_PASSWORD: usize = 8;
@@ -112,63 +113,128 @@ fn trusted(ip: IpAddr, nets: &[ipnet::IpNet]) -> bool {
 /// are skipped; the first untrusted address is the client (entries further
 /// left can be forged). The walk stops with `Shared(peer)` at the first entry
 /// that is neither trusted nor a plain address (a port, `unknown`, empty), and
-/// when nothing usable is found. IPv4-mapped IPv6 addresses are treated as
-/// their IPv4 form.
+/// when nothing usable is found. An untrusted peer that sends the header is
+/// most likely a proxy nobody configured, with everyone behind it: it is
+/// `Shared` too (the header itself is still not believed). IPv4-mapped IPv6
+/// addresses are treated as their IPv4 form; an IPv6 client is keyed by its
+/// /64, which one device can rotate through freely.
 pub fn client_key(peer: IpAddr, forwarded_for: &[&str], trusted_nets: &[ipnet::IpNet]) -> ClientKey {
     let peer = peer.to_canonical();
     if !trusted(peer, trusted_nets) {
-        return ClientKey::Known(peer);
+        if forwarded_for.is_empty() {
+            return known(peer);
+        }
+        warn_unconfigured_proxy(peer);
+        return ClientKey::Shared(peer);
     }
     for entry in forwarded_for.iter().flat_map(|v| v.split(',')).rev() {
         let Ok(ip) = entry.trim().parse::<IpAddr>() else { break };
         let ip = ip.to_canonical();
         if !trusted(ip, trusted_nets) {
-            return ClientKey::Known(ip);
+            return known(ip);
         }
     }
     ClientKey::Shared(peer)
+}
+
+/// A real client address as a key: IPv6 by its /64, IPv4 as is.
+fn known(ip: IpAddr) -> ClientKey {
+    match ip {
+        IpAddr::V6(v6) => ClientKey::Known(IpAddr::V6((u128::from(v6) & !u128::from(u64::MAX)).into())),
+        v4 => ClientKey::Known(v4),
+    }
+}
+
+/// Says once per process that an unlisted proxy seems to be in front.
+fn warn_unconfigured_proxy(peer: IpAddr) {
+    static WARNED: AtomicBool = AtomicBool::new(false);
+    if !WARNED.swap(true, Ordering::Relaxed) {
+        tracing::warn!(
+            "requests are arriving with X-Forwarded-For from {peer}, which is not in [http] trusted_proxies, so \
+             logins from it are slowed rather than locked out per device; if it is your reverse proxy, set \
+             [http] trusted_proxies to its address"
+        );
+    }
 }
 
 /// Refuses login (and setup-code) attempts from a client for `LOCK_WINDOW_MS`
 /// after `MAX_FAILURES` failures from it in that window. Per client, so one
 /// device guessing can't lock everyone else out. Behind a reverse proxy that
 /// doesn't say who the client is, all users share one address: that is only
-/// slowed down (`shared_delay_ms`), never locked.
-#[derive(Default)]
+/// slowed down (`shared_delay_ms`), never locked. Every failure, from any
+/// client, also counts toward a global slow-down floor with the same curve, so
+/// changing addresses doesn't buy more than one guess every few seconds; it
+/// never locks anyone out.
 pub struct LoginLimiter {
-    failures: Mutex<HashMap<ClientKey, VecDeque<i64>>>,
+    failures: Mutex<Failures>,
+    global_floor: bool,
+}
+
+#[derive(Default)]
+struct Failures {
+    by_client: HashMap<ClientKey, VecDeque<i64>>,
+    global: VecDeque<i64>,
+}
+
+impl Default for LoginLimiter {
+    fn default() -> Self {
+        Self { failures: Mutex::default(), global_floor: true }
+    }
+}
+
+/// `Err(seconds)` until `last + shared_delay_ms(count)`.
+fn slowed(f: &VecDeque<i64>, now_ms: i64) -> Result<(), i64> {
+    let until = f.back().map_or(0, |&t| t + shared_delay_ms(f.len()));
+    if now_ms < until { Err((until - now_ms + 999) / 1000) } else { Ok(()) }
+}
+
+fn forget_old(f: &mut VecDeque<i64>, now_ms: i64) {
+    while f.front().is_some_and(|&t| t <= now_ms - LOCK_WINDOW_MS) {
+        f.pop_front();
+    }
 }
 
 impl LoginLimiter {
+    /// Without the global floor, for tests that make several failures in a row.
+    #[cfg(test)]
+    pub fn without_global_floor() -> Self {
+        Self { global_floor: false, ..Self::default() }
+    }
+
     /// `Err(seconds to wait)` while `client` is locked out or slowed.
     pub fn check(&self, client: ClientKey, now_ms: i64) -> Result<(), i64> {
         let mut all = self.failures.lock().unwrap_or_else(|e| e.into_inner());
         // Forget old failures everywhere, so the map can't grow without bound.
-        all.retain(|_, f| {
-            while f.front().is_some_and(|&t| t <= now_ms - LOCK_WINDOW_MS) {
-                f.pop_front();
-            }
+        all.by_client.retain(|_, f| {
+            forget_old(f, now_ms);
             !f.is_empty()
         });
-        let Some(f) = all.get(&client) else { return Ok(()) };
-        match client {
-            ClientKey::Known(_) => match f.front() {
+        forget_old(&mut all.global, now_ms);
+        let floor = if self.global_floor { slowed(&all.global, now_ms) } else { Ok(()) };
+        let own = match (client, all.by_client.get(&client)) {
+            (_, None) => Ok(()),
+            (ClientKey::Known(_), Some(f)) => match f.front() {
                 Some(&first) if f.len() >= MAX_FAILURES => Err(((first + LOCK_WINDOW_MS - now_ms) / 1000).max(1)),
                 _ => Ok(()),
             },
-            ClientKey::Shared(_) => {
-                let until = f.back().map_or(0, |&t| t + shared_delay_ms(f.len()));
-                if now_ms < until { Err((until - now_ms + 999) / 1000) } else { Ok(()) }
-            }
+            (ClientKey::Shared(_), Some(f)) => slowed(f, now_ms),
+        };
+        match (own, floor) {
+            (Err(a), Err(b)) => Err(a.max(b)),
+            (Err(w), Ok(())) | (Ok(()), Err(w)) => Err(w),
+            (Ok(()), Ok(())) => Ok(()),
         }
     }
 
     pub fn failed(&self, client: ClientKey, now_ms: i64) {
-        self.failures.lock().unwrap_or_else(|e| e.into_inner()).entry(client).or_default().push_back(now_ms);
+        let mut all = self.failures.lock().unwrap_or_else(|e| e.into_inner());
+        all.by_client.entry(client).or_default().push_back(now_ms);
+        all.global.push_back(now_ms);
     }
 
+    /// Clears the client's own failures; the global floor is left to decay.
     pub fn succeeded(&self, client: ClientKey) {
-        self.failures.lock().unwrap_or_else(|e| e.into_inner()).remove(&client);
+        self.failures.lock().unwrap_or_else(|e| e.into_inner()).by_client.remove(&client);
     }
 }
 
@@ -262,9 +328,29 @@ mod tests {
     }
 
     #[test]
-    fn client_key_ignores_header_from_untrusted_peer() {
+    fn client_key_untrusted_peer_with_header_is_shared() {
+        // An unconfigured proxy: slowed, never locked; the header is not used as the key.
         let k = client_key(ip("203.0.113.9"), &["198.51.100.1"], &nets());
-        assert_eq!(k, ClientKey::Known(ip("203.0.113.9")));
+        assert_eq!(k, ClientKey::Shared(ip("203.0.113.9")));
+        assert_eq!(client_key(ip("203.0.113.9"), &["198.51.100.1"], &[]), ClientKey::Shared(ip("203.0.113.9")));
+    }
+
+    #[test]
+    fn client_key_untrusted_peer_without_header_is_known() {
+        assert_eq!(client_key(ip("203.0.113.9"), &[], &nets()), ClientKey::Known(ip("203.0.113.9")));
+        assert_eq!(client_key(ip("203.0.113.9"), &[], &[]), ClientKey::Known(ip("203.0.113.9")));
+    }
+
+    #[test]
+    fn ipv6_clients_are_keyed_by_their_64() {
+        let a = client_key(ip("2001:db8:1:2:aaaa::1"), &[], &[]);
+        let b = client_key(ip("2001:db8:1:2:ffff:1:2:3"), &[], &[]);
+        assert_eq!(a, ClientKey::Known(ip("2001:db8:1:2::")));
+        assert_eq!(a, b, "same /64");
+        assert_ne!(a, client_key(ip("2001:db8:1:3::1"), &[], &[]), "another /64");
+        let n: Vec<ipnet::IpNet> = vec!["100.64.0.0/10".parse().unwrap()];
+        assert_eq!(client_key(ip("100.64.0.5"), &["2001:db8:1:2::9"], &n), ClientKey::Known(ip("2001:db8:1:2::")));
+        assert_eq!(client_key(ip("198.51.100.7"), &[], &[]), ClientKey::Known(ip("198.51.100.7")), "IPv4 as is");
     }
 
     #[test]
@@ -300,7 +386,7 @@ mod tests {
     fn client_key_ipv6() {
         let n: Vec<ipnet::IpNet> = vec!["2001:db8::/32".parse().unwrap()];
         let k = client_key(ip("2001:db8::1"), &["2001:db8:1::9, 2001:db9::7, 2001:db8::2"], &n);
-        assert_eq!(k, ClientKey::Known(ip("2001:db9::7")));
+        assert_eq!(k, ClientKey::Known(ip("2001:db9::")));
     }
 
     #[test]
@@ -315,7 +401,7 @@ mod tests {
 
     #[test]
     fn shared_mode_slows_never_locks() {
-        let l = LoginLimiter::default();
+        let l = LoginLimiter::without_global_floor();
         let a = ClientKey::Shared(ip("100.64.0.5"));
         for i in 0..20 {
             l.failed(a, i * 1_000);
@@ -326,7 +412,7 @@ mod tests {
 
     #[test]
     fn limiter_locks_after_five_failures_in_window() {
-        let l = LoginLimiter::default();
+        let l = LoginLimiter::without_global_floor();
         for i in 0..4 {
             l.failed(A, i * 1000);
         }
@@ -342,7 +428,7 @@ mod tests {
 
     #[test]
     fn limiter_is_per_client() {
-        let l = LoginLimiter::default();
+        let l = LoginLimiter::without_global_floor();
         for i in 0..5 {
             l.failed(A, i);
         }
@@ -350,5 +436,40 @@ mod tests {
         assert!(l.check(B, 10).is_ok(), "another device is not locked out");
         l.succeeded(B);
         assert!(l.check(A, 10).is_err(), "a login elsewhere does not unlock the attacker");
+    }
+
+    #[test]
+    fn global_floor_slows_other_clients_caps_and_never_locks() {
+        let l = LoginLimiter::default();
+        l.failed(A, 0);
+        assert_eq!(l.check(B, 100), Err(1), "a failure from A slows B too");
+        assert_eq!(l.check(B, 500), Ok(()));
+        // Many clients (rotating addresses), one failure each.
+        for i in 0..50 {
+            let c = ClientKey::Known(IpAddr::V4(std::net::Ipv4Addr::new(198, 51, 100, i as u8)));
+            l.failed(c, 1_000 + i * 10);
+        }
+        let last = 1_000 + 49 * 10;
+        assert_eq!(l.check(B, last), Err(SHARED_MAX_DELAY_MS / 1000), "capped at 5 s");
+        assert_eq!(l.check(B, last + SHARED_MAX_DELAY_MS - 1), Err(1));
+        assert_eq!(l.check(B, last + SHARED_MAX_DELAY_MS), Ok(()), "never locked out");
+        // B has no failures of its own, so a success clears nothing global, and A is not locked.
+        assert_eq!(l.check(A, last + SHARED_MAX_DELAY_MS), Ok(()));
+        // The global count ages out with the window.
+        l.failed(A, last + LOCK_WINDOW_MS);
+        assert_eq!(l.check(B, last + LOCK_WINDOW_MS + 500), Ok(()), "back to one recent failure");
+    }
+
+    #[test]
+    fn global_floor_keeps_the_longer_wait() {
+        let l = LoginLimiter::default();
+        for i in 0..5 {
+            l.failed(A, i * 10_000);
+        }
+        // A's own lockout (minutes) wins over the floor (seconds).
+        assert!(l.check(A, 40_100).unwrap_err() > 60);
+        // B sees only the floor: 5 recent failures, so up to 5 s after the last.
+        assert_eq!(l.check(B, 40_100), Err(5));
+        assert_eq!(l.check(B, 45_000), Ok(()));
     }
 }

@@ -125,9 +125,19 @@ async fn login_lockout_is_per_device() {
             .as_u16()
     };
     let (a, b) = (client([127, 0, 0, 1]), client([127, 0, 0, 2]));
+    // Every failure briefly slows everyone (the global floor, at most 5 s): wait it out.
+    let max_wait = Duration::from_millis(shedwatch::auth::SHARED_MAX_DELAY_MS as u64 + 200);
     for _ in 0..5 {
-        assert_eq!(login(a.clone(), "wrongpass").await, 401);
+        let started = std::time::Instant::now();
+        let mut status = login(a.clone(), "wrongpass").await;
+        while status == 429 {
+            assert!(started.elapsed() < max_wait, "the floor never holds longer than 5 s");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            status = login(a.clone(), "wrongpass").await;
+        }
+        assert_eq!(status, 401);
     }
+    tokio::time::sleep(max_wait).await;
     assert_eq!(login(a.clone(), "rightpass1").await, 429, "the guessing device is locked out");
     assert_eq!(login(b.clone(), "rightpass1").await, 200, "another device can still log in");
     tokio::time::timeout(Duration::from_secs(10), running.shutdown()).await.unwrap();
