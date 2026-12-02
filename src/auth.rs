@@ -81,18 +81,61 @@ pub fn not_root(uid: u32) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Who a login attempt is counted against.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ClientKey {
+    /// A real client address: locked out after repeated failures.
+    Known(IpAddr),
+    /// Only a trusted proxy's address is known, so everyone behind it shares
+    /// it: slowed down, never locked out.
+    Shared(IpAddr),
+}
+
+/// The longest pause a shared address can be given between attempts.
+pub const SHARED_MAX_DELAY_MS: i64 = 5_000;
+
+/// Pause after `failures` recent failures on a shared address.
+pub fn shared_delay_ms(failures: usize) -> i64 {
+    if failures == 0 {
+        return 0;
+    }
+    let shift = (failures - 1).min(16) as u32;
+    (500i64 << shift).min(SHARED_MAX_DELAY_MS)
+}
+
+fn trusted(ip: IpAddr, nets: &[ipnet::IpNet]) -> bool {
+    nets.iter().any(|n| n.contains(&ip))
+}
+
+/// The client behind `peer`. `X-Forwarded-For` counts only when the peer is a
+/// trusted proxy; then the rightmost entry that isn't itself trusted is the
+/// client (entries further left can be forged).
+pub fn client_key(peer: IpAddr, forwarded_for: &[&str], trusted_nets: &[ipnet::IpNet]) -> ClientKey {
+    if !trusted(peer, trusted_nets) {
+        return ClientKey::Known(peer);
+    }
+    forwarded_for
+        .iter()
+        .flat_map(|v| v.split(','))
+        .rev()
+        .filter_map(|e| e.trim().parse::<IpAddr>().ok())
+        .find(|ip| !trusted(*ip, trusted_nets))
+        .map_or(ClientKey::Shared(peer), ClientKey::Known)
+}
+
 /// Refuses login (and setup-code) attempts from a client for `LOCK_WINDOW_MS`
 /// after `MAX_FAILURES` failures from it in that window. Per client, so one
-/// device guessing can't lock everyone else out. Behind a reverse proxy all
-/// its users share the proxy's address.
+/// device guessing can't lock everyone else out. Behind a reverse proxy that
+/// doesn't say who the client is, all users share one address: that is only
+/// slowed down (`shared_delay_ms`), never locked.
 #[derive(Default)]
 pub struct LoginLimiter {
-    failures: Mutex<HashMap<IpAddr, VecDeque<i64>>>,
+    failures: Mutex<HashMap<ClientKey, VecDeque<i64>>>,
 }
 
 impl LoginLimiter {
-    /// `Err(seconds to wait)` while `client` is locked out.
-    pub fn check(&self, client: IpAddr, now_ms: i64) -> Result<(), i64> {
+    /// `Err(seconds to wait)` while `client` is locked out or slowed.
+    pub fn check(&self, client: ClientKey, now_ms: i64) -> Result<(), i64> {
         let mut all = self.failures.lock().unwrap_or_else(|e| e.into_inner());
         // Forget old failures everywhere, so the map can't grow without bound.
         all.retain(|_, f| {
@@ -101,17 +144,24 @@ impl LoginLimiter {
             }
             !f.is_empty()
         });
-        match all.get(&client).and_then(|f| f.front().map(|&first| (first, f.len()))) {
-            Some((first, n)) if n >= MAX_FAILURES => Err(((first + LOCK_WINDOW_MS - now_ms) / 1000).max(1)),
-            _ => Ok(()),
+        let Some(f) = all.get(&client) else { return Ok(()) };
+        match client {
+            ClientKey::Known(_) => match f.front() {
+                Some(&first) if f.len() >= MAX_FAILURES => Err(((first + LOCK_WINDOW_MS - now_ms) / 1000).max(1)),
+                _ => Ok(()),
+            },
+            ClientKey::Shared(_) => {
+                let until = f.back().map_or(0, |&t| t + shared_delay_ms(f.len()));
+                if now_ms < until { Err((until - now_ms + 999) / 1000) } else { Ok(()) }
+            }
         }
     }
 
-    pub fn failed(&self, client: IpAddr, now_ms: i64) {
+    pub fn failed(&self, client: ClientKey, now_ms: i64) {
         self.failures.lock().unwrap_or_else(|e| e.into_inner()).entry(client).or_default().push_back(now_ms);
     }
 
-    pub fn succeeded(&self, client: IpAddr) {
+    pub fn succeeded(&self, client: ClientKey) {
         self.failures.lock().unwrap_or_else(|e| e.into_inner()).remove(&client);
     }
 }
@@ -195,8 +245,55 @@ mod tests {
         assert!(!c.matches(""));
     }
 
-    const A: std::net::IpAddr = std::net::IpAddr::V4(std::net::Ipv4Addr::new(192, 168, 1, 10));
-    const B: std::net::IpAddr = std::net::IpAddr::V4(std::net::Ipv4Addr::new(192, 168, 1, 11));
+    const A: ClientKey = ClientKey::Known(std::net::IpAddr::V4(std::net::Ipv4Addr::new(192, 168, 1, 10)));
+    const B: ClientKey = ClientKey::Known(std::net::IpAddr::V4(std::net::Ipv4Addr::new(192, 168, 1, 11)));
+
+    fn ip(s: &str) -> IpAddr {
+        s.parse().unwrap()
+    }
+    fn nets() -> Vec<ipnet::IpNet> {
+        vec!["100.64.0.0/10".parse().unwrap()]
+    }
+
+    #[test]
+    fn client_key_ignores_header_from_untrusted_peer() {
+        let k = client_key(ip("203.0.113.9"), &["198.51.100.1"], &nets());
+        assert_eq!(k, ClientKey::Known(ip("203.0.113.9")));
+    }
+
+    #[test]
+    fn client_key_uses_rightmost_untrusted() {
+        let k = client_key(ip("100.64.0.5"), &["1.1.1.1, 198.51.100.7", "100.64.0.6"], &nets());
+        assert_eq!(k, ClientKey::Known(ip("198.51.100.7")));
+    }
+
+    #[test]
+    fn client_key_shared_without_usable_header() {
+        for h in [vec![], vec!["garbage"], vec!["100.64.0.6"]] {
+            assert_eq!(client_key(ip("100.64.0.5"), &h, &nets()), ClientKey::Shared(ip("100.64.0.5")));
+        }
+    }
+
+    #[test]
+    fn shared_delay_grows_and_caps() {
+        assert_eq!(shared_delay_ms(0), 0);
+        assert_eq!(shared_delay_ms(1), 500);
+        assert_eq!(shared_delay_ms(2), 1_000);
+        assert_eq!(shared_delay_ms(4), 4_000);
+        assert_eq!(shared_delay_ms(5), 5_000);
+        assert_eq!(shared_delay_ms(50), 5_000);
+    }
+
+    #[test]
+    fn shared_mode_slows_never_locks() {
+        let l = LoginLimiter::default();
+        let a = ClientKey::Shared(ip("100.64.0.5"));
+        for i in 0..20 {
+            l.failed(a, i * 1_000);
+        }
+        assert_eq!(l.check(a, 19_000), Err(5));
+        assert_eq!(l.check(a, 24_000), Ok(()));
+    }
 
     #[test]
     fn limiter_locks_after_five_failures_in_window() {

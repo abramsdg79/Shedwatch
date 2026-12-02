@@ -72,12 +72,28 @@ impl Default for StorageConfig {
 #[serde(default)]
 pub struct HttpConfig {
     pub bind: String,
+    /// Reverse proxies whose `X-Forwarded-For` is believed (file only). A
+    /// bare address means just that host.
+    #[serde(deserialize_with = "de_nets")]
+    pub trusted_proxies: Vec<ipnet::IpNet>,
 }
 
 impl Default for HttpConfig {
     fn default() -> Self {
-        Self { bind: "0.0.0.0:8080".into() }
+        Self { bind: "0.0.0.0:8080".into(), trusted_proxies: Vec::new() }
     }
+}
+
+fn de_nets<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<ipnet::IpNet>, D::Error> {
+    let items = Vec::<String>::deserialize(d)?;
+    items
+        .iter()
+        .map(|s| {
+            s.parse::<ipnet::IpNet>()
+                .or_else(|_| s.parse::<std::net::IpAddr>().map(ipnet::IpNet::from))
+                .map_err(|_| serde::de::Error::custom(format!("not an address or network: {s:?}")))
+        })
+        .collect()
 }
 
 #[derive(Deserialize, serde::Serialize, Clone, Debug, Default)]
@@ -663,6 +679,17 @@ panel_w = 550
         let p = dir.path().join("c.toml");
         std::fs::write(&p, text).unwrap();
         Config::load(&p)
+    }
+
+    #[test]
+    fn trusted_proxies_parse() {
+        let c = load_str("[http]\ntrusted_proxies = [\"100.64.0.5\", \"100.64.0.0/10\"]").unwrap();
+        let p = &c.http.trusted_proxies;
+        assert_eq!(p.len(), 2);
+        assert_eq!(p[0].to_string(), "100.64.0.5/32");
+        assert_eq!(p[1].to_string(), "100.64.0.0/10");
+        assert!(load_str("").unwrap().http.trusted_proxies.is_empty());
+        assert!(load_str("[http]\ntrusted_proxies = [\"nonsense\"]").is_err());
     }
 
     #[test]

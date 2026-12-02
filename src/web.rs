@@ -114,11 +114,16 @@ fn guard_write(h: &HeaderMap) -> Result<(), Response> {
     if json && marked { Ok(()) } else { Err(api_error(StatusCode::FORBIDDEN, "forbidden")) }
 }
 
-/// The connecting peer's address (not X-Forwarded-For, which a client can
-/// fake); "unspecified" when unknown (tests, or no connect info).
-fn client_ip(ext: &axum::http::Extensions) -> std::net::IpAddr {
-    ext.get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
-        .map_or(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), |c| c.0.ip())
+/// Who is logging in: the connecting peer, or (from a trusted proxy) the
+/// client it forwarded. The peer is unspecified when unknown (tests).
+fn client(s: &AppState, ext: &axum::http::Extensions, h: &HeaderMap) -> crate::auth::ClientKey {
+    let peer = ext
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map_or(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), |c| c.0.ip());
+    let xff: Vec<&str> = h.get_all("x-forwarded-for").iter().filter_map(|v| v.to_str().ok()).collect();
+    let key = crate::auth::client_key(peer, &xff, &s.config.effective.http.trusted_proxies);
+    tracing::debug!(?key, "login client");
+    key
 }
 
 fn session_token(h: &HeaderMap) -> Option<String> {
@@ -172,10 +177,12 @@ fn parse_body<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<T, Response
 }
 
 fn too_many(wait_s: i64) -> Response {
-    api_error(
-        StatusCode::TOO_MANY_REQUESTS,
-        &format!("too many failed attempts; try again in {} min", (wait_s + 59) / 60),
-    )
+    let msg = if wait_s < 60 {
+        format!("too many failed attempts; try again in {wait_s} s")
+    } else {
+        format!("too many failed attempts; try again in {} min", (wait_s + 59) / 60)
+    };
+    api_error(StatusCode::TOO_MANY_REQUESTS, &msg)
 }
 
 async fn auth_status(State(s): State<AppState>, h: HeaderMap) -> Response {
@@ -195,7 +202,7 @@ async fn auth_status(State(s): State<AppState>, h: HeaderMap) -> Response {
 /// a device on the network can't claim an unset password. Cheap checks come
 /// first; the (memory-hungry) hash runs last, one at a time.
 async fn auth_setup(State(s): State<AppState>, ext: axum::http::Extensions, h: HeaderMap, body: Bytes) -> Response {
-    let ip = client_ip(&ext);
+    let ip = client(&s, &ext, &h);
     if let Err(r) = guard_write(&h) {
         return r;
     }
@@ -241,7 +248,7 @@ async fn auth_setup(State(s): State<AppState>, ext: axum::http::Extensions, h: H
 }
 
 async fn auth_login(State(s): State<AppState>, ext: axum::http::Extensions, h: HeaderMap, body: Bytes) -> Response {
-    let ip = client_ip(&ext);
+    let ip = client(&s, &ext, &h);
     if let Err(r) = guard_write(&h) {
         return r;
     }
@@ -306,6 +313,7 @@ async fn config_get(State(s): State<AppState>, h: HeaderMap) -> Response {
             "poll_interval_ms": c.poll.interval_ms,
             "store_every_s": c.poll.store_every_s,
             "http_bind": c.http.bind,
+            "trusted_proxies": c.http.trusted_proxies.iter().map(|n| n.to_string()).collect::<Vec<_>>(),
             "storage_path": c.storage.path.display().to_string(),
         },
     }))
