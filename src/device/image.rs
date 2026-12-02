@@ -20,7 +20,7 @@ const MIN_LEN: usize = 208;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImageInfo {
-    /// Printable text with no control characters, at most 31 bytes.
+    /// Printable ASCII (0x20..=0x7e) only, 1 to 31 bytes.
     pub version: String,
     /// 64 lowercase hex digits: the image's ELF SHA-256.
     pub build_id: String,
@@ -45,8 +45,10 @@ fn c_field(field: &[u8]) -> Option<&[u8]> {
 }
 
 /// Checks `bytes` and returns the version and build ID. A version that is
-/// unterminated, empty, not UTF-8 or contains any control character (so
-/// nothing that could mislead a terminal or the page) is `NotImage`.
+/// unterminated, empty or containing any byte outside printable ASCII is
+/// `NotImage`: that also rules out control characters and look-alike or
+/// direction-changing Unicode (such as U+202E), so nothing odd can reach a
+/// terminal or the page.
 pub fn inspect(bytes: &[u8]) -> Result<ImageInfo, ImageError> {
     if bytes.len() > MAX_IMAGE_BYTES {
         return Err(ImageError::TooLarge);
@@ -66,11 +68,10 @@ pub fn inspect(bytes: &[u8]) -> Result<ImageInfo, ImageError> {
         return Err(ImageError::WrongProject);
     }
     let version = c_field(&bytes[VERSION])
-        .and_then(|v| std::str::from_utf8(v).ok())
-        .filter(|v| !v.is_empty() && !v.chars().any(char::is_control))
+        .filter(|v| !v.is_empty() && v.iter().all(|b| (0x20..=0x7e).contains(b)))
         .ok_or(ImageError::NotImage)?;
     Ok(ImageInfo {
-        version: version.to_string(),
+        version: String::from_utf8_lossy(version).into_owned(),
         build_id: bytes[ELF_SHA].iter().map(|b| format!("{b:02x}")).collect(),
     })
 }
@@ -203,10 +204,27 @@ mod tests {
     }
 
     #[test]
-    fn version_accepts_utf8_text() {
-        let mut b = image();
-        b[48..80].fill(0);
-        b[48..48 + "1.0-é".len()].copy_from_slice("1.0-é".as_bytes());
-        assert_eq!(inspect(&b).unwrap().version, "1.0-é");
+    fn version_is_printable_ascii_only() {
+        // Valid UTF-8 that can still mislead a reader: accents, bidi overrides,
+        // zero-width and line separators, non-breaking space.
+        for bad in ["1.0-é", "1.0\u{202E}", "\u{202E}0.1", "1\u{200B}0", "1\u{2028}0", "1\u{a0}0", "1.0\u{feff}"] {
+            let mut b = image();
+            b[48..80].fill(0);
+            b[48..48 + bad.len()].copy_from_slice(bad.as_bytes());
+            assert_eq!(inspect(&b), Err(ImageError::NotImage), "{bad:?}");
+        }
+        // Every printable ASCII byte is fine; 0x1f, 0x7f and high bytes are not.
+        for c in 0x20u8..=0x7e {
+            let mut b = image();
+            b[48..80].fill(0);
+            b[48] = c;
+            assert_eq!(inspect(&b).unwrap().version.as_bytes(), &[c]);
+        }
+        for c in [0x1fu8, 0x7f, 0x80, 0xff] {
+            let mut b = image();
+            b[48..80].fill(0);
+            b[48] = c;
+            assert_eq!(inspect(&b), Err(ImageError::NotImage), "{c:#x}");
+        }
     }
 }

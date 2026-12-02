@@ -143,6 +143,7 @@ CREATE TABLE devices (
     update_started_ms INTEGER,
     last_result TEXT
 );
+CREATE INDEX devices_device_id ON devices(device_id);
 ";
 
 const RAW_COLS: &str = "ts, n, pv1_w, pv2_w, pv_w, load_w, grid_w, battery_w, inverter_w, soc, \
@@ -745,12 +746,6 @@ impl Store {
         )? > 0)
     }
 
-    /// Forgets the pinned device ID (for replaced hardware); whether the device exists.
-    pub fn clear_device_id(&self, id: i64) -> anyhow::Result<bool> {
-        let conn = self.conn.lock().map_err(|_| anyhow!("store lock poisoned"))?;
-        Ok(conn.execute("UPDATE devices SET device_id = NULL WHERE id = ?1", params![id])? > 0)
-    }
-
     /// Starts an update in one statement: false if one is already pending (or
     /// the device is gone). Clears the previous result.
     pub fn begin_update(&self, id: i64, build: &str, now_ms: i64) -> anyhow::Result<bool> {
@@ -765,20 +760,29 @@ impl Store {
         )? > 0)
     }
 
-    /// Changes only the update state; whether the device exists.
+    /// Changes only the update state, and only while an update is pending (a
+    /// settled or never-started device is left alone); whether a row changed.
+    /// Not tied to a build: the caller (one task per device) owns the update.
     pub fn set_update_state(&self, id: i64, state: &str) -> anyhow::Result<bool> {
         check_update_state(state)?;
         let conn = self.conn.lock().map_err(|_| anyhow!("store lock poisoned"))?;
-        Ok(conn.execute("UPDATE devices SET update_state = ?2 WHERE id = ?1", params![id, state])? > 0)
+        Ok(conn.execute(
+            "UPDATE devices SET update_state = ?2 WHERE id = ?1 AND pending_build IS NOT NULL",
+            params![id, state],
+        )? > 0)
     }
 
-    /// Settles an update: sets the state and result and clears the pending
-    /// build; whether the device exists.
+    /// Settles a pending update: sets a final state (`confirmed`, `rolled_back`
+    /// or `failed`; anything else is an error) and the result, and clears the
+    /// pending build. Does nothing if none is pending; whether a row changed.
     pub fn finish_update(&self, id: i64, state: &str, result: &str) -> anyhow::Result<bool> {
-        check_update_state(state)?;
+        if !["confirmed", "rolled_back", "failed"].contains(&state) {
+            anyhow::bail!("not a final update state");
+        }
         let conn = self.conn.lock().map_err(|_| anyhow!("store lock poisoned"))?;
         Ok(conn.execute(
-            "UPDATE devices SET update_state = ?2, last_result = ?3, pending_build = NULL WHERE id = ?1",
+            "UPDATE devices SET update_state = ?2, last_result = ?3, pending_build = NULL \
+             WHERE id = ?1 AND pending_build IS NOT NULL",
             params![id, state, result],
         )? > 0)
     }
@@ -1192,13 +1196,18 @@ mod tests {
                 "BEGIN; {MIGRATION_1} {MIGRATION_2} {MIGRATION_3} {MIGRATION_4} PRAGMA user_version = 4; COMMIT;"
             ))
             .unwrap();
-            // A table of the same name makes the migration fail part way.
-            conn.execute("CREATE TABLE devices (x)", []).unwrap();
+            // The migration's first statement (the table) succeeds; this
+            // table's name makes its second (the index) fail.
+            conn.execute("CREATE TABLE devices_device_id (x)", []).unwrap();
         }
         assert!(Store::open(&path).is_err());
         let conn = Connection::open(&path).unwrap();
         let v: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
         assert_eq!(v, 4);
+        let has_devices: i64 = conn
+            .query_row("SELECT COUNT(*) FROM sqlite_master WHERE name = 'devices'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(has_devices, 0, "the table created before the failure was rolled back");
     }
 
     const TOKEN: &str = "sw1_0000000000000000000000000000000000000000000000000000000000000001";
@@ -1310,12 +1319,48 @@ mod tests {
     #[test]
     fn update_states_are_checked() {
         let (_d, s, id) = with_device();
+        assert!(s.begin_update(id, B1, 1).unwrap());
         for ok in ["idle", "uploading", "restarting", "trial", "confirmed", "rolled_back", "failed"] {
             assert!(s.set_update_state(id, ok).unwrap(), "{ok}");
         }
         assert!(s.set_update_state(id, "weird").is_err());
         assert!(s.finish_update(id, "weird", "x").is_err());
         assert_eq!(s.device(id).unwrap().unwrap().update_state, "failed");
+    }
+
+    #[test]
+    fn set_and_finish_do_nothing_unless_an_update_is_pending() {
+        let (_d, s, id) = with_device();
+        assert!(!s.set_update_state(id, "trial").unwrap());
+        assert!(!s.finish_update(id, "confirmed", "ok").unwrap());
+        let row = s.device(id).unwrap().unwrap();
+        assert_eq!((row.update_state.as_str(), row.last_result), ("idle", None));
+        // After an update has settled, a late call cannot change the result.
+        s.begin_update(id, B1, 1).unwrap();
+        assert!(s.finish_update(id, "failed", "device refused").unwrap());
+        assert!(!s.finish_update(id, "confirmed", "late").unwrap());
+        assert!(!s.set_update_state(id, "trial").unwrap());
+        let row = s.device(id).unwrap().unwrap();
+        assert_eq!(row.update_state, "failed");
+        assert_eq!(row.last_result.as_deref(), Some("device refused"));
+    }
+
+    #[test]
+    fn finish_accepts_only_final_states() {
+        let (_d, s, id) = with_device();
+        s.begin_update(id, B1, 1).unwrap();
+        for bad in ["idle", "uploading", "restarting", "trial"] {
+            assert!(s.finish_update(id, bad, "x").is_err(), "{bad}");
+        }
+        let row = s.device(id).unwrap().unwrap();
+        assert_eq!(row.pending_build.as_deref(), Some(B1));
+        assert_eq!(row.update_state, "uploading");
+        for ok in ["confirmed", "rolled_back", "failed"] {
+            assert!(s.begin_update(id, B1, 1).unwrap() || ok == "confirmed");
+            assert!(s.finish_update(id, ok, "r").unwrap(), "{ok}");
+            assert_eq!(s.device(id).unwrap().unwrap().update_state, ok);
+            assert_eq!(s.device(id).unwrap().unwrap().pending_build, None);
+        }
     }
 
     #[test]
@@ -1347,14 +1392,12 @@ mod tests {
     }
 
     #[test]
-    fn editing_address_or_token_keeps_the_pin_until_cleared() {
+    fn editing_address_or_token_keeps_the_pin() {
         let (_d, s, id) = with_device();
         s.pin_device_id(id, "aaaaaaaaaaaa").unwrap();
         s.edit_device(id, "Shed", "10.9.9.9", Some("sw1_other")).unwrap();
         assert_eq!(s.device(id).unwrap().unwrap().device_id.as_deref(), Some("aaaaaaaaaaaa"));
-        assert!(s.clear_device_id(id).unwrap());
-        assert_eq!(s.device(id).unwrap().unwrap().device_id, None);
-        assert!(s.pin_device_id(id, "bbbbbbbbbbbb").unwrap());
+        assert!(!s.pin_device_id(id, "bbbbbbbbbbbb").unwrap());
     }
 
     #[test]

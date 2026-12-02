@@ -1,6 +1,10 @@
 //! Firmware images kept as files, one per build, named `<build_id>.bin`, in a
-//! private folder. Everything read back is re-inspected, so a damaged,
-//! swapped or hand-placed file can never be taken for a good one.
+//! private folder. Everything read back is re-inspected: it must be a plain
+//! file, within one slot, with a valid header whose ELF SHA-256 is the build
+//! ID in its name. That catches swapped, hand-placed and header-damaged files,
+//! but it does not hash the body, so a truncated or corrupted body with an
+//! intact header still passes here. The device's signature and hash checks on
+//! upload are the backstop for that.
 //!
 //! Safety rules: only names that are exactly 64 lowercase hex digits plus
 //! `.bin` are ever opened; anything that is not a plain file (a symlink, a
@@ -24,6 +28,8 @@ const KEEP_NEWEST: usize = 5;
 /// A temporary file untouched this long is a leftover and is removed.
 const STALE_TEMP: Duration = Duration::from_secs(3600);
 const TEMP_PREFIX: &str = ".tmp-";
+/// Temporary file names tried before giving up on name collisions.
+const TEMP_ATTEMPTS: usize = 8;
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -170,37 +176,83 @@ impl FirmwareFiles {
         }
     }
 
+    /// Flushes the folder's entries (a rename or removal) to disk. On Windows
+    /// folders cannot be opened for this, so it does nothing there.
+    fn sync_dir(&self) -> std::io::Result<()> {
+        #[cfg(unix)]
+        {
+            std::fs::File::open(&self.dir)?.sync_all()
+        }
+        #[cfg(not(unix))]
+        {
+            Ok(())
+        }
+    }
+
     /// Writes `bytes` to a new private temporary file in the folder, sets its
     /// modified time and returns its path.
     fn write_temp(&self, bytes: &[u8], mtime: SystemTime) -> anyhow::Result<PathBuf> {
-        let name = format!(
-            "{TEMP_PREFIX}{}-{}",
-            std::process::id(),
-            TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
-        );
-        let path = self.dir.join(name);
+        self.write_temp_with(bytes, mtime, &mut || {
+            format!("{TEMP_PREFIX}{}-{}", std::process::id(), TEMP_COUNTER.fetch_add(1, Ordering::Relaxed))
+        })
+    }
+
+    /// `write_temp` with the names supplied. A name already taken is skipped
+    /// (that file is not ours and is never touched), up to `TEMP_ATTEMPTS`
+    /// names; only a file this call created is ever removed.
+    fn write_temp_with(
+        &self,
+        bytes: &[u8],
+        mtime: SystemTime,
+        next_name: &mut dyn FnMut() -> String,
+    ) -> anyhow::Result<PathBuf> {
         let mut o = std::fs::OpenOptions::new();
         o.write(true).create_new(true);
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
-        let result = (|| -> anyhow::Result<()> {
-            let mut f = o.open(&path).context("creating a temporary firmware file")?;
-            f.write_all(bytes)?;
-            f.set_modified(mtime)?;
-            f.sync_all()?;
-            Ok(())
-        })();
-        if let Err(e) = result {
-            let _ = std::fs::remove_file(&path);
-            return Err(e);
+        for _ in 0..TEMP_ATTEMPTS {
+            let path = self.dir.join(next_name());
+            let mut f = match o.open(&path) {
+                Ok(f) => f,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e).context("creating a temporary firmware file"),
+            };
+            // From here the file is ours.
+            let result = (|| -> anyhow::Result<()> {
+                f.write_all(bytes)?;
+                f.set_modified(mtime)?;
+                f.sync_all()?;
+                Ok(())
+            })();
+            return match result {
+                Ok(()) => Ok(path),
+                Err(e) => {
+                    drop(f);
+                    let _ = std::fs::remove_file(&path);
+                    Err(e)
+                }
+            };
         }
-        Ok(path)
+        bail!("no free temporary file name")
+    }
+
+    /// The bytes of a plain file within one slot, or `None` if it is missing,
+    /// not a plain file, too big or unreadable.
+    fn plain_file_bytes(path: &std::path::Path) -> Option<Vec<u8>> {
+        let meta = std::fs::symlink_metadata(path).ok()?;
+        if !meta.is_file() || meta.len() > MAX_IMAGE_BYTES as u64 {
+            return None;
+        }
+        std::fs::read(path).ok()
     }
 
     /// Checks and stores an image under its build ID, replacing a file of the
     /// same build, then removes all but the newest five. Files named in `keep`
-    /// (and the one just saved) are never removed, so more than five can remain.
-    /// The file's modified time is set to `now_ms`.
+    /// (and the one just saved) are never removed, so more than five can remain,
+    /// and a file in `keep` is only ever "replaced" by identical bytes (an
+    /// update may be reading it); anything else is an error. A build not in
+    /// `keep` can be replaced by different bytes. The file's modified time is
+    /// set to `now_ms`.
     pub fn save(&self, bytes: &[u8], now_ms: i64, keep: &[String]) -> anyhow::Result<FirmwareFile> {
         let info = inspect(bytes).map_err(|e| anyhow!("{e}"))?;
         if now_ms < 0 {
@@ -210,22 +262,31 @@ impl FirmwareFiles {
         let _g = self.guard();
         self.ensure_dir()?;
         self.clean_temps();
-        let temp = self.write_temp(bytes, mtime)?;
         let dest = self.dir.join(file_name(&info.build_id));
+        if keep.contains(&info.build_id) && Self::plain_file_bytes(&dest).as_deref() != Some(bytes) {
+            bail!("firmware {} is in use by an update and cannot be replaced with different bytes", info.build_id);
+        }
+        let temp = self.write_temp(bytes, mtime)?;
         if let Err(e) = std::fs::rename(&temp, &dest) {
             let _ = std::fs::remove_file(&temp);
             return Err(e).context("storing the firmware file");
         }
+        self.sync_dir().context("flushing the firmware folder")?;
         let saved = FirmwareFile {
             build_id: info.build_id,
             version: info.version,
             size: bytes.len() as u64,
             uploaded_ms: now_ms,
         };
+        let mut pruned = false;
         for old in self.list_unlocked()?.iter().skip(KEEP_NEWEST) {
             if old.build_id != saved.build_id && !keep.contains(&old.build_id) {
-                let _ = std::fs::remove_file(self.dir.join(file_name(&old.build_id)));
+                pruned |= std::fs::remove_file(self.dir.join(file_name(&old.build_id))).is_ok();
             }
+        }
+        if pruned {
+            // The new file is already safe; a failed flush here only delays a removal.
+            let _ = self.sync_dir();
         }
         Ok(saved)
     }
@@ -254,6 +315,7 @@ impl FirmwareFiles {
         match std::fs::symlink_metadata(&path) {
             Ok(m) if m.is_file() => {
                 std::fs::remove_file(&path)?;
+                let _ = self.sync_dir();
                 Ok(true)
             }
             Ok(_) => Ok(false),
@@ -517,6 +579,86 @@ mod tests {
         assert!(f.list().unwrap().is_empty());
     }
 
+    /// The same build as `image(seed)` with a different body (bytes after the header).
+    fn image_variant(seed: u8) -> Vec<u8> {
+        let mut b = image(seed);
+        b.extend_from_slice(b"different body");
+        b
+    }
+
+    #[test]
+    fn a_kept_file_is_never_replaced_with_different_bytes() {
+        let (_d, f) = files();
+        let first = f.save(&image(1), 1000, &[]).unwrap();
+        let err = f.save(&image_variant(1), 2000, &[id(1)]).unwrap_err();
+        assert!(err.to_string().contains("in use"), "{err}");
+        assert_eq!(f.read(&id(1)).unwrap(), image(1));
+        assert_eq!(f.list().unwrap(), vec![first]);
+        assert_eq!(names(&f), vec![format!("{}.bin", id(1))], "no temp file left");
+    }
+
+    #[test]
+    fn a_kept_file_may_be_saved_again_with_identical_bytes() {
+        let (_d, f) = files();
+        f.save(&image(1), 1000, &[]).unwrap();
+        let again = f.save(&image(1), 2000, &[id(1)]).unwrap();
+        assert_eq!(again.uploaded_ms, 2000);
+        assert_eq!(f.read(&id(1)).unwrap(), image(1));
+    }
+
+    #[test]
+    fn a_build_not_in_keep_may_be_replaced_with_different_bytes() {
+        let (_d, f) = files();
+        f.save(&image(1), 1000, &[]).unwrap();
+        // Another build in keep does not protect this one.
+        let again = f.save(&image_variant(1), 2000, &[id(2)]).unwrap();
+        assert_eq!(again.size, image_variant(1).len() as u64);
+        assert_eq!(f.read(&id(1)).unwrap(), image_variant(1));
+    }
+
+    #[test]
+    fn a_kept_file_that_cannot_be_compared_is_not_replaced() {
+        let (_d, f) = files();
+        f.save(&image(1), 1000, &[]).unwrap();
+        std::fs::write(f.dir.join(format!("{}.bin", id(1))), b"damaged").unwrap();
+        assert!(f.save(&image(1), 2000, &[id(1)]).is_err());
+        assert_eq!(std::fs::read(f.dir.join(format!("{}.bin", id(1)))).unwrap(), b"damaged");
+        // Not kept: it can be repaired.
+        assert!(f.save(&image(1), 3000, &[]).is_ok());
+        assert_eq!(f.read(&id(1)).unwrap(), image(1));
+    }
+
+    #[test]
+    fn temp_name_collisions_are_retried_and_the_other_file_is_left_alone() {
+        let (_d, f) = files();
+        std::fs::create_dir_all(&f.dir).unwrap();
+        std::fs::write(f.dir.join(".tmp-a"), b"not ours 1").unwrap();
+        std::fs::write(f.dir.join(".tmp-b"), b"not ours 2").unwrap();
+        let mut names_it = [".tmp-a", ".tmp-b", ".tmp-c"].into_iter();
+        let path = f
+            .write_temp_with(b"payload", UNIX_EPOCH, &mut || names_it.next().unwrap().to_string())
+            .unwrap();
+        assert_eq!(path, f.dir.join(".tmp-c"));
+        assert_eq!(std::fs::read(&path).unwrap(), b"payload");
+        assert_eq!(std::fs::read(f.dir.join(".tmp-a")).unwrap(), b"not ours 1");
+        assert_eq!(std::fs::read(f.dir.join(".tmp-b")).unwrap(), b"not ours 2");
+    }
+
+    #[test]
+    fn temp_name_retries_are_bounded_and_nothing_foreign_is_removed() {
+        let (_d, f) = files();
+        std::fs::create_dir_all(&f.dir).unwrap();
+        std::fs::write(f.dir.join(".tmp-a"), b"not ours").unwrap();
+        let mut calls = 0;
+        let r = f.write_temp_with(b"payload", UNIX_EPOCH, &mut || {
+            calls += 1;
+            ".tmp-a".to_string()
+        });
+        assert!(r.is_err());
+        assert_eq!(calls, TEMP_ATTEMPTS);
+        assert_eq!(std::fs::read(f.dir.join(".tmp-a")).unwrap(), b"not ours");
+    }
+
     #[cfg(unix)]
     #[test]
     fn folder_is_private_and_files_are_0600() {
@@ -549,12 +691,44 @@ mod tests {
         f.save(&image(2), 2000, &[]).unwrap();
         assert_eq!(std::fs::read(&outside).unwrap(), image(2));
         assert!(!std::fs::symlink_metadata(f.dir.join(format!("{}.bin", id(2)))).unwrap().is_symlink());
-        // A stale temp that is a symlink is removed as a link, not followed.
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_stale_temp_symlink_is_removed_as_a_link_not_followed() {
+        use std::os::unix::fs::symlink;
+        let (d, f) = files();
+        f.save(&image(1), 1000, &[]).unwrap();
         let victim = d.path().join("victim");
         std::fs::write(&victim, b"keep me").unwrap();
-        symlink(&victim, f.dir.join(".tmp-9-9")).unwrap();
+        // The victim is fresh; only the link itself is made old.
+        let link = f.dir.join(".tmp-9-9");
+        symlink(&victim, &link).unwrap();
+        let st = std::process::Command::new("touch")
+            .args(["-h", "-d", "2 hours ago"])
+            .arg(&link)
+            .status()
+            .unwrap();
+        assert!(st.success());
+        let age = std::fs::symlink_metadata(&link).unwrap().modified().unwrap().elapsed().unwrap();
+        assert!(age >= STALE_TEMP, "the link must itself be stale for this test to mean anything");
+        // A fresh link is left alone.
+        let fresh = f.dir.join(".tmp-9-8");
+        symlink(&victim, &fresh).unwrap();
         f.save(&image(3), 3000, &[]).unwrap();
-        assert_eq!(std::fs::read(&victim).unwrap(), b"keep me");
+        assert!(std::fs::symlink_metadata(&link).is_err(), "the stale link is gone");
+        assert!(std::fs::symlink_metadata(&fresh).is_ok(), "a fresh link stays");
+        assert_eq!(std::fs::read(&victim).unwrap(), b"keep me", "the target is untouched");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sync_dir_works_on_the_folder_and_fails_on_a_missing_one() {
+        let (_d, f) = files();
+        f.save(&image(1), 1000, &[]).unwrap();
+        f.sync_dir().unwrap();
+        let gone = FirmwareFiles::new(f.dir.join("nope"));
+        assert!(gone.sync_dir().is_err());
     }
 
     #[cfg(unix)]
