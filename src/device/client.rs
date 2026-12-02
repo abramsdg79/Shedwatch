@@ -23,8 +23,26 @@ use super::proto::{DeviceStatus, Token, is_hex64, request_mac, sha256_hex, verif
 
 /// The most of any reply that is read: 64 KiB.
 const MAX_BODY: usize = 64 * 1024;
-const SHORT_TIMEOUT: Duration = Duration::from_secs(5);
-const UPLOAD_TIMEOUT: Duration = Duration::from_secs(130);
+
+/// The time limits. `PRODUCTION` is what `DeviceClient::new` uses; tests inject
+/// short ones.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Timeouts {
+    /// Each request that is not an upload (nonce and status).
+    request: Duration,
+    /// An upload or dry-run request.
+    upload: Duration,
+    /// The whole of `status()`: nonce fetch, 401 retry and all.
+    status_total: Duration,
+}
+
+impl Timeouts {
+    const PRODUCTION: Timeouts = Timeouts {
+        request: Duration::from_secs(5),
+        upload: Duration::from_secs(130),
+        status_total: Duration::from_secs(5),
+    };
+}
 /// The firmware slot size; a dry run sends exactly this many bytes.
 const SLOT_SIZE: usize = 0x18_0000;
 const STATUS_PATH: &str = "/api/v1/status";
@@ -65,9 +83,10 @@ pub enum DeviceError {
 }
 
 impl DeviceError {
-    /// True when the device definitely refused: a signed refusal, or a 401
-    /// (which the device sends before looking at any body). False means the
-    /// outcome of an upload is unknown.
+    /// True for a signed refusal, or a 401 (which the device sends before
+    /// looking at any body). A 401 is unsigned, so it could be forged: this
+    /// only picks the message to show. The outcome of an upload is always
+    /// settled by a later `status()`, never by this.
     pub fn is_definite_refusal(&self) -> bool {
         matches!(self, DeviceError::Unauthorized | DeviceError::Device(_))
     }
@@ -116,6 +135,7 @@ pub struct DeviceClient {
     base: String,
     http: reqwest::Client,
     token: Token,
+    timeouts: Timeouts,
 }
 
 // The token is deliberately not shown.
@@ -178,18 +198,21 @@ impl DeviceClient {
             .pool_max_idle_per_host(0)
             .build()
             .map_err(|_| DeviceError::Address)?;
-        Ok(DeviceClient { base: format!("http://{address}"), http, token })
+        Ok(DeviceClient { base: format!("http://{address}"), http, token, timeouts: Timeouts::PRODUCTION })
     }
 
     pub async fn status(&self) -> Result<DeviceStatus, DeviceError> {
-        let body = self.signed(Method::GET, STATUS_PATH, &[], SHORT_TIMEOUT).await?;
+        // One 5 s limit on the whole call, so a 401 retry can't stretch it.
+        let body = tokio::time::timeout(self.timeouts.status_total, self.signed(Method::GET, STATUS_PATH, &[], self.timeouts.request))
+            .await
+            .map_err(|_| DeviceError::Unreachable)??;
         serde_json::from_slice(&body).map_err(|_| DeviceError::BadResponse)
     }
 
     /// Sends the image and returns the new build id. See [`DeviceError`] for
     /// which failures leave the outcome unknown.
     pub async fn upload(&self, image: Vec<u8>) -> Result<String, DeviceError> {
-        let body = self.signed(Method::POST, FIRMWARE_PATH, &image, UPLOAD_TIMEOUT).await?;
+        let body = self.signed(Method::POST, FIRMWARE_PATH, &image, self.timeouts.upload).await?;
         let r: UploadReply = serde_json::from_slice(&body).map_err(|_| DeviceError::BadResponse)?;
         if !is_hex64(&r.build_id) {
             return Err(DeviceError::BadResponse);
@@ -199,7 +222,7 @@ impl DeviceClient {
 
     /// Sends a slot-sized zero image for the device to hash and discard.
     pub async fn dry_run(&self) -> Result<(), DeviceError> {
-        let body = self.signed(Method::POST, DRY_RUN_PATH, &vec![0u8; SLOT_SIZE], UPLOAD_TIMEOUT).await?;
+        let body = self.signed(Method::POST, DRY_RUN_PATH, &vec![0u8; SLOT_SIZE], self.timeouts.upload).await?;
         match serde_json::from_slice::<DryRunReply>(&body) {
             Ok(DryRunReply { dry_run: true }) => Ok(()),
             _ => Err(DeviceError::BadResponse),
@@ -210,7 +233,7 @@ impl DeviceClient {
         let resp = self
             .http
             .get(format!("{}{NONCE_PATH}", self.base))
-            .timeout(SHORT_TIMEOUT)
+            .timeout(self.timeouts.request)
             .send()
             .await
             .map_err(|_| DeviceError::Unreachable)?;
@@ -404,34 +427,158 @@ mod tests {
         assert_eq!(count(&s, "/elsewhere").await, 0);
     }
 
-    #[tokio::test]
-    async fn body_over_64k_rejected() {
-        let big = format!(r#"{{"pad":"{}"}}"#, "x".repeat(70_000));
-        let s = serve("GET", "/api/v1/status", dev(200, &big, Sign::Good)).await;
-        assert!(matches!(client(&s).status().await, Err(DeviceError::BadResponse)));
+    /// A valid status whose JSON is exactly `n` bytes.
+    fn status_of_len(n: usize) -> String {
+        let body = STATUS.replacen(r#""git":"abc1234""#, &format!(r#""git":"{}""#, "x".repeat(n - STATUS.len() + 7)), 1);
+        assert_eq!(body.len(), n);
+        body
     }
 
     #[tokio::test]
-    async fn body_just_under_64k_is_read() {
-        let pad = "x".repeat(60_000);
-        let body = STATUS.replacen(r#""git":"abc1234""#, &format!(r#""git":"{pad}""#), 1);
-        let s = serve("GET", "/api/v1/status", dev(200, &body, Sign::Good)).await;
-        assert_eq!(client(&s).status().await.unwrap().git.len(), 60_000);
+    async fn body_cap_is_exactly_64k() {
+        let s = serve("GET", "/api/v1/status", dev(200, &status_of_len(65_536), Sign::Good)).await;
+        client(&s).status().await.unwrap();
+        for n in [65_537, 70_000] {
+            // Valid and correctly signed, so only the cap can reject it.
+            let s = serve("GET", "/api/v1/status", dev(200, &status_of_len(n), Sign::Good)).await;
+            assert!(matches!(client(&s).status().await, Err(DeviceError::BadResponse)), "{n}");
+        }
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn status_times_out_5s() {
+    /// A one-shot-per-connection server that sends no Content-Length, so the
+    /// reply ends when the connection closes and only the chunk loop can cap it.
+    fn raw_device(status_body: String) -> String {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap().to_string();
+        std::thread::spawn(move || {
+            for conn in l.incoming() {
+                let Ok(mut c) = conn else { return };
+                let mut req = Vec::new();
+                let mut b = [0u8; 1024];
+                while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match c.read(&mut b) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => req.extend_from_slice(&b[..n]),
+                    }
+                }
+                let text = String::from_utf8_lossy(&req).to_string();
+                let out = if text.starts_with("GET /api/v1/nonce") {
+                    let j = format!(r#"{{"nonce":"{NONCE}"}}"#);
+                    format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{j}", j.len())
+                } else {
+                    let mac = response_mac(&Token::parse(TOKEN).unwrap(), NONCE, 200, status_body.as_bytes());
+                    format!("HTTP/1.1 200 OK\r\nX-SW-Auth: {mac}\r\nConnection: close\r\n\r\n{status_body}")
+                };
+                let _ = c.write_all(out.as_bytes());
+            }
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn body_cap_applies_without_content_length() {
+        let addr = raw_device(status_of_len(65_536));
+        let c = DeviceClient::new(&addr, Token::parse(TOKEN).unwrap()).unwrap();
+        c.status().await.unwrap();
+        let addr = raw_device(status_of_len(65_537));
+        let c = DeviceClient::new(&addr, Token::parse(TOKEN).unwrap()).unwrap();
+        assert!(matches!(c.status().await, Err(DeviceError::BadResponse)));
+    }
+
+    /// Adds a delay to a device's replies.
+    struct Delayed(Dev, Duration);
+
+    impl Respond for Delayed {
+        fn respond(&self, req: &Request) -> ResponseTemplate {
+            self.0.respond(req).set_delay(self.1)
+        }
+    }
+
+    fn timed(s: &MockServer, request_ms: u64, upload_ms: u64, total_ms: u64) -> DeviceClient {
+        let mut c = client(s);
+        c.timeouts = Timeouts {
+            request: Duration::from_millis(request_ms),
+            upload: Duration::from_millis(upload_ms),
+            status_total: Duration::from_millis(total_ms),
+        };
+        c
+    }
+
+    #[test]
+    fn production_timeouts_are_5s_and_130s() {
+        let c = DeviceClient::new("127.0.0.1", Token::parse(TOKEN).unwrap()).unwrap();
+        assert_eq!(
+            c.timeouts,
+            Timeouts {
+                request: Duration::from_secs(5),
+                upload: Duration::from_secs(130),
+                status_total: Duration::from_secs(5)
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn status_uses_the_short_timeout() {
         let s = MockServer::start().await;
         nonce_mock(&s).await;
-        Mock::given(path("/api/v1/status"))
-            .respond_with(ResponseTemplate::new(200).set_body_string(STATUS).set_delay(Duration::from_secs(30)))
-            .mount(&s)
-            .await;
-        let c = client(&s);
-        let start = tokio::time::Instant::now();
+        Mock::given(path("/api/v1/status")).respond_with(Delayed(dev(200, STATUS, Sign::Good), Duration::from_secs(3))).mount(&s).await;
+        // The upload limit and the total are long, so only the request limit can stop it.
+        let c = timed(&s, 300, 60_000, 1_000);
+        let start = std::time::Instant::now();
         assert!(matches!(c.status().await, Err(DeviceError::Unreachable)));
         let took = start.elapsed();
-        assert!(took >= Duration::from_secs(5) && took < Duration::from_secs(10), "{took:?}");
+        assert!(took >= Duration::from_millis(250) && took < Duration::from_millis(800), "{took:?}");
+        assert_eq!(count(&s, "/api/v1/nonce").await, 1);
+        assert_eq!(count(&s, "/api/v1/status").await, 1);
+    }
+
+    #[tokio::test]
+    async fn upload_and_dry_run_use_the_long_timeout() {
+        let id = "ab".repeat(32);
+        let s = MockServer::start().await;
+        nonce_mock(&s).await;
+        let slow = Duration::from_millis(700);
+        Mock::given(path("/api/v1/status")).respond_with(Delayed(dev(200, STATUS, Sign::Good), slow)).mount(&s).await;
+        Mock::given(method("POST"))
+            .and(path("/api/v1/firmware"))
+            .respond_with(Delayed(dev(200, &format!(r#"{{"build_id":"{id}"}}"#), Sign::Good), slow))
+            .up_to_n_times(1)
+            .mount(&s)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/v1/firmware"))
+            .respond_with(Delayed(dev(200, r#"{"dry_run":true}"#, Sign::Good), slow))
+            .mount(&s)
+            .await;
+        let c = timed(&s, 300, 5_000, 5_000);
+        assert!(matches!(c.status().await, Err(DeviceError::Unreachable)), "the same delay stops status");
+        assert_eq!(c.upload(b"x".to_vec()).await.unwrap(), id);
+        c.dry_run().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn status_is_bounded_as_a_whole_including_a_401_retry() {
+        let d = Duration::from_millis(200);
+        for (total_ms, ok) in [(5_000, true), (500, false)] {
+            let s = MockServer::start().await;
+            Mock::given(path("/api/v1/nonce"))
+                .respond_with(ResponseTemplate::new(200).set_body_string(format!(r#"{{"nonce":"{NONCE}"}}"#)).set_delay(d))
+                .mount(&s)
+                .await;
+            let unauthorized = ResponseTemplate::new(401).set_body_string(r#"{"error":"unauthorized"}"#).set_delay(d);
+            Mock::given(path("/api/v1/status")).respond_with(unauthorized).up_to_n_times(1).mount(&s).await;
+            Mock::given(path("/api/v1/status")).respond_with(Delayed(dev(200, STATUS, Sign::Good), d)).mount(&s).await;
+            // Four requests of 200 ms each, every one well inside its own 1 s limit.
+            let start = std::time::Instant::now();
+            let r = timed(&s, 1_000, 5_000, total_ms).status().await;
+            if ok {
+                r.unwrap();
+            } else {
+                assert!(matches!(r, Err(DeviceError::Unreachable)), "{r:?}");
+                assert!(start.elapsed() < Duration::from_millis(700), "{:?}", start.elapsed());
+            }
+        }
     }
 
     #[tokio::test]
@@ -501,10 +648,20 @@ mod tests {
         }
     }
 
+    /// Hands out a different nonce each time.
+    struct CountingNonces(AtomicUsize);
+
+    impl Respond for CountingNonces {
+        fn respond(&self, _: &Request) -> ResponseTemplate {
+            let n = self.0.fetch_add(1, Ordering::SeqCst) + 1;
+            ResponseTemplate::new(200).set_body_string(format!(r#"{{"nonce":"{n:064x}"}}"#))
+        }
+    }
+
     #[tokio::test]
     async fn one_401_is_retried_with_a_fresh_nonce() {
         let s = MockServer::start().await;
-        nonce_mock(&s).await;
+        Mock::given(path("/api/v1/nonce")).respond_with(CountingNonces(AtomicUsize::new(0))).mount(&s).await;
         Mock::given(path("/api/v1/status"))
             .respond_with(ResponseTemplate::new(401).set_body_string(r#"{"error":"unauthorized"}"#))
             .up_to_n_times(1)
@@ -512,8 +669,18 @@ mod tests {
             .await;
         Mock::given(path("/api/v1/status")).respond_with(dev(200, STATUS, Sign::Good)).mount(&s).await;
         client(&s).status().await.unwrap();
-        assert_eq!(count(&s, "/api/v1/status").await, 2);
+        let reqs = s.received_requests().await.unwrap();
+        let tries: Vec<_> = reqs.iter().filter(|r| r.url.path() == "/api/v1/status").collect();
+        assert_eq!(tries.len(), 2);
         assert_eq!(count(&s, "/api/v1/nonce").await, 2);
+        let h = |r: &Request, n: &str| r.headers.get(n).unwrap().to_str().unwrap().to_string();
+        assert_ne!(h(tries[0], "x-sw-nonce"), h(tries[1], "x-sw-nonce"));
+        let t = Token::parse(TOKEN).unwrap();
+        for r in tries {
+            let sha = sha256_hex(&r.body);
+            let mac = request_mac(&t, "GET", "/api/v1/status", &h(r, "x-sw-nonce"), 0, &sha);
+            assert_eq!(h(r, "x-sw-auth"), mac, "each MAC covers its own nonce");
+        }
     }
 
     #[tokio::test]
