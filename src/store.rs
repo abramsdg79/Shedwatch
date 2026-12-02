@@ -204,6 +204,8 @@ pub enum DeviceChange {
     NotFound,
     /// Refused: an update is in progress on the device.
     UpdatePending,
+    /// Refused: the row's address or token changed after it was read.
+    Outdated,
     /// Refused: the row is pinned to another device.
     OtherDevice,
     /// Refused: the device is pinned to another row.
@@ -736,35 +738,40 @@ impl Store {
         Ok(if n > 0 { DeviceChange::Done } else { Self::why_not(&conn, id)? })
     }
 
-    /// `try_edit_device` for a device known to be `device_id`, which is pinned in
-    /// the same statement. A row pinned to another device, or a device pinned to
-    /// another row, is refused and nothing changes.
-    pub fn try_edit_tested_device(
+    /// `try_edit_device` for a row read earlier: refused if its address or token
+    /// is no longer the one in `read`, since the edit was decided on those. With
+    /// a `device_id` (what answered a test) the row is pinned to it, unless it
+    /// is pinned to another device, or that device to another row. All in one
+    /// statement: when refused, nothing changes.
+    pub fn try_edit_read_device(
         &self,
-        id: i64,
+        read: &DeviceRow,
         name: &str,
         address: &str,
         token: Option<&str>,
-        device_id: &str,
+        device_id: Option<&str>,
     ) -> anyhow::Result<DeviceChange> {
         let conn = self.conn.lock().map_err(|_| anyhow!("store lock poisoned"))?;
         let n = conn.execute(
-            "UPDATE devices SET name = ?2, address = ?3, token = COALESCE(?4, token), device_id = ?5 \
-             WHERE id = ?1 AND pending_build IS NULL AND (device_id IS NULL OR device_id = ?5) \
+            "UPDATE devices SET name = ?2, address = ?3, token = COALESCE(?4, token), \
+             device_id = COALESCE(?5, device_id) \
+             WHERE id = ?1 AND pending_build IS NULL AND address = ?6 AND token = ?7 \
+             AND (?5 IS NULL OR device_id IS NULL OR device_id = ?5) \
              AND NOT EXISTS (SELECT 1 FROM devices WHERE device_id = ?5 AND id <> ?1)",
-            params![id, name, address, token, device_id],
+            params![read.id, name, address, token, device_id, read.address, read.token],
         )?;
         if n > 0 {
             return Ok(DeviceChange::Done);
         }
         // The store lock is held, so the row is still as the statement saw it.
         let row = conn
-            .query_row(&format!("SELECT {DEVICE_COLS} FROM devices WHERE id = ?1"), params![id], device_from_row)
+            .query_row(&format!("SELECT {DEVICE_COLS} FROM devices WHERE id = ?1"), params![read.id], device_from_row)
             .optional()?;
         Ok(match row {
             None => DeviceChange::NotFound,
             Some(r) if r.pending_build.is_some() => DeviceChange::UpdatePending,
-            Some(r) if r.device_id.as_deref().is_some_and(|d| d != device_id) => DeviceChange::OtherDevice,
+            Some(r) if r.address != read.address || r.token != read.token => DeviceChange::Outdated,
+            Some(r) if r.device_id.is_some() && r.device_id.as_deref() != device_id => DeviceChange::OtherDevice,
             Some(_) => DeviceChange::Duplicate,
         })
     }

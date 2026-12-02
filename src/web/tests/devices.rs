@@ -828,3 +828,132 @@ async fn tokens_are_never_logged() {
         assert!(!text.contains(&t[4..]), "a token was logged");
     }
 }
+
+// ---- Offering to save offline ----
+
+fn offers_offline(r: &Res) -> bool {
+    r.body.contains("can_save_offline")
+}
+
+#[tokio::test]
+async fn only_an_unreachable_device_may_be_saved_offline() {
+    let d = D::new().await;
+    let id = d.row("10.0.0.5", None);
+    let gone = offline().await;
+    for (m, uri) in [("POST", "/api/devices".to_string()), ("PUT", format!("/api/devices/{id}"))] {
+        let call = |address: String, save: bool| {
+            let body = json!({"name": "Shed", "address": address, "token": TOKEN, "save_offline": save});
+            let (d, uri) = (&d, &uri);
+            async move { d.call(m, uri, body).await }
+        };
+        let r = call(gone.clone(), false).await;
+        assert_eq!(r.status, StatusCode::BAD_GATEWAY);
+        assert_eq!(
+            serde_json::from_str::<Value>(&r.body).unwrap(),
+            json!({"error": UNREACHABLE, "can_save_offline": true}),
+            "{m}"
+        );
+        for (break_it, text) in faults() {
+            let dev = Dev::new(ID_A).await;
+            dev.set(break_it);
+            let r = call(dev.addr(), false).await;
+            is(&r, 502, text);
+            assert!(!offers_offline(&r), "{m} {}", r.body);
+        }
+        // Pinned to another row; and saved when asked.
+        let dev = Dev::new(ID_B).await;
+        let other = d.row("10.0.0.9", Some(ID_B));
+        let r = call(dev.addr(), false).await;
+        is(&r, 409, DUPLICATE);
+        assert!(!offers_offline(&r), "{m} {}", r.body);
+        assert!(d.f.store.delete_device(other).unwrap());
+        let r = call(gone.clone(), true).await;
+        assert!(r.status.is_success() && !offers_offline(&r), "{m} {}", r.body);
+    }
+    // This row's own pin.
+    let pinned = d.row("10.0.0.6", Some(ID_A));
+    let dev = Dev::new(ID_B).await;
+    let r = d.call("PUT", &format!("/api/devices/{pinned}"), json!({"name": "Shed", "address": dev.addr()})).await;
+    is(&r, 409, DIFFERENT);
+    assert!(!offers_offline(&r), "{}", r.body);
+    // The same text from a start isn't an offer.
+    d.upload(image(2)).await;
+    let r = d.call("POST", &format!("/api/devices/{pinned}/update"), json!({"build_id": build(2)})).await;
+    is(&r, 502, UNREACHABLE);
+    assert!(!offers_offline(&r), "{}", r.body);
+}
+
+// ---- Overlapping edits ----
+
+const CHANGED: &str = "this device was changed meanwhile; reload and try again";
+
+/// A new token or address saved while another edit is being tested.
+#[tokio::test]
+async fn edit_is_refused_if_what_was_tested_changed() {
+    type Change = fn(&Store, i64);
+    let cases: [Change; 2] = [
+        |s, id| drop(s.edit_device(id, "Two", "10.0.0.5", Some(OTHER))),
+        |s, id| drop(s.edit_device(id, "Two", "10.0.0.7", None)),
+    ];
+    for change in cases {
+        for token in [None, Some(TOKEN)] {
+            let (d, dev) = (D::new().await, Dev::new(ID_A).await);
+            let id = d.row("10.0.0.5", None);
+            let store = d.f.store.clone();
+            dev.set(|c| c.hook = Some(Box::new(move || change(&store, id))));
+            let r = d.call("PUT", &format!("/api/devices/{id}"), json!({"name": "One", "address": dev.addr(), "token": token})).await;
+            is(&r, 409, CHANGED);
+            assert!(!offers_offline(&r));
+            let row = d.f.store.device(id).unwrap().unwrap();
+            assert_eq!(row.name, "Two", "the first edit stands");
+            assert_ne!(row.address, dev.addr());
+            assert_eq!(row.device_id, None);
+            assert!(!d.changed().await);
+        }
+    }
+}
+
+/// A PUT with `change` made between its read of the row and its write. The only
+/// blocking thread is held while the PUT asks for its read. Once it is let go, a
+/// later job ending means the read has ended, and the write is only asked for
+/// when the PUT is polled again.
+fn with_change_after_the_read(name: &str, address: &str, change: impl FnOnce(&Store, i64)) -> (Res, String) {
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().max_blocking_threads(1).build().unwrap();
+    rt.block_on(async {
+        let d = D::new().await;
+        let id = d.row("10.0.0.5", None);
+        let uri = format!("/api/devices/{id}");
+        let mut put = std::pin::pin!(d.call("PUT", &uri, json!({"name": name, "address": address})));
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        tokio::task::spawn_blocking(move || held.recv());
+        tokio::select! {
+            biased;
+            _ = &mut put => panic!("ended without waiting for the read"),
+            _ = std::future::ready(()) => {}
+        }
+        release.send(()).unwrap();
+        tokio::task::spawn_blocking(|| {}).await.unwrap();
+        change(&d.f.store, id);
+        let r = put.await;
+        let row = d.f.store.device(id).unwrap().unwrap();
+        (r, format!("{} {} {}", row.name, row.address, row.token))
+    })
+}
+
+#[test]
+fn a_name_only_edit_never_restores_an_old_address_or_token() {
+    let (r, row) = with_change_after_the_read("One", "10.0.0.5", |s, id| drop(s.edit_device(id, "Two", "10.0.0.7", None)));
+    is(&r, 409, CHANGED);
+    assert_eq!(row, format!("Two 10.0.0.7 {TOKEN}"));
+    let (r, row) = with_change_after_the_read("One", "10.0.0.5", |s, id| drop(s.edit_device(id, "Two", "10.0.0.5", Some(OTHER))));
+    is(&r, 409, CHANGED);
+    assert_eq!(row, format!("Two 10.0.0.5 {OTHER}"));
+    // Another name, or a pin from the poller, is no conflict.
+    let (r, row) = with_change_after_the_read("One", "10.0.0.5", |s, id| drop(s.edit_device(id, "Two", "10.0.0.5", None)));
+    assert_eq!((r.status, row), (StatusCode::OK, format!("One 10.0.0.5 {TOKEN}")));
+    let (r, _) = with_change_after_the_read("One", "10.0.0.5", |s, id| drop(s.pin_device_id(id, ID_A)));
+    assert_eq!(r.status, StatusCode::OK);
+    // Told apart from an update that began.
+    let (r, _) = with_change_after_the_read("One", "10.0.0.5", |s, id| drop(s.begin_update(id, &build(2), 1)));
+    is(&r, 409, PENDING);
+}

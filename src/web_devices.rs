@@ -40,6 +40,7 @@ const BUSY: &str = "the device is busy; try again shortly";
 const UNREACHABLE: &str = "the device could not be reached";
 const DIFFERENT: &str =
     "a different device answers at this address; to replace a board, remove this device and add the new one";
+const CHANGED: &str = "this device was changed meanwhile; reload and try again";
 const DUPLICATE: &str = "this device has already been added";
 
 type Reply = Result<Response, Response>;
@@ -148,6 +149,8 @@ fn check_build(build_id: &str) -> Result<(), Response> {
     if is_hex64(build_id) { Ok(()) } else { Err(bad_request(BAD_BUILD)) }
 }
 
+/// Why a device's test failed. Only an unreachable device may be saved anyway,
+/// and only that reply says so.
 fn test_failed(e: &DeviceError) -> Response {
     let (status, msg) = match e {
         DeviceError::Address => (StatusCode::BAD_REQUEST, BAD_ADDRESS),
@@ -158,6 +161,9 @@ fn test_failed(e: &DeviceError) -> Response {
         DeviceError::Device(_) => (StatusCode::BAD_GATEWAY, "the device refused the request"),
         DeviceError::BadResponse => (StatusCode::BAD_GATEWAY, "the device sent an unusable reply"),
     };
+    if *e == DeviceError::Unreachable {
+        return (status, Json(json!({ "error": msg, "can_save_offline": true }))).into_response();
+    }
     api_error(status, msg)
 }
 
@@ -181,6 +187,7 @@ fn change_reply(c: DeviceChange) -> Response {
         DeviceChange::Done => ok(),
         DeviceChange::NotFound => not_found(NO_DEVICE),
         DeviceChange::UpdatePending => conflict(PENDING),
+        DeviceChange::Outdated => conflict(CHANGED),
         DeviceChange::OtherDevice => conflict(DIFFERENT),
         DeviceChange::Duplicate => conflict(DUPLICATE),
     }
@@ -253,11 +260,9 @@ pub(crate) async fn device_edit(State(s): State<AppState>, Path(id): Path<String
     };
     let devices = s.devices.clone();
     let change = db(&s, move |st| {
-        let token = b.token.as_deref();
-        let change = match &device_id {
-            Some(d) => st.try_edit_tested_device(id, &name, &address, token, d)?,
-            None => st.try_edit_device(id, &name, &address, token)?,
-        };
+        // Refused if the address or token tested (or left alone) is no longer
+        // the row's.
+        let change = st.try_edit_read_device(&row, &name, &address, b.token.as_deref(), device_id.as_deref())?;
         if change == DeviceChange::Done {
             devices.changed();
         }
@@ -364,6 +369,9 @@ mod tests {
             (DeviceError::BadResponse, 502, "the device sent an unusable reply"),
             (raw, 502, "the device refused the request"),
         ] {
+            let body = test_failed(&e).into_body().collect().await.unwrap().to_bytes();
+            let offered = serde_json::from_slice::<Value>(&body).unwrap().get("can_save_offline").cloned();
+            assert_eq!(offered, (e == DeviceError::Unreachable).then_some(json!(true)), "{e:?}");
             assert_eq!(parts(test_failed(&e)).await, (status, text.to_string()));
         }
     }
