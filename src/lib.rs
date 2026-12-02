@@ -5,6 +5,7 @@ pub mod auth;
 pub mod clock;
 pub mod config;
 pub mod cost;
+pub mod device;
 pub mod discord;
 pub mod energy;
 pub mod event;
