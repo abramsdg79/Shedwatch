@@ -119,7 +119,7 @@ fn guard_write(h: &HeaderMap) -> Result<(), Response> {
 fn client(s: &AppState, ext: &axum::http::Extensions, h: &HeaderMap) -> crate::auth::ClientKey {
     let peer = ext
         .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
-        .map_or(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), |c| c.0.ip());
+        .map_or(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), |c| c.0.ip().to_canonical());
     let xff: Vec<&str> = h.get_all("x-forwarded-for").iter().filter_map(|v| v.to_str().ok()).collect();
     let key = crate::auth::client_key(peer, &xff, &s.config.effective.http.trusted_proxies);
     tracing::debug!(?key, "login client");

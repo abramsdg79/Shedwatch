@@ -108,19 +108,25 @@ fn trusted(ip: IpAddr, nets: &[ipnet::IpNet]) -> bool {
 }
 
 /// The client behind `peer`. `X-Forwarded-For` counts only when the peer is a
-/// trusted proxy; then the rightmost entry that isn't itself trusted is the
-/// client (entries further left can be forged).
+/// trusted proxy. Walking from the rightmost entry leftwards, trusted entries
+/// are skipped; the first untrusted address is the client (entries further
+/// left can be forged). The walk stops with `Shared(peer)` at the first entry
+/// that is neither trusted nor a plain address (a port, `unknown`, empty), and
+/// when nothing usable is found. IPv4-mapped IPv6 addresses are treated as
+/// their IPv4 form.
 pub fn client_key(peer: IpAddr, forwarded_for: &[&str], trusted_nets: &[ipnet::IpNet]) -> ClientKey {
+    let peer = peer.to_canonical();
     if !trusted(peer, trusted_nets) {
         return ClientKey::Known(peer);
     }
-    forwarded_for
-        .iter()
-        .flat_map(|v| v.split(','))
-        .rev()
-        .filter_map(|e| e.trim().parse::<IpAddr>().ok())
-        .find(|ip| !trusted(*ip, trusted_nets))
-        .map_or(ClientKey::Shared(peer), ClientKey::Known)
+    for entry in forwarded_for.iter().flat_map(|v| v.split(',')).rev() {
+        let Ok(ip) = entry.trim().parse::<IpAddr>() else { break };
+        let ip = ip.to_canonical();
+        if !trusted(ip, trusted_nets) {
+            return ClientKey::Known(ip);
+        }
+    }
+    ClientKey::Shared(peer)
 }
 
 /// Refuses login (and setup-code) attempts from a client for `LOCK_WINDOW_MS`
@@ -272,6 +278,29 @@ mod tests {
         for h in [vec![], vec!["garbage"], vec!["100.64.0.6"]] {
             assert_eq!(client_key(ip("100.64.0.5"), &h, &nets()), ClientKey::Shared(ip("100.64.0.5")));
         }
+    }
+
+    #[test]
+    fn client_key_handles_mapped_ipv4_peer_and_entries() {
+        let k = client_key(ip("::ffff:100.64.0.5"), &["198.51.100.7"], &nets());
+        assert_eq!(k, ClientKey::Known(ip("198.51.100.7")));
+        let k = client_key(ip("100.64.0.5"), &["198.51.100.7, ::ffff:100.64.0.6"], &nets());
+        assert_eq!(k, ClientKey::Known(ip("198.51.100.7")), "mapped entry is trusted");
+        assert_eq!(client_key(ip("::ffff:203.0.113.9"), &[], &nets()), ClientKey::Known(ip("203.0.113.9")));
+    }
+
+    #[test]
+    fn client_key_stops_at_unusable_entry() {
+        for h in ["6.6.6.6, 1.2.3.4:5678", "6.6.6.6, , 100.64.0.6", "6.6.6.6, unknown"] {
+            assert_eq!(client_key(ip("100.64.0.5"), &[h], &nets()), ClientKey::Shared(ip("100.64.0.5")), "{h}");
+        }
+    }
+
+    #[test]
+    fn client_key_ipv6() {
+        let n: Vec<ipnet::IpNet> = vec!["2001:db8::/32".parse().unwrap()];
+        let k = client_key(ip("2001:db8::1"), &["2001:db8:1::9, 2001:db9::7, 2001:db8::2"], &n);
+        assert_eq!(k, ClientKey::Known(ip("2001:db9::7")));
     }
 
     #[test]
