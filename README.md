@@ -41,7 +41,7 @@ It works the same anywhere the grid goes down. The South African touches are the
 - **Energy**: daily energy balance, "is the system big enough?" for inverter, battery and solar, prepaid cost and savings, solar string comparison, when the home uses power.
 - **Battery**: runtime by load, a night battery planner (what SoC lasts to sunrise), and a grid outage report.
 - **Inverter**: your system (inverters, batteries, solar strings, install dates and warranties), temperatures, grid voltage and frequency (sags and swells), the System Mode time slots, and a history of settings changes. Read-only.
-- **Settings**: describe your system and set up Discord, alerts and the tariff in the app, behind an admin password.
+- **Settings**: describe your system and set up Discord, alerts and the tariff in the app, behind an admin password. An optional second, shared User password locks the dashboard so it can only be viewed after a login.
 - **Discord alerts**: grid lost and restored (with an outage summary), low SoC, faults, comms lost, low backup runtime during an outage, an evening "backup short tonight" check, a daily summary, and notices after a restart.
 
 ## Prerequisites
@@ -58,12 +58,12 @@ sudo make install   # does not build; needs the release binary to exist
 Install creates the `shedwatch` user (in `dialout`), copies the binary, systemd unit and udev rule (giving `/dev/inverter`), and installs `/etc/shedwatch/config.toml` (mode 0640, root:shedwatch) only if it does not already exist.
 
 ### Updating
-Once installed, `./deploy/update.sh` (as your normal user) runs the tests, builds, then with sudo stops the service, backs up the database, installs, starts the service again and checks it is serving. Config and database are kept. `--skip-tests` skips the tests; `--pull` does `git pull --ff-only` first.
+Once installed, `./deploy/update.sh` (as your normal user) runs the tests, builds, then with sudo stops the service, backs up the database, installs, starts the service again and checks it is serving (`/api/ping`). Config and database are kept. `--skip-tests` skips the tests; `--pull` does `git pull --ff-only` first.
 
 **Upgrading from "sunsynk-monitor"** (the name before Shedwatch): the first `./deploy/update.sh` after the rename moves the install over by itself (`deploy/migrate-from-sunsynk-monitor.sh`). It stops and removes the old service, copies `/etc/sunsynk-monitor/config.toml` to `/etc/shedwatch/config.toml` (pointing it at the new database path and `/dev/inverter`), backs up the database and moves it to `/var/lib/shedwatch/shedwatch.db`, then installs and starts `shedwatch`. The old config folder and database backups are kept. The old `SUNSYNK_*` environment variables still work.
 
 ### Upgrading
-The database schema is migrated on the first start of a newer build, and the migration is one-way: an older build refuses a database at a newer schema (schema 2 adds the settings history and the grid min/max columns; schema 3 the settings saved in the app, the admin password and sessions). So before installing, `update.sh` copies the database, and its `-wal`/`-shm` files if present, next to it as `shedwatch.db.bak-<rev>-<YYYYmmdd-HHMMSS>` (`shedwatch.db-wal.bak-…`, `shedwatch.db-shm.bak-…`), where `<rev>` is the build being installed. It reads the path from `[storage] path` in the config; set `SHEDWATCH_DB` to override it. It keeps the 5 newest backups (each with its `-wal`/`-shm`) and deletes older ones.
+The database schema is migrated on the first start of a newer build, and the migration is one-way: an older build refuses a database at a newer schema (schema 2 adds the settings history and the grid min/max columns; schema 3 the settings saved in the app, the admin password and sessions; schema 4 adds roles to the passwords and sessions, so an Admin and a User login are kept apart). So before installing, `update.sh` copies the database, and its `-wal`/`-shm` files if present, next to it as `shedwatch.db.bak-<rev>-<YYYYmmdd-HHMMSS>` (`shedwatch.db-wal.bak-…`, `shedwatch.db-shm.bak-…`), where `<rev>` is the build being installed. It reads the path from `[storage] path` in the config; set `SHEDWATCH_DB` to override it. It keeps the 5 newest backups (each with its `-wal`/`-shm`) and deletes older ones.
 
 To roll back:
 1. `sudo systemctl stop shedwatch`
@@ -86,10 +86,26 @@ Edit `/etc/shedwatch/config.toml` (example: `deploy/config.example.toml`) for th
 
 ### Settings tab
 The Settings tab edits the system description, the Discord webhook, the alerts and the tariff.
-- **Password.** The first time you open it, you choose an admin password (at least 8 characters) and enter a one-time **setup code** that the monitor writes to its log (`sudo journalctl -u shedwatch | grep 'setup code'`), so only someone with access to the machine can claim it. After that, changing settings needs a login, which lasts 30 days; 5 wrong passwords in 15 minutes lock that device out for 15 minutes (behind a reverse proxy, everyone coming through it counts as one device). Viewing the dashboard stays open to anyone who can reach it. Forgot the password? Run `sudo -u shedwatch shedwatch reset-password` on the monitor (as the service user, not root) and set a new one in the app.
+- **Admin password.** The first time you open it, you choose an admin password (at least 8 characters) and enter a one-time **setup code** that the monitor writes to its log (`sudo journalctl -u shedwatch | grep 'setup code'`), so only someone with access to the machine can claim it. After that, changing settings needs an Admin login. Forgot it? Run `sudo -u shedwatch shedwatch reset-password` on the monitor (as the service user, not root) and set a new one in the app. This removes only the Admin password, keeps the User password, and logs every device out.
+- **User password (optional).** In **Access** you can set one shared User password (at least 8 characters, and different from the Admin password). A User can view the dashboard but not change settings; an Admin can do both. Both logins last 30 days from the moment you log in.
+  - With no User password, viewing the dashboard stays open to anyone who can reach it, as before.
+  - With one, every page's data needs a login, and phones and the installed app show a login screen first. The static files and the app install stay public.
+  - Access has **Set / Change User password** (changing it logs out all User devices), **Log out all User devices**, and **Remove User password** (viewing is open again).
+  - A User still sees the Settings tab, with a form to log in as Admin and a Log out button.
+- **Wrong passwords.** When the monitor knows the visitor's real address, 5 wrong passwords in 15 minutes lock that device out for 15 minutes. See "Behind a reverse proxy" below for when it does not.
 - **Where settings live.** A section saved in the app is stored in the database and replaces that whole section of the config file (the file is read-only to the service). Each section shows whether it comes from the config file or the app, and "Reset to config file" goes back to the file. The serial port, polling, web address and database path stay file-only.
 - **Applying.** Saving restarts the monitor (about 10 s, via systemd's `Restart=always`) and the page reloads when it is back. Saving during an outage sends the "System restarted" notice again. If you run it some other way (not under systemd), saving stops it and you start it again yourself.
 - **The webhook is never shown** once saved, only "configured"; you can replace it, turn alerts off, or send a test message. A webhook set by the `SHEDWATCH_DISCORD_WEBHOOK` environment variable wins and can't be changed in the app.
+
+### Behind a reverse proxy
+If you reach the monitor through a reverse proxy, list the proxy under `[http]` in the config file (this setting is file-only, not in the app):
+```
+[http]
+trusted_proxies = ["192.0.2.10", "198.51.100.0/24"]
+```
+Entries are addresses or CIDR ranges. For a request that comes from a trusted proxy, the client address is the rightmost entry in `X-Forwarded-For` that is not itself a trusted proxy; the header from any other client is ignored. Which of these two modes you get depends on whether your proxy sends `X-Forwarded-For`:
+- **Real client address known:** 5 wrong passwords lock that one device out for 15 minutes.
+- **Not known** (no `trusted_proxies`, or the proxy sends no usable `X-Forwarded-For`): everyone coming through it counts as one visitor, so wrong passwords make the next attempt wait, up to 5 s, and never lock anyone out. About one guess every 5 s still gets through, so use long passwords.
 
 ### System
 The `[system]` section describes the installation: a `name` for the header, and `[[system.inverter]]`, `[[system.battery]]` and `[[system.solar]]` blocks with make, model, size, install date and warranty end (see the example config). The Inverter tab shows them on a System card, with how long each warranty has left. The totals (`inverter_w`, `battery_kwh`, `pv_kwp`) are worked out from these parts unless you set them; set `battery_kwh` when the usable capacity is less than the label. The dashboard has five tabs: Live, Energy, Battery, Inverter and Settings. Clicking a Today tile on Live opens the Energy tab on that figure: daily history, an "is it big enough?" check, solar strings and the load heatmap, plus the cost card when a `[[tariff]]` is set (below). The Battery tab has the backup runtime, the night battery planner and the grid outage report; the Inverter tab has the health panel (with the inverter's clock), the system mode and time-of-use slots, and the settings history. Set `battery_kwh` to the usable battery size; until then it is estimated from discharges once there is enough to go on.
@@ -133,14 +149,14 @@ sudo shedwatch --config /etc/shedwatch/config.toml test-alert
 sudo systemctl enable --now shedwatch
 journalctl -u shedwatch -f
 ```
-Dashboard: `http://<host>:8080`. Viewing needs no login; only the Settings tab does. For remote access use a private network such as NetBird or Tailscale; do not expose the port to the internet.
+Dashboard: `http://<host>:8080`. Viewing needs no login unless you set a User password; changing settings always needs the Admin password. For remote access use a private network such as NetBird or Tailscale; do not expose the port to the internet.
 
 ## Install on a phone
 The dashboard is an installable web app (PWA). Phones only install it from an HTTPS address, so put it behind HTTPS first: for example a reverse proxy, or a private network such as NetBird or Tailscale that provides HTTPS. Then:
 - **Android (Chrome):** open the dashboard, then menu → *Install app* (or *Add to Home screen*).
 - **iPhone (Safari):** Share → *Add to Home Screen*.
 
-It opens full screen like an app. It always shows live data (nothing is cached), and shows a "Can't reach the monitor" page when the monitor is offline or out of reach.
+It opens full screen like an app. It always shows live data (nothing is cached), and shows a "Can't reach the monitor" page when the monitor is offline or out of reach. If a User password is set, the app shows a login screen first: log in once per phone, then again every 30 days.
 
 ## Probe
 ```
