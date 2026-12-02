@@ -104,7 +104,8 @@ def _open_zip(path):
             raise BundleError(f"The ZIP has {name!r} twice (duplicate member).")
         seen.add(name)
         mode = info.external_attr >> 16
-        if (info.create_system == 3 and mode and not stat.S_ISREG(mode)) or info.is_dir():
+        # Many tools, Python's writestr() among them, leave the file type out (0)
+        if stat.S_IFMT(mode) not in (0, stat.S_IFREG) or info.is_dir():
             raise BundleError(f"The ZIP member {name!r} is a link or folder, not a file (links are refused).")
         if name not in allowed:
             raise BundleError(f"The ZIP has an unknown file: {name!r}.")

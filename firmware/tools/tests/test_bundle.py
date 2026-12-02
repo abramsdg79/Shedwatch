@@ -219,6 +219,56 @@ def test_zip_symlink_replacing_a_listed_file(tmp_path):
         bundle.load(path)
 
 
+def zip_with_mode(path, mode, system, name="bootloader.bin"):
+    """Every member's attributes are explicit: what writestr() picks depends on the OS. They are set after
+    writing, because writestr() replaces 0."""
+    files = make_files()
+    with zipfile.ZipFile(path, "w") as z:
+        z.writestr("manifest.json", json.dumps(make_manifest(files)))
+        for n, data in files.items():
+            z.writestr(n, data)
+        for info in z.infolist():
+            info.create_system = 3
+            info.external_attr = (stat.S_IFREG | 0o644) << 16
+        z.getinfo(name).create_system = system
+        z.getinfo(name).external_attr = mode << 16
+    with zipfile.ZipFile(path) as z:  # the file holds what the test means it to
+        assert (z.getinfo(name).external_attr >> 16, z.getinfo(name).create_system) == (mode, system)
+    return path
+
+
+@pytest.mark.parametrize("system", [0, 3, 19], ids=["dos", "unix", "macos"])
+@pytest.mark.parametrize("mode", [0, 0o600, 0o644, 0o4755, stat.S_IFREG, stat.S_IFREG | 0o600, stat.S_IFREG | 0o755],
+                         ids=oct)
+@pytest.mark.parametrize("name", ["manifest.json", "bootloader.bin"])
+def test_zip_member_with_no_file_type_or_a_regular_one_is_accepted(tmp_path, name, mode, system):
+    assert bundle.load(zip_with_mode(tmp_path / "b.zip", mode, system, name)).version == "0.1.0"
+
+
+@pytest.mark.parametrize("system", [0, 3, 19], ids=["dos", "unix", "macos"])
+@pytest.mark.parametrize("perms", [0, 0o644])
+@pytest.mark.parametrize("kind", [stat.S_IFLNK, stat.S_IFDIR, stat.S_IFCHR, stat.S_IFBLK, stat.S_IFIFO, stat.S_IFSOCK],
+                         ids=["symlink", "directory", "char device", "block device", "fifo", "socket"])
+@pytest.mark.parametrize("name", ["manifest.json", "bootloader.bin"])
+def test_zip_member_of_another_type_is_refused(tmp_path, name, kind, perms, system):
+    with pytest.raises(BundleError, match="link or folder"):
+        bundle.load(zip_with_mode(tmp_path / "b.zip", kind | perms, system, name))
+
+
+@pytest.mark.parametrize("mode", [0, 0o755, stat.S_IFREG | 0o644, stat.S_IFDIR | 0o755], ids=oct)
+@pytest.mark.parametrize("name", ["dir/", "bootloader.bin/"])
+def test_zip_directory_name_is_refused_whatever_its_mode(tmp_path, name, mode):
+    path = write_zip(tmp_path / "b.zip")
+    with zipfile.ZipFile(path, "a") as z:
+        z.writestr(name, b"")
+        for info in z.infolist():
+            info.create_system = 3
+            info.external_attr = (stat.S_IFREG | 0o644) << 16
+        z.getinfo(name).external_attr = mode << 16
+    with pytest.raises(BundleError, match="unsafe|folder"):
+        bundle.load(path)
+
+
 def test_zip_oversized_member(tmp_path):
     files = make_files()
     files["shedwatch-esp32.bin"] = b"\x00" * (0x180000 + 5)
