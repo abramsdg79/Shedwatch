@@ -57,6 +57,8 @@ pub struct AppState {
     pub restart: tokio::sync::mpsc::UnboundedSender<()>,
     /// Today's weather forecast (refreshed by its own task).
     pub forecast: std::sync::Arc<ForecastService>,
+    /// The ESP32 devices and their firmware.
+    pub devices: std::sync::Arc<crate::device::manager::DeviceManager>,
 }
 
 /// Every `/api` route is in exactly one group: `read` (behind the viewing
@@ -896,6 +898,10 @@ mod tests {
             hash_permits: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
             restart: restart_tx,
             forecast,
+            devices: crate::device::manager::DeviceManager::new(
+                store.clone(),
+                crate::device::files::FirmwareFiles::new(dir.path().join("firmware")),
+            ),
         };
         let app = router(state.clone());
         Fx { app, state, store, writer, restart_rx, _dir: dir }

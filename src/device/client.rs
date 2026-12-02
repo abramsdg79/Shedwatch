@@ -80,6 +80,10 @@ pub enum DeviceError {
     /// unparseable reply. Nothing in it is trusted.
     #[error("the device sent an unusable reply")]
     BadResponse,
+    /// Not sent: the device manager is sending this device something else. The
+    /// client itself never returns it.
+    #[error("the device is busy with an update")]
+    Busy,
 }
 
 impl DeviceError {
