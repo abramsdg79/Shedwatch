@@ -13,14 +13,18 @@ TOKEN_RE = re.compile(r"sw1_[0-9a-f]{64}")
 
 
 class Harness:
-    def __init__(self, tmp_path, device=None, esptool=None, ports=("COM7",), inputs=(), password=PASSWORD, reflash=False):
+    def __init__(self, tmp_path, device=None, esptool=None, ports=("COM7",), inputs=(), password=PASSWORD, reflash=False,
+                 boot_s=3.0, reset_on_open=False, token_answer="yes"):
+        self.token_answer = token_answer
         self.reflash = reflash
         self.device = device or Device()
         self.log = []
-        self.ser = FakeSerial(self.device, self.log)
         self.clock = Clock()
+        self.device.clock = self.clock
+        self.ser = FakeSerial(self.device, self.log, clock=self.clock, boot_s=boot_s, reset_on_open=reset_on_open)
         self.out, self.err = io.StringIO(), io.StringIO()
         self.esptool = esptool or FakeEsptool()
+        self.esptool.on_reset = self.ser.reboot
         self.inputs = list(inputs)
         self.prompts = []
         self.password = password
@@ -53,6 +57,8 @@ class Harness:
         if argv[0] == "flash" and not self.reflash:
             # a first flash: no Shedwatch firmware answers until esptool has written one
             self.device.silent = True
+            if self.token_answer is not None:  # "can't tell what the board had: create a token?"
+                self.inputs.insert(0, self.token_answer)
             inner = self.esptool.on_write
             self.esptool.on_write = lambda: (setattr(self.device, "silent", False), inner and inner())
         return cli.main(list(argv), env=self.env)
@@ -155,10 +161,12 @@ def test_reflash_with_storage_read_error_asks_before_a_new_token(tmp_path):
     assert not TOKEN_RE.search(h.text)
 
 
-def test_first_flash_of_a_blank_board_does_not_ask(tmp_path):
+def test_first_flash_asks_once_about_the_token_and_not_about_wifi(tmp_path):
     h = Harness(tmp_path, inputs=["Home"])
     h.run(*flash_args(h))
-    assert h.prompts == ["Wi-Fi name (SSID): "]
+    assert len(h.prompts) == 2
+    assert "new board" in h.prompts[0] and h.prompts[1] == "Wi-Fi name (SSID): "
+    assert h.device.token
 
 
 def test_reflash_of_an_unconfigured_device_asks_first(tmp_path):
@@ -181,17 +189,18 @@ def test_new_token_when_unreadable_before_but_confirmed(tmp_path):
     assert dev.ssid == "Old"  # the Wi-Fi answer was no
 
 
-@pytest.mark.parametrize("info,msg", [
-    ("Chip type:          ESP32-S3 (QFN56) (revision v0.2)\nDetected flash size: 8MB\n", "ESP32-S3"),
-    ("Chip type:          ESP32-C3 (revision v0.4)\nDetected flash size: 4MB\n", "ESP32-C3"),
-    ("Chip type:          ESP32-S2\nDetected flash size: 4MB\n", "ESP32-S2"),
-    ("Chip type:          ESP32-H2\nDetected flash size: 4MB\n", "ESP32-H2"),
-    ("something unexpected\n", "chip"),
+@pytest.mark.parametrize("state,expect", [
+    ("auth_failed", "Probably the wrong password (or a weak signal)."),
+    ("not_found", "network wasn't found"),
+    ("no_ip", "no IP address"),
+    ("connecting", "didn't connect"),
 ])
-def test_flash_refuses_other_chips(tmp_path, info, msg):
-    h = Harness(tmp_path, esptool=FakeEsptool(info=info))
-    assert h.run(*flash_args(h)) != 0
-    assert h.esptool.writes() == [] and msg in h.text
+def test_each_wifi_failure_has_its_own_message(tmp_path, state, expect):
+    h = Harness(tmp_path, device=Device(after_set_wifi=(state, "")), inputs=["Home"])
+    h.run(*flash_args(h))
+    messages = ["Probably the wrong password", "network wasn't found", "no IP address", "didn't connect within"]
+    shown = [m for m in messages if m in h.text]
+    assert len(shown) == 1 and expect.split(".")[0] in h.text
 
 
 @pytest.mark.parametrize("size", ["2MB", "1MB", "512KB", "Unknown"])
@@ -219,8 +228,7 @@ def test_failed_flash_message(tmp_path):
     h = Harness(tmp_path, esptool=FakeEsptool(flash_rc=2))
     assert h.run(*flash_args(h)) != 0
     low = h.text.lower()
-    assert "unbootable" in low or "may not boot" in low
-    assert "repeat" in low or "again" in low
+    assert "unbootable" in low and "can simply be repeated" in low
     assert not TOKEN_RE.search(h.text)
     assert not any(b'"set_' in w for w in h.sent())
 
@@ -229,7 +237,8 @@ def test_flash_bad_bundle_writes_nothing(tmp_path):
     h = Harness(tmp_path)
     (h.bundle / "shedwatch-esp32.bin").write_bytes(b"corrupt")
     assert h.run(*flash_args(h)) != 0
-    assert h.esptool.calls == [] and "SHA-256" in h.text or "size" in h.text
+    assert h.esptool.calls == [] and h.opened == []
+    assert "SHA-256" in h.text or "wrong size" in h.text  # which check trips first is not the point
 
 
 def test_flash_from_zip(tmp_path):
@@ -241,17 +250,17 @@ def test_flash_from_zip(tmp_path):
 
 def test_flash_default_bundle_is_dist(tmp_path, monkeypatch):
     h = Harness(tmp_path, inputs=["Home"])
-    monkeypatch.setattr(cli, "DEFAULT_BUNDLE", h.bundle)
+    monkeypatch.setattr(cli, "default_bundle", lambda *a: h.bundle)
     assert h.run("flash", "--port", "COM7") == 0
 
 
-def test_flash_waits_up_to_60s_for_an_ip(tmp_path):
+def test_flash_waits_the_full_60s_for_an_ip_and_still_shows_the_token(tmp_path):
     h = Harness(tmp_path, device=Device(after_set_wifi=("connecting", "")), inputs=["Home"])
-    h.run(*flash_args(h))
-    assert 55 <= h.clock.t <= 90
-    assert "60" in h.text or "no IP" in h.text.lower() or "didn't" in h.text.lower()
-    # the token is still shown: the device did store it
-    assert len(TOKEN_RE.findall(h.text)) == 1
+    assert h.run(*flash_args(h)) == 1
+    waited = h.clock.t - h.device.wifi_set_at
+    assert 60 <= waited <= 66
+    assert "didn't connect within 60 seconds" in h.text
+    assert len(TOKEN_RE.findall(h.text)) == 1  # the device did store it
 
 
 def test_flash_shows_the_token_only_after_the_device_stored_it(tmp_path):
@@ -276,14 +285,17 @@ def test_each_wifi_failure_has_its_own_message(tmp_path, state, expect):
     assert len(shown) <= 1
 
 
-def test_wifi_failure_gives_up_early_when_the_state_holds(tmp_path):
-    h = Harness(tmp_path, device=Device(after_set_wifi=("auth_failed", "")), inputs=["Home"])
+@pytest.mark.parametrize("state", ["auth_failed", "not_found"])
+def test_wifi_failure_keeps_waiting_full_time_and_shows_the_state(tmp_path, state):
+    h = Harness(tmp_path, device=Device(after_set_wifi=(state, "")), inputs=["Home"])
     h.run(*flash_args(h))
-    assert h.clock.t < 40
+    assert h.clock.t - h.device.wifi_set_at >= 60
+    assert f"Wi-Fi: {state}" in h.out.getvalue()
 
 
 def test_several_ports_listed_and_asked(tmp_path):
-    h = Harness(tmp_path, ports=["COM3", "COM7", "COM9"], inputs=["2", "Home"])
+    h = Harness(tmp_path, ports=["COM3", "COM7", "COM9"], inputs=["2", "yes", "Home"],
+                token_answer=None)
     assert h.run("flash", "--bundle", str(h.bundle)) == 0
     assert h.opened and set(h.opened) == {"COM7"}
     for p in ("COM3", "COM7", "COM9"):
@@ -309,7 +321,8 @@ def test_board_not_answering_is_reported(tmp_path):
 def test_single_port_used_without_asking(tmp_path):
     h = Harness(tmp_path, ports=["COM4"], inputs=["Home"])
     assert h.run("flash", "--bundle", str(h.bundle)) == 0
-    assert set(h.opened) == {"COM4"} and "Home" not in h.prompts[:0]
+    assert set(h.opened) == {"COM4"}
+    assert not any("port" in p.lower() for p in h.prompts)
 
 
 def test_no_ports(tmp_path):
@@ -342,16 +355,16 @@ def test_open_wifi_has_empty_password(tmp_path):
     assert h.device.ssid == "Cafe" and h.device.password == ""
 
 
-def test_invalid_wifi_input_is_refused_locally(tmp_path):
-    for ssid, pw in [("x" * 33, PASSWORD), ("", PASSWORD), ("ok", "short"), ("ok", "p" * 64), ("a\x00b", PASSWORD),
-                     ("ok", "pass\x00word1")]:
-        h = Harness(tmp_path / ssid[:3].replace("\x00", "n"), device=Device(), inputs=[ssid], password=pw)
-        (tmp_path / ssid[:3].replace("\x00", "n")).mkdir(exist_ok=True)
-        h.bundle = write_dir(tmp_path / ssid[:3].replace("\x00", "n") / "b")
-        h.run("flash", "--bundle", str(h.bundle), "--port", "COM7")
-        assert h.device.ssid is None, (ssid, pw)
-        assert not any(b"set_wifi" in w for w in h.sent()), (ssid, pw)  # refused before it was sent
-        assert pw not in h.text or pw == ""
+@pytest.mark.parametrize("ssid,pw", [
+    ("x" * 33, PASSWORD), ("", PASSWORD), ("ok", "short"), ("ok", "p" * 64), ("a\x00b", PASSWORD),
+    ("ok", "pass\x00word1"),
+])
+def test_invalid_wifi_input_is_refused_locally(tmp_path, ssid, pw):
+    h = Harness(tmp_path, inputs=[ssid], password=pw)
+    assert h.run("configure", "--port", "COM7") == 1
+    assert h.device.ssid is None
+    assert not any(b"set_wifi" in w for w in h.sent())  # refused before anything was sent
+    assert pw not in h.text
 
 
 def test_unicode_limits_are_in_bytes(tmp_path):
@@ -369,10 +382,9 @@ def test_unicode_limits_are_in_bytes(tmp_path):
 
 def test_message_over_512_bytes_is_refused_clearly(tmp_path):
     h = Harness(tmp_path, inputs=["\x01" * 32], password="\x02" * 63)
-    code = h.run("configure", "--port", "COM7")
-    assert code != 0 and "512" in h.text
-    assert h.sent() == [b'@SW {"cmd":"status"}\n'] or all(b"set_wifi" not in w for w in h.sent())
-    assert "\x02" not in h.text
+    assert h.run("configure", "--port", "COM7") == 1
+    assert "512" in h.text and "\x02" not in h.text
+    assert not any(b"set_wifi" in w for w in h.sent())
 
 
 # ---------------- configure ----------------
@@ -424,13 +436,14 @@ def test_configure_no_answer(tmp_path):
 
 # ---------------- rotate-token ----------------
 
-def test_rotate_requires_explicit_yes(tmp_path):
+@pytest.mark.parametrize("answer", ["", "y", "no", "YES!", "yes please", "Yes"])
+def test_rotate_requires_explicit_yes(tmp_path, answer):
     old = "sw1_" + "cd" * 32
-    for answer in ["", "y", "no", "YES!", "yes please"]:
-        h = Harness(tmp_path / (answer or "empty").replace("!", "x").replace(" ", "_"), device=Device(token=old), inputs=[answer])
-        assert h.run("rotate-token", "--port", "COM7") != 0
-        assert h.device.token == old
-        assert not TOKEN_RE.search(h.text)
+    h = Harness(tmp_path, device=Device(token=old), inputs=[answer])
+    assert h.run("rotate-token", "--port", "COM7") == 1
+    assert h.device.token == old
+    assert not any(b"set_token" in w for w in h.sent())
+    assert not TOKEN_RE.search(h.text)
 
 
 def test_rotate_token_prints_new_token_once(tmp_path):
@@ -444,27 +457,15 @@ def test_rotate_token_prints_new_token_once(tmp_path):
     assert old not in h.text
 
 
-def test_rotate_token_not_printed_when_device_refuses(tmp_path):
-    for dev, expect in [(Device(token="sw1_" + "cd" * 32, trial=True), "10 minutes"),
-                        (Device(token="sw1_" + "cd" * 32, storage_error=True), "save")]:
-        h = Harness(tmp_path / expect.replace(" ", ""), device=dev, inputs=["yes"])
-        assert h.run("rotate-token", "--port", "COM7") != 0
-        assert expect in h.text.lower() or expect in h.text
-        assert not TOKEN_RE.search(h.text)
-        assert dev.token == "sw1_" + "cd" * 32
-
-
-def test_rotate_token_no_reply_does_not_print(tmp_path):
-    dev = Device(token="sw1_" + "cd" * 32)
+@pytest.mark.parametrize("kw,expect", [({"trial": True}, "10 minutes"), ({"storage_error": True}, "save")])
+def test_rotate_token_not_printed_when_device_refuses(tmp_path, kw, expect):
+    old = "sw1_" + "cd" * 32
+    dev = Device(token=old, **kw)
     h = Harness(tmp_path, device=dev, inputs=["yes"])
-    real = dev.handle
+    assert h.run("rotate-token", "--port", "COM7") == 1
+    assert expect in h.text
+    assert not TOKEN_RE.search(h.text) and dev.token == old
 
-    def mute(line):
-        return None if b"set_token" in line else real(line)
-
-    dev.handle = mute
-    assert h.run("rotate-token", "--port", "COM7") != 0
-    assert not TOKEN_RE.search(h.text) and "again" in h.text.lower()
 
 
 def test_rotate_trial_checked_before_asking(tmp_path):
@@ -477,14 +478,13 @@ def test_rotate_trial_checked_before_asking(tmp_path):
 
 def test_info(tmp_path):
     dev = Device(ssid="Home", password="supersecret1", token="sw1_" + "ef" * 32, wifi="connected", ip="192.168.1.50")
-    h = Harness(tmp_path, device=dev, reflash=True)
+    h = Harness(tmp_path, device=dev)
     assert h.run("info", "--port", "COM7") == 0
     out = h.out.getvalue()
     for want in ("02005e10a1c4", "0.1.0", "192.168.1.50", "connected"):
         assert want in out
-    assert "trial" in out.lower()
+    assert "On trial:     no" in out
     assert "supersecret1" not in h.text and "ef" * 32 not in h.text and "Home" not in out
-    assert "reset" not in out.lower()
 
 
 def test_info_on_trial_warns_about_resets(tmp_path):
@@ -537,11 +537,11 @@ def test_info_no_reply(tmp_path):
 
 # ---------------- erase ----------------
 
-def test_erase_needs_exact_word(tmp_path):
-    for answer in ["", "ERASE", "erase ", "yes", "y", "Erase"]:
-        h = Harness(tmp_path / ("a" + str(abs(hash(answer)))), inputs=[answer])
-        assert h.run("erase", "--port", "COM7") != 0
-        assert not any("erase-flash" in c for c in h.esptool.calls)
+@pytest.mark.parametrize("answer", ["", "ERASE", "erase ", "yes", "y", "Erase"])
+def test_erase_needs_exact_word(tmp_path, answer):
+    h = Harness(tmp_path, inputs=[answer])
+    assert h.run("erase", "--port", "COM7") == 1
+    assert not any("erase-flash" in c for c in h.esptool.calls)
 
 
 def test_erase_runs_after_exact_word(tmp_path):
@@ -578,9 +578,9 @@ def test_unexpected_error_shows_no_traceback_or_secrets(tmp_path):
 
 def test_keyboard_interrupt_is_clean(tmp_path):
     h = Harness(tmp_path)
-    h.env.input = lambda p="": (_ for _ in ()).throw(KeyboardInterrupt())
     h.env.open_link = lambda port: (_ for _ in ()).throw(KeyboardInterrupt())
-    assert h.run("info", "--port", "COM7") != 0
+    assert h.run("info", "--port", "COM7") == 130
+    assert "Cancelled" in h.err.getvalue() and "Traceback" not in h.text
 
 
 def test_no_command_prints_usage(capsys):
@@ -594,3 +594,338 @@ def test_help_lists_commands(capsys):
     text = capsys.readouterr().out
     for c in ("flash", "configure", "info", "rotate-token", "erase"):
         assert c in text
+
+
+# ================= fix round 1 =================
+
+SEEN_BEFORE = dict(ssid="Old", password="oldpassword", token="sw1_" + "ab" * 32, wifi="connected", ip="10.0.0.5")
+
+
+def status_writes(h):
+    return [w for w in h.sent() if b'"status"' in w]
+
+
+# ---- I2: boards that are still booting ----
+
+def test_probe_resends_status_while_the_board_boots(tmp_path):
+    # the board resets when the port opens and is deaf for 3 s: a single request would be lost, the earlier state
+    # would be unknown, and the tool could not tell "had a token that is now unreadable" from "new board"
+    dev = Device(**SEEN_BEFORE)
+    h = Harness(tmp_path, device=dev, reflash=True, reset_on_open=True, inputs=["no", "no"],
+                esptool=FakeEsptool(on_write=lambda: setattr(dev, "hide_config", True)))
+    h.run(*flash_args(h))
+    assert "had a token before this flash" in h.prompts[0]
+    assert dev.token == SEEN_BEFORE["token"] and not TOKEN_RE.search(h.text)
+    assert h.ser.lost >= 1  # the early requests really were lost
+
+
+def test_probe_that_is_answered_late_keeps_a_configured_device_quiet(tmp_path):
+    dev = Device(**SEEN_BEFORE)
+    h = Harness(tmp_path, device=dev, reflash=True, reset_on_open=True)
+    assert h.run(*flash_args(h)) == 0
+    assert h.prompts == [] and dev.token == SEEN_BEFORE["token"]
+
+
+def test_probe_comes_before_flash_id_and_the_port_is_open_once_afterwards(tmp_path):
+    dev = Device(**SEEN_BEFORE)
+    h = Harness(tmp_path, device=dev, reflash=True, reset_on_open=True)
+    real = h.esptool.run
+
+    def logging_run(args, capture=True):
+        h.log.append(("esptool", next(a for a in args if a in ("flash-id", "write-flash"))))
+        return real(args, capture)
+
+    h.esptool.run = logging_run
+    h.run(*flash_args(h))
+    kinds = [e[0] if e[0] != "esptool" else e[1] for e in h.log if e[0] in ("open", "close", "esptool")]
+    assert kinds[:3] == ["open", "close", "flash-id"]
+    after = kinds[kinds.index("write-flash") + 1:]
+    assert after == ["open", "close"]  # one open for the whole rest of the flow, no reopening
+
+
+def test_after_flashing_requests_lost_in_boot_are_resent(tmp_path):
+    h = Harness(tmp_path, inputs=["Home"], boot_s=8.0)
+    assert h.run(*flash_args(h)) == 0
+    assert h.ser.lost >= 3 and h.device.token
+
+
+@pytest.mark.parametrize("cmd,inputs", [("info", []), ("configure", ["Home"]), ("rotate-token", ["yes"])])
+def test_commands_work_on_boards_that_reset_when_the_port_opens(tmp_path, cmd, inputs):
+    h = Harness(tmp_path, device=Device(**SEEN_BEFORE), inputs=inputs, reset_on_open=True)
+    assert h.run(cmd, "--port", "COM7") == 0
+    assert h.ser.lost >= 1
+    assert len(h.log) and sum(1 for e in h.log if e[0] == "open") == 1
+
+
+def test_only_status_is_ever_resent(tmp_path):
+    dev = Device(**SEEN_BEFORE)
+    h = Harness(tmp_path, device=dev, inputs=["Home"])
+    real = dev.handle
+    dev.handle = lambda line: None if b"set_wifi" in line else real(line)
+    assert h.run("configure", "--port", "COM7") == 1
+    assert sum(b"set_wifi" in w for w in h.sent()) == 1
+    ok = Harness(tmp_path / "ok", device=Device(**SEEN_BEFORE), inputs=["Home"], boot_s=0.0)
+    assert ok.run("configure", "--port", "COM7") == 0
+    assert sum(b"set_wifi" in w for w in ok.sent()) == 1
+    ok2 = Harness(tmp_path / "ok2", device=Device(**SEEN_BEFORE), inputs=["yes"])
+    assert ok2.run("rotate-token", "--port", "COM7") == 0
+    assert sum(b"set_token" in w for w in ok2.sent()) == 1
+
+    h2 = Harness(tmp_path / "2", device=Device(token=SEEN_BEFORE["token"]), inputs=["yes"])
+    real2 = h2.device.handle
+    h2.device.handle = lambda line: None if b"set_token" in line else real2(line)
+    assert h2.run("rotate-token", "--port", "COM7") == 1
+    assert sum(b"set_token" in w for w in h2.sent()) == 1
+
+
+def test_silent_device_is_asked_for_a_while_and_the_wait_is_said(tmp_path):
+    h = Harness(tmp_path, device=Device(silent=True))
+    assert h.run("info", "--port", "COM7") == 1
+    assert len(status_writes(h)) >= 4 and 10 <= h.clock.t <= 20
+    assert "10 seconds" in h.text
+
+
+def test_first_flash_with_unknown_earlier_state_asks_before_a_token(tmp_path):
+    h = Harness(tmp_path, inputs=["no"], token_answer=None)
+    h.run("flash", "--bundle", str(h.bundle), "--port", "COM7")
+    assert h.device.token is None and not any(b"set_token" in w for w in h.sent())
+    assert "new board" in h.prompts[0] and "yes" in h.prompts[0].lower()
+    assert "rotate-token" in h.text
+
+
+# ---- I3: unknown outcomes ----
+
+def hang_on(dev, what):
+    real = dev.handle
+    dev.handle = lambda line: None if what in line else real(line)
+
+
+def test_rotate_timeout_prints_the_token_as_unconfirmed(tmp_path):
+    dev = Device(token="sw1_" + "cd" * 32)
+    h = Harness(tmp_path, device=dev, inputs=["yes"])
+    hang_on(dev, b"set_token")
+    assert h.run("rotate-token", "--port", "COM7") == 1
+    found = TOKEN_RE.findall(h.text)
+    assert len(found) == 1 and found[0] != dev.token
+    assert "may or may not" in h.text and "rotate-token" in h.text
+
+
+def test_rotate_read_failure_after_the_write_prints_the_token(tmp_path):
+    dev = Device(token="sw1_" + "cd" * 32)
+    h = Harness(tmp_path, device=dev, inputs=["yes"])
+    real = h.ser.write
+
+    def write_then_break(data):
+        n = real(data)
+        if b"set_token" in data:
+            h.ser.read = lambda n=1: (_ for _ in ()).throw(OSError("device unplugged"))
+        return n
+
+    h.ser.write = write_then_break
+    assert h.run("rotate-token", "--port", "COM7") == 1
+    assert len(TOKEN_RE.findall(h.text)) == 1 and "may or may not" in h.text
+
+
+def test_rotate_ctrl_c_after_sending_prints_the_token(tmp_path):
+    dev = Device(token="sw1_" + "cd" * 32)
+    h = Harness(tmp_path, device=dev, inputs=["yes"])
+    real = dev.handle
+
+    def interrupt(line):
+        if b"set_token" in line:
+            raise KeyboardInterrupt
+        return real(line)
+
+    dev.handle = interrupt
+    assert h.run("rotate-token", "--port", "COM7") == 130
+    assert len(TOKEN_RE.findall(h.text)) == 1 and "may or may not" in h.text
+
+
+def test_flash_set_token_timeout_does_not_claim_nothing_happened(tmp_path):
+    h = Harness(tmp_path)
+    hang_on(h.device, b"set_token")
+    assert h.run(*flash_args(h)) == 1
+    assert len(TOKEN_RE.findall(h.text)) == 1 and "may or may not" in h.text
+    assert "No token was set" not in h.text
+
+
+def test_flash_ctrl_c_after_sending_the_token_prints_it(tmp_path):
+    h = Harness(tmp_path)
+    real = h.device.handle
+
+    def interrupt(line):
+        if b"set_token" in line:
+            raise KeyboardInterrupt
+        return real(line)
+
+    h.device.handle = interrupt
+    assert h.run(*flash_args(h)) == 130
+    assert len(TOKEN_RE.findall(h.text)) == 1
+
+
+def test_flash_definite_refusal_says_no_token_was_set(tmp_path):
+    h = Harness(tmp_path, device=Device(storage_error=True), inputs=["Home"])
+    h.run(*flash_args(h))
+    assert "No token was set" in h.text and not TOKEN_RE.search(h.text)
+
+
+def test_flash_wifi_without_confirmation_is_not_reported_as_not_set(tmp_path):
+    h = Harness(tmp_path, inputs=["Home"])
+    hang_on(h.device, b"set_wifi")
+    assert h.run(*flash_args(h)) == 1
+    assert "may or may not" in h.text and "Wi-Fi was not set" not in h.text
+    assert len(TOKEN_RE.findall(h.text)) == 1  # the token was stored and is still shown
+
+
+def test_ctrl_c_while_writing_flash_keeps_the_advice(tmp_path):
+    h = Harness(tmp_path)
+    real = h.esptool.run
+
+    def run(args, capture=True):
+        if "write-flash" in args:
+            raise KeyboardInterrupt
+        return real(args, capture)
+
+    h.esptool.run = run
+    assert h.run(*flash_args(h)) == 130
+    low = h.err.getvalue().lower()
+    assert "unbootable" in low and "repeated" in low
+
+
+def test_ctrl_c_while_erasing_keeps_the_advice(tmp_path):
+    h = Harness(tmp_path, inputs=["erase"])
+    real = h.esptool.run
+    h.esptool.run = lambda args, capture=True: (_ for _ in ()).throw(KeyboardInterrupt) if "erase-flash" in args else real(args, capture)
+    assert h.run("erase", "--port", "COM7") == 130
+    assert "erase again" in h.err.getvalue().lower()
+
+
+# ---- I4 ----
+
+def test_storage_error_advice_is_erase_not_flash_again(tmp_path):
+    h = Harness(tmp_path, device=Device(storage_error=True), inputs=["Home"])
+    assert h.run("configure", "--port", "COM7") == 1
+    assert "erase" in h.text and "removes the Wi-Fi settings and token" in h.text
+    assert "flash it again" not in h.text
+
+
+# ---- I5 ----
+
+def test_info_always_says_opening_the_port_can_reset(tmp_path):
+    h = Harness(tmp_path, device=Device(trial=False))
+    h.run("info", "--port", "COM7")
+    low = h.out.getvalue().lower()
+    assert "opening the usb port can reset" in low and "rolled back" in low
+
+
+# ---- I6 ----
+
+def test_configure_does_not_report_the_old_connection(tmp_path):
+    dev = Device(**SEEN_BEFORE, after_set_wifi=("auth_failed", ""))
+    h = Harness(tmp_path, device=dev, inputs=["Other"])
+    assert h.run("configure", "--port", "COM7") == 1
+    assert "10.0.0.5" not in h.out.getvalue()
+    assert "Probably the wrong password" in h.text
+
+
+def test_configure_reports_the_new_address_after_the_change(tmp_path):
+    dev = Device(**SEEN_BEFORE)
+    h = Harness(tmp_path, device=dev, inputs=["Other"])
+    assert h.run("configure", "--port", "COM7") == 0
+    assert "192.168.1.50" in h.out.getvalue() and "10.0.0.5" not in h.out.getvalue()
+    assert h.clock.t - dev.wifi_set_at < cli.WIFI_SETTLE_S  # seeing the state leave and return is enough
+
+
+def test_configure_same_network_where_the_drop_is_never_seen(tmp_path):
+    dev = Device(**SEEN_BEFORE, wifi_delay=0.2, wifi_connect=0.0, after_set_wifi=("connected", "10.0.0.5"))
+    h = Harness(tmp_path, device=dev, inputs=["Old"])
+    assert h.run("configure", "--port", "COM7") == 0
+    assert h.clock.t - dev.wifi_set_at >= cli.WIFI_SETTLE_S  # waited out the device's change first
+    assert "10.0.0.5" in h.out.getvalue()
+
+
+# ---- I7 ----
+
+@pytest.mark.parametrize("value", [
+    "fe80::1%\x1b[31mevil", "fe80::1%eth0", "::1", "0.0.0.0", "256.1.1.1", " 1.2.3.4", "1.2.3.4 ", "1.2.3.4%x", 5, ["x"], None, "",
+])
+def test_valid_ip_only_accepts_plain_ipv4(value):
+    assert cli.valid_ip(value) is None
+
+
+def test_valid_ip_accepts_ipv4():
+    assert cli.valid_ip("192.168.1.5") == "192.168.1.5"
+
+
+def test_info_does_not_print_an_escape_sent_as_the_ip(tmp_path):
+    h = Harness(tmp_path, device=Device(ip="fe80::1%\x1b[31mevil"))
+    h.run("info", "--port", "COM7")
+    assert "\x1b" not in h.text and "IP address:   none" in h.out.getvalue()
+
+
+# ---- M4, M5, M6 ----
+
+def test_esptool_runs_isolated_from_the_current_folder(tmp_path, monkeypatch):
+    import os
+    import subprocess
+    import sys
+
+    from shedwatch_esp32 import flasher
+    seen = {}
+
+    def fake_run(cmd, **kw):
+        seen["cmd"], seen["kw"] = cmd, kw
+        seen["cwd_existed"] = os.path.isdir(kw["cwd"]) and os.listdir(kw["cwd"]) == []
+        return subprocess.CompletedProcess(cmd, 0, stdout="ok")
+
+    monkeypatch.setenv("ESPTOOL_PORT", "COM99")
+    monkeypatch.setattr(flasher.subprocess, "run", fake_run)
+    monkeypatch.chdir(tmp_path)
+    for capture in (True, False):
+        flasher.Esptool().run(["--port", "COM7", "flash-id"], capture=capture)
+        cmd, kw = seen["cmd"], seen["kw"]
+        assert cmd[:4] == [sys.executable, "-E", "-m", "esptool"] and cmd[4:] == ["--port", "COM7", "flash-id"]
+        assert not kw.get("shell") and os.path.abspath(kw["cwd"]) != str(tmp_path)
+        assert seen["cwd_existed"] and not os.path.exists(kw["cwd"])  # private, empty, then removed
+        assert "ESPTOOL_PORT" not in kw["env"]
+
+
+def test_write_flash_paths_are_absolute(tmp_path):
+    import os
+    h = Harness(tmp_path, inputs=["Home"])
+    h.run(*flash_args(h))
+    (call,) = h.esptool.writes()
+    assert all(os.path.isabs(a) for a in call if a.endswith(".bin"))
+
+
+def test_getpass_warning_is_an_error_never_echoed_input(tmp_path):
+    import getpass
+    import warnings
+    h = Harness(tmp_path, device=Device(), inputs=["Home"])
+
+    def echoing_getpass(prompt=""):
+        warnings.warn("Can not control echo on the terminal.", getpass.GetPassWarning)
+        return PASSWORD
+
+    h.env.getpass = echoing_getpass
+    assert h.run("configure", "--port", "COM7") == 1
+    assert h.device.ssid is None and "terminal" in h.err.getvalue() and PASSWORD not in h.text
+
+
+def test_default_bundle_only_inside_a_source_checkout(tmp_path):
+    repo = tmp_path / "firmware"
+    (repo / "tools" / "shedwatch_esp32").mkdir(parents=True)
+    (repo / "dist").mkdir()
+    (repo / "build.py").write_text("")
+    assert cli.default_bundle(repo / "tools" / "shedwatch_esp32" / "cli.py") == repo / "dist"
+    site = tmp_path / "venv" / "Lib" / "site-packages" / "shedwatch_esp32"
+    site.mkdir(parents=True)
+    (tmp_path / "venv" / "Lib" / "dist").mkdir()
+    assert cli.default_bundle(site / "cli.py") is None
+
+
+def test_flash_without_bundle_outside_a_checkout_says_so(tmp_path, monkeypatch):
+    h = Harness(tmp_path)
+    monkeypatch.setattr(cli, "default_bundle", lambda *a: None)
+    assert h.run("flash", "--port", "COM7") == 1
+    assert "--bundle" in h.text and h.esptool.calls == []

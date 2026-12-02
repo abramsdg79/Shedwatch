@@ -5,9 +5,11 @@ for this tool), never bundled or copied, and it is only ever run through its
 command line, with an argument list and no shell."""
 
 import importlib.util
+import os
 import re
 import subprocess
 import sys
+import tempfile
 
 MIN_FLASH = 4 * 1024 * 1024
 _CHIP = re.compile(r"Chip type:\s*(ESP\S+)")
@@ -21,16 +23,22 @@ class Esptool:
         return importlib.util.find_spec("esptool") is not None
 
     def run(self, args, capture=True):
-        """(exit code, output). Without capture the output goes straight to the terminal."""
-        cmd = [sys.executable, "-m", "esptool", *map(str, args)]
-        if capture:
-            p = subprocess.run(
-                cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                text=True, encoding="utf-8", errors="replace",
-            )
-            return p.returncode, p.stdout
-        p = subprocess.run(cmd, stdin=subprocess.DEVNULL)
-        return p.returncode, ""
+        """(exit code, output). Without capture the output goes straight to the terminal.
+
+        esptool reads configuration files and imports modules from its working
+        folder, so it runs from a private empty folder, with Python's environment
+        variables ignored (-E) and ESPTOOL_* variables removed. Callers pass absolute paths."""
+        env = {k: v for k, v in os.environ.items() if not k.upper().startswith("ESPTOOL_")}
+        cmd = [sys.executable, "-E", "-m", "esptool", *map(str, args)]
+        with tempfile.TemporaryDirectory(prefix="shedwatch-esptool-") as cwd:
+            if capture:
+                p = subprocess.run(
+                    cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                    text=True, encoding="utf-8", errors="replace", cwd=cwd, env=env,
+                )
+                return p.returncode, p.stdout
+            p = subprocess.run(cmd, stdin=subprocess.DEVNULL, cwd=cwd, env=env)
+            return p.returncode, ""
 
 
 def parse_chip(text):

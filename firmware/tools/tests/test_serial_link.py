@@ -80,17 +80,11 @@ def test_stale_input_is_dropped_before_sending():
     assert "stale" not in link.request({"cmd": "status"}, 2)
 
 
-def test_unterminated_flood_is_bounded():
-    link, ser, _, clock = make(Device(silent=True))
-    sent = [0]
-
-    def flood(n=1):
-        sent[0] += 1
-        return b"x" * 60000 if sent[0] < 50 else b""
-
-    ser.read = flood
-    with pytest.raises(LinkTimeout):
-        link.request({"cmd": "status"}, 1)
+def test_unterminated_flood_is_dropped_and_the_next_line_still_works():
+    link, ser, _, _ = make(Device(silent=True))
+    chunks = [b"x" * 60000] * 5 + [b"tail\n", b'@SW {"ok":true,"after":1}\n']
+    ser.read = lambda n=1: chunks.pop(0) if chunks else b""
+    assert link.request({"cmd": "status"}, 1) == {"ok": True, "after": 1}
 
 
 def test_overlong_line_arriving_in_pieces_is_ignored():

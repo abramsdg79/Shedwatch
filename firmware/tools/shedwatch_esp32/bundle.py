@@ -71,8 +71,11 @@ def _read_dir(path):
             raise BundleError(f"{name} isn't a regular file (links are refused).")
         if st.st_size > limit:
             raise BundleError(f"{name} is too large (size {st.st_size}).")
-        with open(p, "rb") as f:
-            data = f.read(limit + 1)
+        try:
+            with open(p, "rb") as f:
+                data = f.read(limit + 1)
+        except OSError as e:
+            raise BundleError(f"Can't read {name}: {e.strerror or 'error'}.") from None
         if len(data) > limit:
             raise BundleError(f"{name} is too large.")
         return data
@@ -83,9 +86,9 @@ def _read_dir(path):
 def _open_zip(path):
     try:
         z = zipfile.ZipFile(path)
-    except (zipfile.BadZipFile, OSError):
-        raise BundleError(f"{path} isn't a readable ZIP file.") from None
-    infos = z.infolist()
+        infos = z.infolist()
+    except Exception:  # whatever the ZIP code raises on a damaged file
+        raise BundleError(f"{path} is damaged or unreadable as a ZIP file; download it again.") from None
     allowed = set(REQUIRED) | {MANIFEST}
     seen = set()
     if len(infos) > 16:
@@ -116,8 +119,8 @@ def _open_zip(path):
         try:
             with z.open(info) as f:
                 data = f.read(limit + 1)  # the header's size isn't trusted
-        except (zipfile.BadZipFile, OSError, NotImplementedError, RuntimeError):
-            raise BundleError(f"{name} can't be read from the ZIP.") from None
+        except Exception:  # zlib.error, EOFError, LZMAError, BadZipFile, OSError, RecursionError ...
+            raise BundleError(f"{name} is damaged or unreadable in the ZIP; download the bundle again.") from None
         if len(data) > limit:
             raise BundleError(f"{name} is too large.")
         return data
@@ -148,7 +151,7 @@ def _parse(read):
         raise BundleError(f"The manifest is unusable: {e}") from None
     try:
         manifest = json.loads(raw.decode("utf-8"))
-    except ValueError:
+    except (ValueError, RecursionError):
         raise BundleError("The manifest isn't valid JSON.") from None
     if not isinstance(manifest, dict):
         raise BundleError("The manifest isn't a JSON object.")

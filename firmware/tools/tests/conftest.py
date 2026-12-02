@@ -27,9 +27,25 @@ class Device:
         self.storage_error = False  # writes fail with "storage"
         self.hide_config = False  # a read error shows has_wifi/has_token as false
         self.after_set_wifi = ("connected", "192.168.1.50")
+        # Like wifi.c: set_wifi is answered after queueing; the Wi-Fi task changes state a moment later
+        self.clock = lambda: 0.0
+        self.wifi_delay = 1.0  # seconds until the old connection is dropped
+        self.wifi_connect = 2.0  # seconds spent connecting before the new state
+        self._pending = None
+        self.wifi_set_at = None
         self.silent = False
         self.polls = 0
         self.__dict__.update(kw)
+
+    def _advance(self):
+        if self._pending:
+            now = self.clock()
+            dropped, done = self._pending
+            if now >= done:
+                self.wifi, self.ip = self.after_set_wifi
+                self._pending = None
+            elif now >= dropped:
+                self.wifi, self.ip = "connecting", ""
 
     def handle(self, line):
         """Returns the reply dict for one received line, or None if it's ignored."""
@@ -42,6 +58,7 @@ class Device:
         cmd = msg.get("cmd")
         if cmd == "status":
             self.polls += 1
+            self._advance()
             return {
                 "ok": True,
                 "device_id": self.device_id,
@@ -61,7 +78,9 @@ class Device:
             if self.storage_error:
                 return {"ok": False, "error": "storage"}
             self.ssid, self.password = msg["ssid"], msg["password"]
-            self.wifi, self.ip = self.after_set_wifi
+            now = self.clock()
+            self.wifi_set_at = now
+            self._pending = (now + self.wifi_delay, now + self.wifi_delay + self.wifi_connect)
             return {"ok": True}
         if cmd == "set_token":
             if self.trial:
@@ -76,8 +95,13 @@ class Device:
 class FakeSerial:
     """A pyserial-like port connected to a Device, with log noise around replies."""
 
-    def __init__(self, device, log):
+    def __init__(self, device, log, clock=None, boot_s=0.0, reset_on_open=False):
         self.device = device
+        self.clock = clock
+        self.boot_s = boot_s
+        self.reset_on_open = reset_on_open
+        self.booting_until = 0.0
+        self.lost = 0  # requests that arrived while the board was booting
         self.log = log  # shared list of events
         self.rx = bytearray()
         self.is_open = False
@@ -103,9 +127,16 @@ class FakeSerial:
         self.log.append(("rts", v, self.is_open))
         self._rts = v
 
+    def reboot(self):
+        """A reset: requests sent before the firmware is up are lost."""
+        if self.clock:
+            self.booting_until = self.clock() + self.boot_s
+
     def open(self):
         self.log.append(("open", self.port, self._dtr, self._rts))
         self.is_open = True
+        if self.reset_on_open:
+            self.reboot()
 
     def close(self):
         self.is_open = False
@@ -130,6 +161,9 @@ class FakeSerial:
         self.written.append(bytes(data))
         if self.device.silent:
             return len(data)
+        if self.clock and self.clock() < self.booting_until:
+            self.lost += 1
+            return len(data)
         reply = self.device.handle(bytes(data))
         if reply is not None:
             body = json.dumps(reply, separators=(",", ":")).encode()
@@ -153,7 +187,8 @@ class Clock:
 
 
 class FakeEsptool:
-    def __init__(self, info=ESP32_OK, flash_rc=0, available=True, on_write=None, info_rc=0):
+    def __init__(self, info=ESP32_OK, flash_rc=0, available=True, on_write=None, info_rc=0, on_reset=None):
+        self.on_reset = on_reset
         self.info_rc = info_rc
         self.info = info
         self.flash_rc = flash_rc
@@ -168,6 +203,8 @@ class FakeEsptool:
     def run(self, args, capture=True):
         self.calls.append(list(args))
         sub = next((a for a in args if a in ("flash-id", "write-flash", "erase-flash")), None)
+        if self.on_reset and sub:
+            self.on_reset()  # esptool resets the board into the bootloader and back
         if sub == "flash-id":
             return self.info_rc, self.info
         if sub == "write-flash":

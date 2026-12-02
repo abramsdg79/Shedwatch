@@ -6,6 +6,7 @@ import ipaddress
 import sys
 import tempfile
 import time
+import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -13,12 +14,19 @@ import serial.tools.list_ports
 
 from . import bundle as bundle_mod
 from . import flasher, token
-from .serial_link import Link, LinkError, LinkTimeout, safe_text
+from .serial_link import Link, LinkError, LinkTimeout, encode_frame, safe_text
 
-DEFAULT_BUNDLE = Path(__file__).resolve().parents[2] / "dist"
 WIFI_WAIT_S = 60
-WIFI_GIVE_UP_S = 10  # a wrong password or missing network that persists this long
-BOOT_WAIT_S = 30
+# set_wifi is answered once the change is queued; the Wi-Fi task (main/wifi.c restart_driver) then stops the
+# driver and reports "connecting" within about a second. A "connected" seen before that is the old connection,
+# so it only counts after the state has left "connected", or after it has held (polled every second) for this long.
+WIFI_SETTLE_S = 6
+WIFI_POLL_S = 1
+# The firmware starts answering a few seconds after a reset (bootloader, NVS, console task), and some USB adapters
+# reset the board whenever the port opens. Requests sent before that are lost, so `status` (and only status,
+# which changes nothing) is sent again until this deadline: three times the boot, to be safe.
+PROBE_WAIT_S = 10
+BOOT_WAIT_S = 30  # after esptool's own reset, which can be followed by another when the port is opened
 TRIAL_MESSAGE = (
     "The device is checking a new firmware version (this can take up to 10 minutes) and refuses changes "
     "until it is done. Try again later."
@@ -28,6 +36,13 @@ WIFI_MESSAGES = {
     "not_found": "The network wasn't found. Check the name, and that it is a 2.4 GHz network in range.",
     "no_ip": "The device joined the network but got no IP address. Check that the router hands out addresses.",
 }
+FLASH_INTERRUPTED = (
+    "Interrupted while flashing. The board may now be unbootable, but the flash can simply be repeated: "
+    "run the same command again. Wi-Fi and token settings were not touched."
+)
+ERASE_INTERRUPTED = (
+    "Interrupted while erasing. The flash may be partly erased: run erase again, then flash."
+)
 FLASH_FAILED = (
     "Flashing failed (esptool exit code {code}). The board may now be unbootable, but the flash can simply be "
     "repeated: check the cable and run the same command again. Wi-Fi and token settings were not touched."
@@ -37,6 +52,10 @@ MISSING_ESPTOOL = "esptool isn't installed. Install it with: pip install \"espto
 
 class ToolError(Exception):
     pass
+
+
+class UnknownOutcome(ToolError):
+    """A request was sent but the device never confirmed it."""
 
 
 @dataclass
@@ -52,6 +71,13 @@ class Env:
     esptool: object = field(default_factory=flasher.Esptool)
 
 
+def default_bundle(module_file=__file__):
+    """firmware/dist, but only when this runs from a source checkout (firmware/build.py is there);
+    an installed package has no bundle of its own."""
+    firmware = Path(module_file).resolve().parents[2]
+    return firmware / "dist" if (firmware / "build.py").is_file() else None
+
+
 def say(env, text=""):
     print(text, file=env.stdout)
 
@@ -64,10 +90,16 @@ def ask(env, prompt):
 
 
 def secret(env, prompt):
-    try:
-        return env.getpass(prompt)
-    except EOFError:
-        raise ToolError("No answer was given (input ended).") from None
+    # getpass falls back to an echoing prompt, with only a warning, when it can't hide the typing
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", getpass.GetPassWarning)
+        try:
+            return env.getpass(prompt)
+        except getpass.GetPassWarning:
+            raise ToolError("The password can't be hidden here, so it won't be asked for. "
+                            "Run this in a normal terminal window.") from None
+        except EOFError:
+            raise ToolError("No answer was given (input ended).") from None
 
 
 # ---- helpers ----
@@ -135,26 +167,49 @@ def device_error(reply):
     if code == "on_trial":
         return TRIAL_MESSAGE
     if code == "storage":
-        return "The device couldn't save to its flash. Try again; if it keeps failing, flash it again."
+        return ("The device couldn't save to its flash. Try again. Flashing again can't fix this, because it never "
+                "touches the saved settings; if it keeps failing, run erase and then flash (erase removes the "
+                "Wi-Fi settings and token).")
     if code == "bad_request":
         return "The device rejected the request as invalid."
     return f"The device refused the request ({safe_text(code)})."
 
 
-def call(link, request, timeout=5):
+def send(link, request, timeout=5):
+    """For requests that change the device. A refusal is a ToolError. If the request may have been sent but
+    nothing confirmed it, UnknownOutcome: it can't be assumed that nothing happened."""
     try:
-        reply = link.request(request, timeout)
-    except LinkTimeout as e:
-        raise ToolError(str(e)) from None
+        encode_frame(request)  # too long or not encodable: nothing is sent
     except LinkError as e:
         raise ToolError(str(e)) from None
+    try:
+        reply = link.request(request, timeout)
+    except LinkError as e:
+        raise UnknownOutcome(f"{e} The device didn't confirm, so the change may or may not have been made. "
+                             "Check with: shedwatch-esp32 info") from None
     if reply.get("ok") is not True:
         raise ToolError(device_error(reply))
     return reply
 
 
-def get_status(link, timeout=3):
-    return call(link, {"cmd": "status"}, timeout)
+def get_status(link, wait_s=PROBE_WAIT_S, env=None):
+    """status is harmless, so it is sent again until the device answers or the deadline passes."""
+    clock = env.clock if env else time.monotonic
+    deadline = clock() + wait_s
+    while True:
+        try:
+            reply = link.request({"cmd": "status"}, 2)
+        except LinkTimeout:
+            reply = None
+        except LinkError as e:
+            raise ToolError(str(e)) from None
+        if reply is not None:
+            if reply.get("ok") is not True:
+                raise ToolError(device_error(reply))
+            return reply
+        if clock() >= deadline:
+            raise ToolError(f"The device sent no reply in {wait_s} seconds. Is the right port selected, and is the "
+                            "device flashed?")
 
 
 def flag(reply, key):
@@ -163,11 +218,14 @@ def flag(reply, key):
 
 
 def valid_ip(value):
+    """A plain IPv4 address, as text; anything else (IPv6 scope IDs, escapes, odd types) is None."""
+    if not isinstance(value, str):
+        return None
     try:
-        ip = ipaddress.ip_address(value)
+        ip = ipaddress.IPv4Address(value)
     except ValueError:
         return None
-    return str(ip) if isinstance(value, str) and not ip.is_unspecified else None
+    return None if ip.is_unspecified else str(ip)
 
 
 def open_link(env, port):
@@ -187,6 +245,23 @@ def print_token(env, tok):
     say(env, "Save the token now: it can't be shown again.")
 
 
+def print_unconfirmed_token(env, tok):
+    say(env, f"Token: {tok}")
+    say(env, "The device did not confirm this token, so it may or may not be active. Try it in Shedwatch. If it is "
+             "rejected, or you can't tell, run `shedwatch-esp32 rotate-token` again over USB: that replaces "
+             "whatever the device holds. This token can't be shown again.")
+
+
+def send_token(env, link, tok):
+    """Sets the token. Once the request may have been sent and the outcome is unknown (no reply, a read
+    failure, Ctrl+C), the token is shown as unconfirmed, because it may be the one the device now has."""
+    try:
+        send(link, {"cmd": "set_token", "token": tok}, 5)
+    except (UnknownOutcome, KeyboardInterrupt):
+        print_unconfirmed_token(env, tok)
+        raise
+
+
 def read_wifi(env):
     ssid = ask(env, "Wi-Fi name (SSID): ")
     if not ssid:
@@ -198,33 +273,37 @@ def read_wifi(env):
     return ssid, password
 
 
-def send_wifi(env, link, ssid, password):
-    call(link, {"cmd": "set_wifi", "ssid": ssid, "password": password}, 5)
-
-
 def wait_for_ip(env, link):
-    """(state, ip): ip is set when connected. Polls up to 60 s."""
+    """(state, ip), ip only when connected. Polls for up to 60 s and shows the state as it changes.
+    A "connected" from before the change doesn't count (see WIFI_SETTLE_S)."""
     start = env.clock()
-    state, since = None, start
-    while True:
-        try:
-            reply = link.request({"cmd": "status"}, 3)
-        except LinkTimeout:
-            reply = None
-        except LinkError as e:
-            raise ToolError(str(e)) from None
-        if reply and reply.get("ok") is True:
-            now = reply.get("wifi")
-            ip = valid_ip(reply.get("ip"))
-            if now == "connected" and ip:
-                return now, ip
-            if now != state:
-                state, since = now, env.clock()
-            if now in ("auth_failed", "not_found") and env.clock() - since >= WIFI_GIVE_UP_S:
-                return now, None
-        if env.clock() - start >= WIFI_WAIT_S:
-            return state, None
-        env.sleep(2)
+    state, shown, left = None, None, False
+    try:
+        while True:
+            try:
+                reply = link.request({"cmd": "status"}, 3)
+            except LinkTimeout:
+                reply = None
+            except LinkError as e:
+                raise ToolError(str(e)) from None
+            elapsed = env.clock() - start
+            if reply and reply.get("ok") is True:
+                state = reply.get("wifi")
+                ip = valid_ip(reply.get("ip"))
+                if state != shown:
+                    say(env, f"Wi-Fi: {safe_text(state)}")
+                    shown = state
+                if state == "connected" and ip:
+                    if left or elapsed >= WIFI_SETTLE_S:
+                        return state, ip
+                else:
+                    left = True
+            if elapsed >= WIFI_WAIT_S:
+                return state, None
+            env.sleep(WIFI_POLL_S)
+    except KeyboardInterrupt:
+        say(env, "Stopped waiting. The Wi-Fi settings are saved and the device keeps trying.")
+        raise
 
 
 def report_wifi(env, state, ip):
@@ -239,41 +318,49 @@ def report_wifi(env, state, ip):
 
 # ---- commands ----
 
+def probe_before(env, port):
+    """What the device holds before a flash, if it runs this firmware: its status, or None when it never
+    answered (a blank board, other firmware, or a failure). Done first, before esptool resets the board.
+    The port is closed again before esptool needs it."""
+    try:
+        with env.open_link(port) as link:
+            return get_status(link, PROBE_WAIT_S, env)
+    except (LinkError, ToolError):
+        return None
+
+
 def cmd_flash(env, args):
-    path = Path(args.bundle) if args.bundle else DEFAULT_BUNDLE
+    path = Path(args.bundle) if args.bundle else default_bundle()
+    if path is None:
+        raise ToolError("Give the firmware bundle (a folder or ZIP made by firmware/build.py) with --bundle.")
     try:
         bundle = bundle_mod.load(path)
     except bundle_mod.BundleError as e:
-        hint = "" if args.bundle else " Give the bundle with --bundle."
-        raise ToolError(f"{e}{hint}") from None
+        raise ToolError(str(e)) from None
     port = choose_port(env, args.port)
     need_esptool(env)
     say(env, f"Bundle: {safe_text(bundle.project)} {safe_text(bundle.version)} (git {safe_text(bundle.git)}), "
              f"build {safe_text(bundle.build_id[:12])}")
-    check_board(env, port)
 
-    # What the device holds now, if it runs this firmware. The port is closed before esptool uses it.
-    before = None
-    try:
-        with env.open_link(port) as link:
-            before = link.request({"cmd": "status"}, 2)
-    except LinkError:
-        before = None
-    if before is not None and before.get("ok") is not True:
-        before = None
+    before = probe_before(env, port)
+    check_board(env, port)
 
     say(env, "Writing the firmware. The Wi-Fi and token area is not touched.")
     with tempfile.TemporaryDirectory(prefix="shedwatch-flash-") as tmp:
         pairs = []
         for f in bundle.files:
-            p = Path(tmp) / f.name
+            p = Path(tmp).resolve() / f.name
             p.write_bytes(f.data)
             pairs += [hex(f.offset), str(p)]
-        code, _ = env.esptool.run(
-            ["--port", port, "--chip", "esp32", "--before", "default-reset", "--after", "hard-reset",
-             "write-flash", "--flash-mode", "dio", "--flash-freq", "40m", "--flash-size", "4MB", *pairs],
-            capture=False,
-        )
+        try:
+            code, _ = env.esptool.run(
+                ["--port", port, "--chip", "esp32", "--before", "default-reset", "--after", "hard-reset",
+                 "write-flash", "--flash-mode", "dio", "--flash-freq", "40m", "--flash-size", "4MB", *pairs],
+                capture=False,
+            )
+        except KeyboardInterrupt:
+            print(FLASH_INTERRUPTED, file=env.stderr)
+            raise
     if code != 0:
         raise ToolError(FLASH_FAILED.format(code=code))
     say(env, "Flashed. Waiting for the device to start...")
@@ -286,22 +373,22 @@ def cmd_flash(env, args):
 
 
 def wait_for_device(env, port):
+    """Opens the port once (retrying only the open) and resends status until the firmware answers."""
     deadline = env.clock() + BOOT_WAIT_S
     while True:
-        link = None
         try:
             link = open_link(env, port)
-            status = link.request({"cmd": "status"}, 2)
-            if status.get("ok") is True:
-                return link, status
-        except (LinkError, ToolError):
-            pass
-        if link is not None:
-            link.close()
-        if env.clock() >= deadline:
-            raise ToolError("The firmware was written, but the device didn't answer on the USB port. "
-                            "Check it with: shedwatch-esp32 info")
-        env.sleep(1)
+            break
+        except ToolError:
+            if env.clock() >= deadline:
+                raise
+            env.sleep(1)
+    try:
+        return link, get_status(link, max(1, deadline - env.clock()), env)
+    except ToolError:
+        link.close()
+        raise ToolError("The firmware was written, but the device didn't answer on the USB port. "
+                        "Check it with: shedwatch-esp32 info") from None
 
 
 def confirm(env, question):
@@ -315,20 +402,27 @@ def finish_flash(env, link, status, before):
     new_token = None
     say(env, f"Device ID: {safe_text(status.get('device_id'))}   Version: {safe_text(status.get('version'))}")
 
-    # Token: never replace one that exists; ask when a reflash can't see it.
+    # Token: never replace one that exists; ask whenever it isn't certain that there is none to lose.
     if flag(status, "has_token"):
         say(env, "The device's existing token was kept.")
     else:
-        go = True
-        if reflash:
-            lost = "had one before this flash and now reports none; that can be a flash read error" \
-                if had("has_token") else "reports no token (normal if it was never set up, but a flash read error looks the same)"
-            go = confirm(env, f"The device {lost}. Create a new token?")
-        if go:
+        if not reflash:
+            question = ("This tool couldn't read what the board held before the flash. If this is a new board, "
+                        "answer yes to create its token. If it may already have a token that Shedwatch uses, "
+                        "answer no (you can run rotate-token later). Create a new token?")
+        elif had("has_token"):
+            question = ("The device had a token before this flash and now reports none; that can be a flash read "
+                        "error. Create a new token?")
+        else:
+            question = ("The device reports no token (normal if it was never set up, but a flash read error looks "
+                        "the same). Create a new token?")
+        if confirm(env, question):
             candidate = token.generate()
             try:
-                call(link, {"cmd": "set_token", "token": candidate}, 5)
+                send_token(env, link, candidate)
                 new_token = candidate
+            except UnknownOutcome:
+                raise
             except ToolError as e:
                 say(env, f"No token was set: {e}")
                 problems += 1
@@ -342,20 +436,24 @@ def finish_flash(env, link, status, before):
         else:
             go = not reflash or confirm(env, "The device reports no saved Wi-Fi settings (a flash read error looks "
                                              "the same). Set them now?")
-        if go and not flag(status, "has_wifi"):
-            try:
-                ssid, password = read_wifi(env)
-                send_wifi(env, link, ssid, password)
-            except ToolError as e:
-                say(env, f"Wi-Fi was not set: {e}")
-                say(env, "Run: shedwatch-esp32 configure")
-                go = False
-                problems += 1
+            if go:
+                try:
+                    ssid, password = read_wifi(env)
+                    send(link, {"cmd": "set_wifi", "ssid": ssid, "password": password}, 5)
+                except UnknownOutcome:
+                    say(env, "The Wi-Fi settings may or may not have been set: the device didn't confirm. "
+                             "Check with: shedwatch-esp32 info, or set them again with: shedwatch-esp32 configure")
+                    go = False
+                    problems += 1
+                except ToolError as e:
+                    say(env, f"Wi-Fi was not set: {e}")
+                    say(env, "Run: shedwatch-esp32 configure")
+                    go = False
+                    problems += 1
         if go:
             say(env, f"Waiting up to {WIFI_WAIT_S} seconds for an IP address...")
             state, ip = wait_for_ip(env, link)
-            connected = report_wifi(env, state, ip)
-            problems += not connected
+            problems += not report_wifi(env, state, ip)
     finally:
         if new_token:
             print_token(env, new_token)
@@ -365,9 +463,9 @@ def finish_flash(env, link, status, before):
 def cmd_configure(env, args):
     port = choose_port(env, args.port)
     with open_link(env, port) as link:
-        require_idle(get_status(link))
+        require_idle(get_status(link, PROBE_WAIT_S, env))
         ssid, password = read_wifi(env)
-        send_wifi(env, link, ssid, password)
+        send(link, {"cmd": "set_wifi", "ssid": ssid, "password": password}, 5)
         say(env, f"Waiting up to {WIFI_WAIT_S} seconds for an IP address...")
         state, ip = wait_for_ip(env, link)
     return 0 if report_wifi(env, state, ip) else 1
@@ -376,21 +474,13 @@ def cmd_configure(env, args):
 def cmd_rotate(env, args):
     port = choose_port(env, args.port)
     with open_link(env, port) as link:
-        require_idle(get_status(link))
+        require_idle(get_status(link, PROBE_WAIT_S, env))
         answer = ask(env, "A new token replaces the old one. Shedwatch must be updated with the new token, or it "
                           "can no longer reach this device. Type yes to continue: ")
         if answer.strip() != "yes":
             raise ToolError("Cancelled; the token was not changed.")
         new = token.generate()
-        try:
-            reply = link.request({"cmd": "set_token", "token": new}, 5)
-        except LinkTimeout:
-            raise ToolError("The device didn't confirm. The token may or may not have been changed, so none is "
-                            "shown. Run rotate-token again.") from None
-        except LinkError as e:
-            raise ToolError(str(e)) from None
-        if reply.get("ok") is not True:
-            raise ToolError(device_error(reply))
+        send_token(env, link, new)
     print_token(env, new)
     say(env, "Update the device's token in Shedwatch now.")
     return 0
@@ -399,7 +489,7 @@ def cmd_rotate(env, args):
 def cmd_info(env, args):
     port = choose_port(env, args.port)
     with open_link(env, port) as link:
-        s = get_status(link)
+        s = get_status(link, PROBE_WAIT_S, env)
     ip = valid_ip(s.get("ip"))
     yes_no = lambda v: "unknown" if v is None else ("yes" if v else "no")
     say(env, f"Device ID:    {safe_text(s.get('device_id'))}")
@@ -409,10 +499,11 @@ def cmd_info(env, args):
     say(env, f"Wi-Fi saved:  {yes_no(flag(s, 'has_wifi'))}")
     say(env, f"Token saved:  {yes_no(flag(s, 'has_token'))}")
     say(env, f"On trial:     {yes_no(flag(s, 'trial'))}")
+    say(env, "Note: opening the USB port can reset some boards. If this one reset, a firmware trial that was "
+             "running has ended and the device has rolled back to its previous firmware.")
     if flag(s, "trial"):
-        say(env, "The device is checking a new firmware version (this can take up to 10 minutes). Opening the USB "
-                 "port resets some boards, which would already have ended the trial and rolled the device back to "
-                 "its previous firmware. Avoid opening the port again until the trial is over.")
+        say(env, "The device is checking a new firmware version (this can take up to 10 minutes). Avoid opening "
+                 "the port again until the trial is over.")
     return 0
 
 
@@ -424,7 +515,11 @@ def cmd_erase(env, args):
     say(env, "The device must be flashed again afterwards, and Shedwatch will need a new token for it.")
     if ask(env, "Type erase to continue: ") != "erase":
         raise ToolError("Cancelled; nothing was erased.")
-    code, _ = env.esptool.run(["--port", port, "--chip", "esp32", "erase-flash"], capture=False)
+    try:
+        code, _ = env.esptool.run(["--port", port, "--chip", "esp32", "erase-flash"], capture=False)
+    except KeyboardInterrupt:
+        print(ERASE_INTERRUPTED, file=env.stderr)
+        raise
     if code != 0:
         raise ToolError(f"Erasing failed (esptool exit code {code}). It can be repeated.")
     say(env, "The flash is erased. Run: shedwatch-esp32 flash")

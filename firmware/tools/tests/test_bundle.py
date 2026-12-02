@@ -243,7 +243,7 @@ def test_zip_member_lies_about_its_size(tmp_path, monkeypatch):
     big = {**files, "shedwatch-esp32.bin": b"\x00" * 0x180100}
     path2 = write_zip(tmp_path / "c.zip", big, make_manifest(files))
     monkeypatch.setattr(zipfile.ZipFile, "getinfo", lying)
-    with pytest.raises(BundleError, match="too large|can.t be read"):
+    with pytest.raises(BundleError, match="too large|damaged"):
         bundle.load(path2)
 
 
@@ -275,3 +275,110 @@ def test_zip_extraction_never_touches_disk(tmp_path, monkeypatch):
     monkeypatch.setattr(zipfile.ZipFile, "extract", lambda *a, **k: pytest.fail("extract used"))
     monkeypatch.setattr(zipfile.ZipFile, "extractall", lambda *a, **k: pytest.fail("extractall used"))
     assert bundle.load(write_zip(tmp_path / "b.zip")).version == "0.1.0"
+
+
+# ---- damaged downloads ----
+
+def _deflated_zip(path):
+    import random
+    rnd = random.Random(7)
+    words = [bytes(rnd.randrange(256) for _ in range(6)) for _ in range(12)]
+    files = {n: b"".join(rnd.choice(words) for _ in range(size // 6)) for n, _, size in
+             [("bootloader.bin", 0, 3000), ("partition-table.bin", 0, 3072),
+              ("ota_data_initial.bin", 0, 8192), ("shedwatch-esp32.bin", 0, 6000)]}
+    # the sizes differ from bundles.make_files, so build the manifest from these
+    manifest = make_manifest(files)
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("manifest.json", json.dumps(manifest))
+        for n, data in files.items():
+            z.writestr(n, data)
+    return path
+
+
+def test_every_damaged_byte_is_a_bundle_error_never_anything_else(tmp_path):
+    good = _deflated_zip(tmp_path / "good.zip").read_bytes()
+    assert bundle.load(tmp_path / "good.zip").version == "0.1.0"
+    with zipfile.ZipFile(tmp_path / "good.zip") as z:
+        info = z.getinfo("shedwatch-esp32.bin")
+    first = info.header_offset
+    last = first + 30 + len(info.filename) + info.compress_size  # local header and compressed data
+    assert info.compress_type == zipfile.ZIP_DEFLATED and last - first > 100
+    bad = tmp_path / "bad.zip"
+    outcomes = set()
+    for i in range(first, last):
+        data = bytearray(good)
+        data[i] ^= 0xFF
+        bad.write_bytes(bytes(data))
+        try:
+            bundle.load(bad)
+            outcomes.add("loaded")
+        except BundleError as e:
+            outcomes.add("refused")
+            assert str(e)
+    assert "refused" in outcomes
+
+
+def test_corrupt_deflate_stream_names_a_damaged_download(tmp_path):
+    good = _deflated_zip(tmp_path / "good.zip").read_bytes()
+    start = good.index(b"bootloader.bin") + len("bootloader.bin") + 10
+    seen = set()
+    bad = tmp_path / "bad.zip"
+    for i in range(start, start + 400):
+        data = bytearray(good)
+        data[i] ^= 0xA5
+        bad.write_bytes(bytes(data))
+        try:
+            bundle.load(bad)
+        except BundleError as e:
+            seen.add(str(e))
+    assert any("damaged" in m for m in seen)
+
+
+@pytest.mark.parametrize("exc", [
+    __import__("zlib").error("x"), EOFError("x"), __import__("lzma").LZMAError("x"), OSError("x"),
+    RecursionError("x"), NotImplementedError("x"), RuntimeError("x"), ValueError("x"),
+])
+def test_reading_a_member_can_fail_in_any_way(tmp_path, monkeypatch, exc):
+    path = write_zip(tmp_path / "b.zip")
+
+    def boom(self, *a, **k):
+        raise exc
+
+    monkeypatch.setattr(zipfile.ZipFile, "open", boom)
+    with pytest.raises(BundleError, match="damaged"):
+        bundle.load(path)
+
+
+@pytest.mark.parametrize("exc", [OSError("x"), EOFError("x"), ValueError("x"), RecursionError("x"), zipfile.LargeZipFile("x")])
+def test_opening_the_zip_can_fail_in_any_way(tmp_path, monkeypatch, exc):
+    path = write_zip(tmp_path / "b.zip")
+    real = zipfile.ZipFile.__init__
+
+    def boom(self, *a, **k):
+        raise exc
+
+    monkeypatch.setattr(zipfile.ZipFile, "__init__", boom)
+    with pytest.raises(BundleError, match="damaged|unreadable"):
+        bundle.load(path)
+
+
+def test_deeply_nested_manifest(tmp_path):
+    d = write_dir(tmp_path / "d")
+    (d / "manifest.json").write_text("[" * 60000)  # under the 64 KiB cap, far over the parser's depth
+    with pytest.raises(BundleError, match="isn't valid JSON"):
+        bundle.load(d)
+
+
+def test_unreadable_file_in_a_folder(tmp_path, monkeypatch):
+    d = write_dir(tmp_path / "d")
+    import builtins
+    real = builtins.open
+
+    def deny(file, *a, **k):
+        if str(file).endswith("bootloader.bin"):
+            raise PermissionError(13, "denied")
+        return real(file, *a, **k)
+
+    monkeypatch.setattr(builtins, "open", deny)
+    with pytest.raises(BundleError, match="bootloader.bin"):
+        bundle.load(d)
