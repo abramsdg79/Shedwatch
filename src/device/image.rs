@@ -1,0 +1,212 @@
+//! Checks on a firmware image before it is stored or sent: the ESP-IDF app
+//! image header and descriptor, read at fixed offsets with every access
+//! bounds-checked. The device checks the signature; this only stops files that
+//! are obviously not ours.
+
+/// One OTA slot: the largest image the device accepts (`0x180000`).
+pub const MAX_IMAGE_BYTES: usize = 1_572_864;
+/// The project name every Shedwatch image carries.
+pub const PROJECT_NAME: &str = "shedwatch-esp32";
+
+const IMAGE_MAGIC: u8 = 0xE9;
+const DESC_MAGIC: u32 = 0xABCD_5432;
+const CHIP_ID_OFFSET: usize = 12;
+const DESC_MAGIC_OFFSET: usize = 32;
+const VERSION: std::ops::Range<usize> = 48..80;
+const PROJECT: std::ops::Range<usize> = 80..112;
+const ELF_SHA: std::ops::Range<usize> = 176..208;
+/// The shortest input with every field above present.
+const MIN_LEN: usize = 208;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImageInfo {
+    /// Printable text with no control characters, at most 31 bytes.
+    pub version: String,
+    /// 64 lowercase hex digits: the image's ELF SHA-256.
+    pub build_id: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum ImageError {
+    #[error("the file is larger than one firmware slot")]
+    TooLarge,
+    #[error("the file is not an ESP32 firmware image")]
+    NotImage,
+    #[error("the image is not for a classic ESP32")]
+    WrongChip,
+    #[error("the image is not Shedwatch ESP32 firmware")]
+    WrongProject,
+}
+
+/// The text of a NUL-padded fixed field: up to the first NUL, which must exist.
+fn c_field(field: &[u8]) -> Option<&[u8]> {
+    let end = field.iter().position(|&b| b == 0)?;
+    Some(&field[..end])
+}
+
+/// Checks `bytes` and returns the version and build ID. A version that is
+/// unterminated, empty, not UTF-8 or contains any control character (so
+/// nothing that could mislead a terminal or the page) is `NotImage`.
+pub fn inspect(bytes: &[u8]) -> Result<ImageInfo, ImageError> {
+    if bytes.len() > MAX_IMAGE_BYTES {
+        return Err(ImageError::TooLarge);
+    }
+    if bytes.len() < MIN_LEN || bytes[0] != IMAGE_MAGIC {
+        return Err(ImageError::NotImage);
+    }
+    let desc = u32::from_le_bytes(bytes[DESC_MAGIC_OFFSET..DESC_MAGIC_OFFSET + 4].try_into().unwrap());
+    if desc != DESC_MAGIC {
+        return Err(ImageError::NotImage);
+    }
+    let chip = u16::from_le_bytes(bytes[CHIP_ID_OFFSET..CHIP_ID_OFFSET + 2].try_into().unwrap());
+    if chip != 0 {
+        return Err(ImageError::WrongChip);
+    }
+    if c_field(&bytes[PROJECT]) != Some(PROJECT_NAME.as_bytes()) {
+        return Err(ImageError::WrongProject);
+    }
+    let version = c_field(&bytes[VERSION])
+        .and_then(|v| std::str::from_utf8(v).ok())
+        .filter(|v| !v.is_empty() && !v.chars().any(char::is_control))
+        .ok_or(ImageError::NotImage)?;
+    Ok(ImageInfo {
+        version: version.to_string(),
+        build_id: bytes[ELF_SHA].iter().map(|b| format!("{b:02x}")).collect(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PROJECT: &[u8] = b"shedwatch-esp32";
+
+    /// A minimal valid image: 208 bytes, with the given version and build ID bytes.
+    fn image() -> Vec<u8> {
+        let mut b = vec![0u8; 208];
+        b[0] = 0xE9;
+        b[32..36].copy_from_slice(&0xABCD_5432u32.to_le_bytes());
+        b[48..48 + 5].copy_from_slice(b"0.1.0");
+        b[80..80 + PROJECT.len()].copy_from_slice(PROJECT);
+        for (i, x) in b[176..208].iter_mut().enumerate() {
+            *x = i as u8 + 1;
+        }
+        b
+    }
+
+    #[test]
+    fn valid_image_gives_version_and_build_id() {
+        let info = inspect(&image()).unwrap();
+        assert_eq!(info.version, "0.1.0");
+        assert_eq!(
+            info.build_id,
+            "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
+        );
+    }
+
+    #[test]
+    fn each_error() {
+        let mut b = image();
+        b[0] = 0xE8;
+        assert_eq!(inspect(&b), Err(ImageError::NotImage));
+        let mut b = image();
+        b[32] ^= 1;
+        assert_eq!(inspect(&b), Err(ImageError::NotImage));
+        let mut b = image();
+        b[12] = 9; // ESP32-S3
+        assert_eq!(inspect(&b), Err(ImageError::WrongChip));
+        let mut b = image();
+        b[13] = 1;
+        assert_eq!(inspect(&b), Err(ImageError::WrongChip));
+        let mut b = image();
+        b[80] = b'x';
+        assert_eq!(inspect(&b), Err(ImageError::WrongProject));
+        let mut b = image();
+        b[80 + PROJECT.len()] = b'2'; // "shedwatch-esp322"
+        assert_eq!(inspect(&b), Err(ImageError::WrongProject));
+    }
+
+    #[test]
+    fn project_must_be_terminated_and_exact() {
+        let mut b = image();
+        b[80..112].fill(b'a');
+        b[80..80 + PROJECT.len()].copy_from_slice(PROJECT);
+        b[80 + PROJECT.len()..112].fill(b'z'); // unterminated, longer
+        assert_eq!(inspect(&b), Err(ImageError::WrongProject));
+    }
+
+    #[test]
+    fn short_inputs_are_not_images() {
+        assert_eq!(inspect(&[]), Err(ImageError::NotImage));
+        assert_eq!(inspect(&image()[..207]), Err(ImageError::NotImage));
+    }
+
+    #[test]
+    fn size_limit() {
+        let mut b = image();
+        b.resize(MAX_IMAGE_BYTES, 0);
+        assert!(inspect(&b).is_ok());
+        b.push(0);
+        assert_eq!(inspect(&b), Err(ImageError::TooLarge));
+        assert_eq!(MAX_IMAGE_BYTES, 1_572_864);
+    }
+
+    #[test]
+    fn too_large_wins_over_other_faults() {
+        assert_eq!(inspect(&vec![0u8; MAX_IMAGE_BYTES + 1]), Err(ImageError::TooLarge));
+    }
+
+    #[test]
+    fn every_prefix_length_is_safe() {
+        let full = image();
+        for n in 0..=full.len() {
+            let r = inspect(&full[..n]);
+            if n < 208 {
+                assert_eq!(r, Err(ImageError::NotImage), "length {n}");
+            } else {
+                assert!(r.is_ok());
+            }
+        }
+        // And garbage of every length.
+        for n in 0..300 {
+            let junk: Vec<u8> = (0..n).map(|i| (i * 7 + 3) as u8).collect();
+            let _ = inspect(&junk);
+        }
+    }
+
+    #[test]
+    fn version_with_control_chars_or_bad_utf8_is_rejected() {
+        for bad in [&b"1.\x1b[31m"[..], b"1\n2", b"\xff\xfe", b"1.0\x7f", b"\xc2\x85"] {
+            let mut b = image();
+            b[48..80].fill(0);
+            b[48..48 + bad.len()].copy_from_slice(bad);
+            assert_eq!(inspect(&b), Err(ImageError::NotImage), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn version_must_be_terminated_and_non_empty() {
+        let mut b = image();
+        b[48..80].fill(b'1');
+        assert_eq!(inspect(&b), Err(ImageError::NotImage));
+        let mut b = image();
+        b[48..80].fill(0);
+        assert_eq!(inspect(&b), Err(ImageError::NotImage));
+    }
+
+    #[test]
+    fn version_of_31_chars_is_fine() {
+        let mut b = image();
+        b[48..79].fill(b'9');
+        b[79] = 0;
+        assert_eq!(inspect(&b).unwrap().version, "9".repeat(31));
+    }
+
+    #[test]
+    fn version_accepts_utf8_text() {
+        let mut b = image();
+        b[48..80].fill(0);
+        b[48..48 + "1.0-é".len()].copy_from_slice("1.0-é".as_bytes());
+        assert_eq!(inspect(&b).unwrap().version, "1.0-é");
+    }
+}
