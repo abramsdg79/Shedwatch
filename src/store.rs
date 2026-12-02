@@ -143,7 +143,6 @@ CREATE TABLE devices (
     update_started_ms INTEGER,
     last_result TEXT
 );
-CREATE INDEX devices_device_id ON devices(device_id);
 ";
 
 const RAW_COLS: &str = "ts, n, pv1_w, pv2_w, pv_w, load_w, grid_w, battery_w, inverter_w, soc, \
@@ -269,6 +268,13 @@ fn sample_from_row(r: &Row) -> rusqlite::Result<Sample> {
     })
 }
 
+/// Runs one migration and sets the schema version in a single transaction; if
+/// any statement fails the connection is left mid-transaction and the caller
+/// drops it, which rolls everything back.
+fn apply_migration(conn: &Connection, to: i64, sql: &str) -> rusqlite::Result<()> {
+    conn.execute_batch(&format!("BEGIN; {sql} PRAGMA user_version = {to}; COMMIT;"))
+}
+
 impl Store {
     pub fn open(path: &Path) -> anyhow::Result<Store> {
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -287,10 +293,8 @@ impl Store {
         }
         for (to, migration) in [(1, MIGRATION_1), (2, MIGRATION_2), (3, MIGRATION_3), (4, MIGRATION_4), (5, MIGRATION_5)] {
             if version < to {
-                conn.execute_batch(&format!(
-                    "BEGIN; {migration} PRAGMA user_version = {to}; COMMIT;"
-                ))
-                .with_context(|| format!("migrating database to schema {to}"))?;
+                apply_migration(&conn, to, migration)
+                    .with_context(|| format!("migrating database to schema {to}"))?;
             }
         }
         Ok(Store {
@@ -1187,7 +1191,7 @@ mod tests {
     }
 
     #[test]
-    fn failed_migration_5_leaves_schema_4_untouched() {
+    fn a_migration_that_fails_part_way_is_rolled_back() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("db.sqlite");
         {
@@ -1196,18 +1200,22 @@ mod tests {
                 "BEGIN; {MIGRATION_1} {MIGRATION_2} {MIGRATION_3} {MIGRATION_4} PRAGMA user_version = 4; COMMIT;"
             ))
             .unwrap();
-            // The migration's first statement (the table) succeeds; this
-            // table's name makes its second (the index) fail.
-            conn.execute("CREATE TABLE devices_device_id (x)", []).unwrap();
+            // Two statements: the first succeeds, the second fails.
+            let two = "CREATE TABLE half_done (x); INSERT INTO no_such_table VALUES (1);";
+            assert!(apply_migration(&conn, 5, two).is_err());
         }
-        assert!(Store::open(&path).is_err());
+        // A fresh connection (the failed one was dropped) sees neither the
+        // table nor the new version.
         let conn = Connection::open(&path).unwrap();
         let v: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
         assert_eq!(v, 4);
-        let has_devices: i64 = conn
-            .query_row("SELECT COUNT(*) FROM sqlite_master WHERE name = 'devices'", [], |r| r.get(0))
+        let n: i64 = conn
+            .query_row("SELECT COUNT(*) FROM sqlite_master WHERE name = 'half_done'", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(has_devices, 0, "the table created before the failure was rolled back");
+        assert_eq!(n, 0, "the first statement was rolled back");
+        // And the real open still migrates it cleanly.
+        drop(conn);
+        assert_eq!(user_version(&Store::open(&path).unwrap()), 5);
     }
 
     const TOKEN: &str = "sw1_0000000000000000000000000000000000000000000000000000000000000001";
