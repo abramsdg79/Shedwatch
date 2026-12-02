@@ -175,6 +175,7 @@ The spare slot normally holds the previous firmware, which is what the crash saf
 | Uploading, Restarting, On trial | In progress |
 | Updated | The new version was confirmed |
 | Update failed and was undone | The old version came back |
+| The update was confirmed, but the device later went back to its previous firmware | The new version passed its trial and then kept crashing, see above |
 | Update failed: … | The reason follows |
 | Gave up waiting: … | The device couldn't be reached, so nobody knows how the update ended. Once it is back, its version shows which firmware it runs |
 

@@ -9,7 +9,9 @@
 //! How an update settles: see [`decide`]. The upload's own outcome never
 //! settles it; a later status from the pinned device does. The device's update
 //! record is persistent, so while the upload's fate is unknown a record that
-//! was already there before it ([`Track::baseline`]) proves nothing.
+//! was already there before it ([`Track::baseline`]) proves nothing. A confirmed
+//! update can still be undone later, by the device's crash fallback: see
+//! [`after_confirmed`].
 //!
 //! Time limits use tokio's monotonic clock, so a clock jump can't end an update
 //! early. After a restart of Shedwatch they count again from zero: the saved
@@ -45,6 +47,8 @@ const NO_RESULT: &str = "no result from device";
 const GAVE_UP: &str = "gave up waiting: no contact with the device for over 24 hours, so the result is unknown";
 const CONFIRMED: &str = "update confirmed";
 const ROLLED_BACK: &str = "the device went back to its previous firmware";
+/// The web page knows this text.
+const WENT_BACK_LATER: &str = "the update was confirmed, but the device later went back to its previous firmware";
 const NOT_INSTALLED: &str = "the device could not install the update";
 const INTERRUPTED: &str = "the upload was interrupted";
 const EDITED: &str = "the device was edited while the update was starting";
@@ -381,6 +385,35 @@ fn decide(state: &str, t: &Track, s: &DeviceStatus, asked: Instant, now_ms: i64,
         return Decision::Finish("failed", NO_RESULT);
     }
     Decision::Wait
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Later {
+    Nothing,
+    WentBack,
+    /// The device has moved on from that update, or its record is an old one, so
+    /// a later record about this build would not be about that update.
+    Forget,
+}
+
+/// What a status means for a settled, confirmed update to `build`. The device
+/// keeps the record when it crash-loops and goes back to its other slot, but
+/// with the result rolled_back. A USB flash leaves the record as it was.
+fn after_confirmed(build: &str, s: &DeviceStatus) -> Later {
+    use UpdateResult as U;
+    let recorded = s.update.build_id == build;
+    if s.build_id == build {
+        // On trial: installed again, by someone else. Rolled back: it went back
+        // unseen and was flashed again.
+        let anew = s.state == FwState::Trial || (recorded && s.update.result == U::RolledBack);
+        return if anew { Later::Forget } else { Later::Nothing };
+    }
+    match s.update.result {
+        U::RolledBack if recorded && s.state == FwState::Confirmed => Later::WentBack,
+        U::Failed if recorded => Later::Forget,
+        _ if !recorded && !s.update.build_id.is_empty() => Later::Forget,
+        _ => Later::Nothing,
+    }
 }
 
 /// Fixed text only: nothing a device sends is stored.
@@ -834,6 +867,10 @@ impl DeviceTask {
                 // Tried again at the next poll. A trial needs its dry run all the same.
                 Err(e) => tracing::error!(device = id, "device update: {e:#}"),
             }
+        } else if let Some(s) = &status
+            && let Err(e) = self.check_confirmed(&row, s).await
+        {
+            tracing::error!(device = id, "device update: {e:#}");
         }
         if let Some(s) = status
             && s.state == FwState::Trial
@@ -909,6 +946,25 @@ impl DeviceTask {
             m.db(move |s| s.set_update_state(id, &state)).await?;
         }
         Ok(false)
+    }
+
+    /// Notices that a confirmed update was undone later. Writes only when that,
+    /// or that it can no longer be told, is seen for the first time.
+    async fn check_confirmed(&self, row: &DeviceRow, s: &DeviceStatus) -> anyhow::Result<()> {
+        let Some(build) = row.confirmed_build.clone() else { return Ok(()) };
+        let id = self.id;
+        match after_confirmed(&build, s) {
+            Later::Nothing => {}
+            Later::WentBack => {
+                if self.manager.db(move |st| st.undo_confirmed(id, &build, WENT_BACK_LATER)).await? {
+                    tracing::warn!(device = id, "update rolled_back: {WENT_BACK_LATER}");
+                }
+            }
+            Later::Forget => {
+                self.manager.db(move |st| st.forget_confirmed(id, &build)).await?;
+            }
+        }
+        Ok(())
     }
 
     /// Answers a start request and, if it is good, uploads. Returns when to

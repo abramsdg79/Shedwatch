@@ -10,7 +10,7 @@ use crate::auth::Role;
 use crate::event::{Event, EventKind};
 
 const SAMPLE_SECS: i64 = 30;
-const SCHEMA_VERSION: i64 = 5;
+const SCHEMA_VERSION: i64 = 6;
 
 /// Grid voltage below this is a sag, above `SWELL_V` a swell (230 V ± 10%, NRS 048).
 pub const SAG_V: f32 = 207.0;
@@ -145,6 +145,10 @@ CREATE TABLE devices (
 );
 ";
 
+/// The build of the last update, while it is confirmed and the device hasn't
+/// been seen to move on from it. Unknown for updates confirmed before this.
+const MIGRATION_6: &str = "ALTER TABLE devices ADD COLUMN confirmed_build TEXT;";
+
 const RAW_COLS: &str = "ts, n, pv1_w, pv2_w, pv_w, load_w, grid_w, battery_w, inverter_w, soc, \
 battery_v, battery_temp_c, grid_v, grid_hz, grid_connected, inverter_state, dc_temp_c, \
 radiator_temp_c, fault_bits, day_pv_kwh, day_load_kwh, day_grid_import_kwh, \
@@ -178,6 +182,7 @@ pub struct DeviceRow {
     pub update_state: String,
     pub update_started_ms: Option<i64>,
     pub last_result: Option<String>,
+    pub confirmed_build: Option<String>,
 }
 
 impl std::fmt::Debug for DeviceRow {
@@ -193,6 +198,7 @@ impl std::fmt::Debug for DeviceRow {
             .field("update_state", &self.update_state)
             .field("update_started_ms", &self.update_started_ms)
             .field("last_result", &self.last_result)
+            .field("confirmed_build", &self.confirmed_build)
             .finish()
     }
 }
@@ -213,7 +219,7 @@ pub enum DeviceChange {
 }
 
 const DEVICE_COLS: &str = "id, name, address, token, device_id, created_ms, pending_build, \
-update_state, update_started_ms, last_result";
+update_state, update_started_ms, last_result, confirmed_build";
 
 fn device_from_row(r: &Row) -> rusqlite::Result<DeviceRow> {
     Ok(DeviceRow {
@@ -227,6 +233,7 @@ fn device_from_row(r: &Row) -> rusqlite::Result<DeviceRow> {
         update_state: r.get(7)?,
         update_started_ms: r.get(8)?,
         last_result: r.get(9)?,
+        confirmed_build: r.get(10)?,
     })
 }
 
@@ -297,7 +304,14 @@ impl Store {
                 "database schema version {version} is newer than supported version {SCHEMA_VERSION}"
             );
         }
-        for (to, migration) in [(1, MIGRATION_1), (2, MIGRATION_2), (3, MIGRATION_3), (4, MIGRATION_4), (5, MIGRATION_5)] {
+        for (to, migration) in [
+            (1, MIGRATION_1),
+            (2, MIGRATION_2),
+            (3, MIGRATION_3),
+            (4, MIGRATION_4),
+            (5, MIGRATION_5),
+            (6, MIGRATION_6),
+        ] {
             if version < to {
                 apply_migration(&conn, to, migration)
                     .with_context(|| format!("migrating database to schema {to}"))?;
@@ -825,7 +839,7 @@ impl Store {
         let conn = self.conn.lock().map_err(|_| anyhow!("store lock poisoned"))?;
         Ok(conn.execute(
             "UPDATE devices SET pending_build = ?2, update_state = 'uploading', update_started_ms = ?3, \
-             last_result = NULL WHERE id = ?1 AND pending_build IS NULL",
+             last_result = NULL, confirmed_build = NULL WHERE id = ?1 AND pending_build IS NULL",
             params![id, build, now_ms],
         )? > 0)
     }
@@ -844,16 +858,39 @@ impl Store {
 
     /// Settles a pending update: sets a final state (`confirmed`, `rolled_back`
     /// or `failed`; anything else is an error) and the result, and clears the
-    /// pending build. Does nothing if none is pending; whether a row changed.
+    /// pending build, which is kept as the confirmed one if it was. Does nothing
+    /// if none is pending; whether a row changed.
     pub fn finish_update(&self, id: i64, state: &str, result: &str) -> anyhow::Result<bool> {
         if !["confirmed", "rolled_back", "failed"].contains(&state) {
             anyhow::bail!("not a final update state");
         }
         let conn = self.conn.lock().map_err(|_| anyhow!("store lock poisoned"))?;
         Ok(conn.execute(
-            "UPDATE devices SET update_state = ?2, last_result = ?3, pending_build = NULL \
+            "UPDATE devices SET update_state = ?2, last_result = ?3, pending_build = NULL, \
+             confirmed_build = CASE ?2 WHEN 'confirmed' THEN pending_build END \
              WHERE id = ?1 AND pending_build IS NOT NULL",
             params![id, state, result],
+        )? > 0)
+    }
+
+    /// Turns a confirmed update to `build` into a rolled back one. Does nothing
+    /// if the row isn't that any more; whether a row changed.
+    pub fn undo_confirmed(&self, id: i64, build: &str, result: &str) -> anyhow::Result<bool> {
+        let conn = self.conn.lock().map_err(|_| anyhow!("store lock poisoned"))?;
+        Ok(conn.execute(
+            "UPDATE devices SET update_state = 'rolled_back', last_result = ?3, confirmed_build = NULL \
+             WHERE id = ?1 AND pending_build IS NULL AND update_state = 'confirmed' AND confirmed_build = ?2",
+            params![id, build, result],
+        )? > 0)
+    }
+
+    /// Forgets which build was confirmed, so that the result stays as it is;
+    /// whether a row changed.
+    pub fn forget_confirmed(&self, id: i64, build: &str) -> anyhow::Result<bool> {
+        let conn = self.conn.lock().map_err(|_| anyhow!("store lock poisoned"))?;
+        Ok(conn.execute(
+            "UPDATE devices SET confirmed_build = NULL WHERE id = ?1 AND confirmed_build = ?2",
+            params![id, build],
         )? > 0)
     }
 
@@ -1239,7 +1276,7 @@ mod tests {
             conn.execute("INSERT INTO sessions (token_hash, expires_ms, role) VALUES ('t', 9000, 'admin')", []).unwrap();
         }
         let store = Store::open(&path).unwrap();
-        assert_eq!(user_version(&store), 5);
+        assert_eq!(user_version(&store), SCHEMA_VERSION);
         assert_eq!(store.last_sample().unwrap().unwrap().ts, 60);
         assert_eq!(store.events(0, 5000).unwrap().len(), 1);
         assert_eq!(store.latest_settings_raw().unwrap(), Some(vec![1]));
@@ -1252,8 +1289,64 @@ mod tests {
         // Reopening changes nothing.
         drop(store);
         let store = Store::open(&path).unwrap();
-        assert_eq!(user_version(&store), 5);
+        assert_eq!(user_version(&store), SCHEMA_VERSION);
         assert_eq!(store.devices().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn migration_6_keeps_devices() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db.sqlite");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(&format!(
+                "BEGIN; {MIGRATION_1} {MIGRATION_2} {MIGRATION_3} {MIGRATION_4} {MIGRATION_5} \
+                 INSERT INTO devices (name, address, token, created_ms, update_state, last_result) \
+                 VALUES ('Shed', '10.0.0.5', 't', 1, 'confirmed', 'ok'); \
+                 PRAGMA user_version = 5; COMMIT;"
+            ))
+            .unwrap();
+        }
+        let store = Store::open(&path).unwrap();
+        assert_eq!(user_version(&store), 6);
+        let row = store.devices().unwrap().remove(0);
+        assert_eq!((row.name.as_str(), row.update_state.as_str(), row.confirmed_build), ("Shed", "confirmed", None));
+        assert!(!store.undo_confirmed(row.id, B1, "x").unwrap());
+        assert!(store.begin_update(row.id, B1, 1).unwrap());
+    }
+
+    #[test]
+    fn the_confirmed_build_is_kept_only_while_it_counts() {
+        let (_d, s, id) = with_device();
+        let row = || s.device(id).unwrap().unwrap();
+        for other in ["failed", "rolled_back"] {
+            s.begin_update(id, B1, 1).unwrap();
+            s.finish_update(id, other, "r").unwrap();
+            assert_eq!(row().confirmed_build, None);
+            assert!(!s.undo_confirmed(id, B1, "x").unwrap());
+        }
+        s.begin_update(id, B1, 1).unwrap();
+        assert!(!s.undo_confirmed(id, B1, "x").unwrap());
+        s.finish_update(id, "confirmed", "ok").unwrap();
+        assert_eq!(row().confirmed_build.as_deref(), Some(B1));
+        assert!(!s.undo_confirmed(id, B2, "x").unwrap());
+        assert!(!s.undo_confirmed(999, B1, "x").unwrap());
+        assert!(!s.forget_confirmed(id, B2).unwrap());
+        assert!(s.undo_confirmed(id, B1, "later").unwrap());
+        assert_eq!((row().update_state.as_str(), row().last_result.as_deref()), ("rolled_back", Some("later")));
+        assert_eq!(row().confirmed_build, None);
+        assert!(!s.undo_confirmed(id, B1, "again").unwrap());
+
+        s.begin_update(id, B1, 1).unwrap();
+        s.finish_update(id, "confirmed", "ok").unwrap();
+        // The next update clears it.
+        s.begin_update(id, B2, 1).unwrap();
+        assert_eq!(row().confirmed_build, None);
+        s.finish_update(id, "confirmed", "ok").unwrap();
+        assert!(s.forget_confirmed(id, B2).unwrap());
+        assert!(!s.forget_confirmed(id, B2).unwrap());
+        assert!(!s.undo_confirmed(id, B2, "x").unwrap());
+        assert_eq!((row().update_state.as_str(), row().last_result.as_deref()), ("confirmed", Some("ok")));
     }
 
     #[test]
@@ -1281,7 +1374,7 @@ mod tests {
         assert_eq!(n, 0, "the first statement was rolled back");
         // And the real open still migrates it cleanly.
         drop(conn);
-        assert_eq!(user_version(&Store::open(&path).unwrap()), 5);
+        assert_eq!(user_version(&Store::open(&path).unwrap()), SCHEMA_VERSION);
     }
 
     #[test]

@@ -1165,16 +1165,212 @@ async fn a_crash_fallback_after_an_unseen_confirmation_is_a_rollback() {
     assert_eq!(h.state(id).0, "rolled_back");
 }
 
-#[tokio::test(start_paused = true)]
-async fn a_settled_update_is_not_changed_by_a_later_fallback() {
+// ---- after a confirmed update ----
+
+const LATER: &str = "the update was confirmed, but the device later went back to its previous firmware";
+
+/// Build 2 running and confirmed, as Shedwatch saw it.
+async fn confirmed() -> (H, i64, Arc<Fake>) {
     let (h, id, fake) = one().await;
     fake.set(|b| b.after_upload = Some(Ok(st(2, 2, UpdateResult::Confirmed))));
     h.mgr.start_update(id, &build(2)).await.unwrap();
     tokio::time::sleep(s(10)).await;
-    assert_eq!(h.state(id).0, "confirmed");
-    fake.status_is(st(1, 2, UpdateResult::RolledBack));
+    assert_eq!(h.state(id), settled("confirmed", CONFIRMED));
+    (h, id, fake)
+}
+
+fn settled(state: &str, text: &str) -> (String, Option<String>) {
+    (state.into(), Some(text.into()))
+}
+
+impl H {
+    /// Shows `v` for a few polls.
+    async fn shows(&self, fake: &Fake, v: DeviceStatus) {
+        fake.status_is(v);
+        tokio::time::sleep(s(100)).await;
+    }
+
+    /// Changes whenever this store writes to the database.
+    fn writes(&self) -> impl Fn() -> i64 + use<> {
+        let db = rusqlite::Connection::open(self._dir.path().join("t.db")).unwrap();
+        move || db.pragma_query_value(None, "data_version", |r| r.get(0)).unwrap()
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_confirmed_update_that_later_goes_back_is_rolled_back() {
+    let (h, id, fake) = confirmed().await;
+    // Crashing: offline now and then.
+    fake.set(|b| b.status = Err(LOST));
     tokio::time::sleep(s(100)).await;
-    assert_eq!(h.state(id).0, "confirmed");
+    assert_eq!(h.state(id), settled("confirmed", CONFIRMED));
+    h.shows(&fake, st(1, 2, UpdateResult::RolledBack)).await;
+    assert_eq!(h.state(id), settled("rolled_back", LATER));
+    assert_eq!(h.view(id).await.last_result.as_deref(), Some(LATER));
+    assert_eq!(h.row(id).pending_build, None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn going_back_later_is_kept_and_noticed_over_a_restart() {
+    for before in [false, true] {
+        let (mut h, id, fake) = confirmed().await;
+        if before {
+            h.shows(&fake, st(1, 2, UpdateResult::RolledBack)).await;
+        }
+        h.stop().await;
+        fake.status_is(st(1, 2, UpdateResult::RolledBack)); // or while Shedwatch was down
+        h.run();
+        tokio::time::sleep(s(40)).await;
+        assert_eq!(h.state(id), settled("rolled_back", LATER));
+        let path = h._dir.path().join("t.db");
+        let reopened = Store::open(&path).unwrap().device(id).unwrap().unwrap();
+        assert_eq!((reopened.update_state, reopened.last_result), settled("rolled_back", LATER));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_later_update_works_after_going_back() {
+    for again in [2, 3] {
+        let (h, id, fake) = confirmed().await;
+        h.shows(&fake, st(1, 2, UpdateResult::RolledBack)).await;
+        fake.set(|b| {
+            b.upload = Ok(build(again));
+            b.after_upload = Some(Ok(trial(again)));
+        });
+        h.mgr.start_update(id, &build(again)).await.unwrap();
+        tokio::time::sleep(s(10)).await;
+        assert_eq!(h.state(id), ("trial".into(), None));
+        h.shows(&fake, st(again, again, UpdateResult::Confirmed)).await;
+        assert_eq!(h.state(id), settled("confirmed", CONFIRMED));
+        // And that one can go back too.
+        h.shows(&fake, st(1, again, UpdateResult::RolledBack)).await;
+        assert_eq!(h.state(id), settled("rolled_back", LATER));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_deliberate_later_update_is_not_going_back() {
+    use UpdateResult as U;
+    // A downgrade with Shedwatch, whose trial then fails: build 2 comes back.
+    let (h, id, fake) = confirmed().await;
+    fake.set(|b| {
+        b.upload = Ok(build(3));
+        b.after_upload = Some(Ok(trial(3)));
+    });
+    h.mgr.start_update(id, &build(3)).await.unwrap();
+    tokio::time::sleep(s(10)).await;
+    h.shows(&fake, st(3, 3, U::Confirmed)).await;
+    assert_eq!(h.state(id), settled("confirmed", CONFIRMED));
+    // A record about the earlier update means nothing now.
+    h.shows(&fake, st(1, 2, U::RolledBack)).await;
+    assert_eq!(h.state(id), settled("confirmed", CONFIRMED));
+
+    // Without this Shedwatch: to build 3, then build 2 again, which is undone.
+    for seen in [st(3, 3, U::Confirmed), trial(2), st(3, 2, U::Failed)] {
+        let (mut h, id, fake) = confirmed().await;
+        h.shows(&fake, seen.clone()).await;
+        assert_eq!(h.state(id), settled("confirmed", CONFIRMED), "{seen:?}");
+        h.stop().await;
+        h.run();
+        h.shows(&fake, st(3, 2, U::RolledBack)).await;
+        assert_eq!(h.state(id), settled("confirmed", CONFIRMED), "{seen:?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_usb_reflash_is_not_going_back() {
+    use UpdateResult as U;
+    // The record isn't touched by a reflash.
+    let (h, id, fake) = confirmed().await;
+    h.shows(&fake, st(3, 2, U::Confirmed)).await;
+    assert_eq!(h.state(id), settled("confirmed", CONFIRMED));
+    // It went back while nobody looked, and was reflashed with the same build:
+    // from then on that record is an old one.
+    let (h, id, fake) = confirmed().await;
+    h.shows(&fake, st(2, 2, U::RolledBack)).await;
+    assert_eq!(h.state(id), settled("confirmed", CONFIRMED));
+    h.shows(&fake, st(3, 2, U::RolledBack)).await;
+    assert_eq!(h.state(id), settled("confirmed", CONFIRMED));
+}
+
+#[tokio::test(start_paused = true)]
+async fn other_records_after_a_confirmed_update_change_nothing() {
+    use UpdateResult as U;
+    for v in [
+        st(1, 3, U::RolledBack),
+        st(1, 1, U::RolledBack),
+        st(1, 0, U::RolledBack),
+        st(1, 2, U::Confirmed),
+        st(1, 2, U::Failed),
+        st(1, 2, U::Pending),
+        st(1, 2, U::Unknown),
+        st(2, 2, U::RolledBack),
+        st(2, 3, U::RolledBack),
+        idle(1),
+        DeviceStatus { state: FwState::Trial, ..st(1, 2, U::RolledBack) },
+        DeviceStatus { state: FwState::Unknown, ..st(1, 2, U::RolledBack) },
+        DeviceStatus { device_id: ID_B.into(), ..st(1, 2, U::RolledBack) },
+    ] {
+        let (h, id, fake) = confirmed().await;
+        h.shows(&fake, v.clone()).await;
+        assert_eq!(h.state(id), settled("confirmed", CONFIRMED), "{v:?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_status_that_says_nothing_yet_does_not_hide_a_later_going_back() {
+    use UpdateResult as U;
+    for v in [
+        st(2, 2, U::Pending), // a confirmation not saved yet
+        st(2, 3, U::Confirmed),
+        st(1, 2, U::Confirmed), // the fallback's record not saved yet
+        idle(1),
+        DeviceStatus { state: FwState::Trial, ..st(1, 2, U::RolledBack) },
+        DeviceStatus { device_id: ID_B.into(), ..st(3, 3, U::Confirmed) },
+    ] {
+        let (h, id, fake) = confirmed().await;
+        h.shows(&fake, v.clone()).await;
+        h.shows(&fake, st(1, 2, U::RolledBack)).await;
+        assert_eq!(h.state(id), settled("rolled_back", LATER), "{v:?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn other_results_are_not_changed_by_a_going_back() {
+    for state in ["failed", "rolled_back"] {
+        let mut h = harness();
+        let (id, fake) = h.add(ADDR, Some(ID_A), st(1, 2, UpdateResult::RolledBack));
+        h.store.begin_update(id, &build(2), 1000).unwrap();
+        h.store.finish_update(id, state, "r").unwrap();
+        h.run();
+        h.shows(&fake, st(1, 2, UpdateResult::RolledBack)).await;
+        assert_eq!(h.state(id), settled(state, "r"));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn polls_after_a_settled_update_do_not_write() {
+    use UpdateResult as U;
+    for (first, v) in [
+        (None, st(2, 2, U::Confirmed)),
+        (None, st(1, 2, U::Confirmed)),
+        (Some("rolled_back"), st(1, 2, U::RolledBack)),
+        (Some("confirmed"), st(3, 3, U::Confirmed)), // forgotten
+        (Some("confirmed"), st(2, 2, U::RolledBack)),
+    ] {
+        let (h, id, fake) = confirmed().await;
+        let writes = h.writes();
+        let n = writes();
+        h.shows(&fake, v.clone()).await;
+        let once = writes();
+        // Nothing at all, or just the one that noted it.
+        assert_eq!(once != n, first.is_some(), "{v:?}");
+        let polls = fake.count("status");
+        tokio::time::sleep(s(600)).await;
+        assert!(fake.count("status") >= polls + 15);
+        assert_eq!(writes(), once, "{v:?}");
+        assert_eq!(h.state(id).0, first.unwrap_or("confirmed"));
+    }
 }
 
 #[tokio::test(start_paused = true)]

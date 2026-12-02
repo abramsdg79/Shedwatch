@@ -8,6 +8,9 @@ export const MAX_FIRMWARE_BYTES = 1_572_864
 /** The beginning of the server's fixed text (GAVE_UP in src/device/manager.rs). */
 const GAVE_UP = 'gave up waiting: '
 
+/** The server's fixed text (WENT_BACK_LATER in src/device/manager.rs). */
+const WENT_BACK_LATER = 'the update was confirmed, but the device later went back to its previous firmware'
+
 /** The server's fixed text for it (DIFFERENT_DEVICE in src/device/manager.rs). */
 const WRONG_DEVICE = 'a different device answers at this address'
 
@@ -48,6 +51,7 @@ export function updateText(d: DeviceView): string | null {
     case 'confirmed':
       return 'Updated'
     case 'rolled_back':
+      if (d.last_result === WENT_BACK_LATER) return `T${WENT_BACK_LATER.slice(1)}`
       return 'Update failed and was undone; the previous version is running'
     case 'failed':
       // Whether the update itself failed isn't known.
