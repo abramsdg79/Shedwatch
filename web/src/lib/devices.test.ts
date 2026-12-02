@@ -94,6 +94,7 @@ describe('updateText', () => {
     ['confirmed', 'update confirmed', 'Updated'],
     ['rolled_back', 'x', 'Update failed and was undone; the previous version is running'],
     ['failed', 'refused: the device is busy', 'Update failed: refused: the device is busy'],
+    ['failed', 'gave up waiting: the result is unknown', 'Gave up waiting: the result is unknown'],
   ])('%s', (update_state, last_result, text) => expect(updateText(device({ update_state, last_result }))).toBe(text))
   it('failed without a reason', () => expect(updateText(device({ update_state: 'failed' }))).toBe('Update failed'))
   it.each(['idle', 'confirmed', 'rolled_back', 'failed', 'later_state', ''])('%s while pending claims nothing', (state) => {

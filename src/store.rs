@@ -804,12 +804,15 @@ impl Store {
     }
 
     /// Pins the device's own ID if none is set; true if the row now has exactly
-    /// this ID. A different ID already pinned is never replaced (false).
-    pub fn pin_device_id(&self, id: i64, device_id: &str) -> anyhow::Result<bool> {
+    /// this ID. A different ID already pinned is never replaced, and nothing is
+    /// pinned unless the row still has the address and token that the device
+    /// answered with (false).
+    pub fn pin_device_id(&self, id: i64, device_id: &str, address: &str, token: &str) -> anyhow::Result<bool> {
         let conn = self.conn.lock().map_err(|_| anyhow!("store lock poisoned"))?;
         Ok(conn.execute(
-            "UPDATE devices SET device_id = ?2 WHERE id = ?1 AND (device_id IS NULL OR device_id = ?2)",
-            params![id, device_id],
+            "UPDATE devices SET device_id = ?2 WHERE id = ?1 AND (device_id IS NULL OR device_id = ?2) \
+             AND address = ?3 AND token = ?4",
+            params![id, device_id, address, token],
         )? > 0)
     }
 
@@ -1480,21 +1483,34 @@ mod tests {
     #[test]
     fn pin_device_id_never_replaces_a_different_one() {
         let (_d, s, id) = with_device();
-        assert!(s.pin_device_id(id, "aaaaaaaaaaaa").unwrap());
+        assert!(s.pin_device_id(id, "aaaaaaaaaaaa", "10.0.0.5", TOKEN).unwrap());
         assert_eq!(s.device(id).unwrap().unwrap().device_id.as_deref(), Some("aaaaaaaaaaaa"));
-        assert!(s.pin_device_id(id, "aaaaaaaaaaaa").unwrap(), "same again still matches");
-        assert!(!s.pin_device_id(id, "bbbbbbbbbbbb").unwrap());
+        assert!(s.pin_device_id(id, "aaaaaaaaaaaa", "10.0.0.5", TOKEN).unwrap(), "same again still matches");
+        assert!(!s.pin_device_id(id, "bbbbbbbbbbbb", "10.0.0.5", TOKEN).unwrap());
         assert_eq!(s.device(id).unwrap().unwrap().device_id.as_deref(), Some("aaaaaaaaaaaa"));
-        assert!(!s.pin_device_id(999, "aaaaaaaaaaaa").unwrap());
+        assert!(!s.pin_device_id(999, "aaaaaaaaaaaa", "10.0.0.5", TOKEN).unwrap());
+    }
+
+    #[test]
+    fn pin_device_id_needs_the_address_and_token_it_was_seen_with() {
+        let (_d, s, id) = with_device();
+        for pinned in [false, true] {
+            assert!(!s.pin_device_id(id, "aaaaaaaaaaaa", "10.0.0.6", TOKEN).unwrap());
+            assert!(!s.pin_device_id(id, "aaaaaaaaaaaa", "10.0.0.5", "sw1_other").unwrap());
+            if !pinned {
+                assert_eq!(s.device(id).unwrap().unwrap().device_id, None);
+                assert!(s.pin_device_id(id, "aaaaaaaaaaaa", "10.0.0.5", TOKEN).unwrap());
+            }
+        }
     }
 
     #[test]
     fn editing_address_or_token_keeps_the_pin() {
         let (_d, s, id) = with_device();
-        s.pin_device_id(id, "aaaaaaaaaaaa").unwrap();
+        s.pin_device_id(id, "aaaaaaaaaaaa", "10.0.0.5", TOKEN).unwrap();
         s.edit_device(id, "Shed", "10.9.9.9", Some("sw1_other")).unwrap();
         assert_eq!(s.device(id).unwrap().unwrap().device_id.as_deref(), Some("aaaaaaaaaaaa"));
-        assert!(!s.pin_device_id(id, "bbbbbbbbbbbb").unwrap());
+        assert!(!s.pin_device_id(id, "bbbbbbbbbbbb", "10.9.9.9", "sw1_other").unwrap());
     }
 
     #[test]

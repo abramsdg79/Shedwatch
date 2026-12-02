@@ -5,6 +5,9 @@ import { ApiError } from './settingsApi'
 /** One firmware slot, the largest image the server takes. */
 export const MAX_FIRMWARE_BYTES = 1_572_864
 
+/** The beginning of the server's fixed text (GAVE_UP in src/device/manager.rs). */
+const GAVE_UP = 'gave up waiting: '
+
 /** The server's fixed text for it (DIFFERENT_DEVICE in src/device/manager.rs). */
 const WRONG_DEVICE = 'a different device answers at this address'
 
@@ -47,6 +50,8 @@ export function updateText(d: DeviceView): string | null {
     case 'rolled_back':
       return 'Update failed and was undone; the previous version is running'
     case 'failed':
+      // Whether the update itself failed isn't known.
+      if (d.last_result?.startsWith(GAVE_UP)) return `G${d.last_result.slice(1)}`
       return d.last_result ? `Update failed: ${d.last_result}` : 'Update failed'
   }
   return null

@@ -117,6 +117,12 @@ fn checked(r: Res) -> Res {
     r
 }
 
+/// Pins as the poller does, for the address and token the row has.
+fn pin(s: &Store, id: i64, device_id: &str) {
+    let r = s.device(id).unwrap().unwrap();
+    s.pin_device_id(id, device_id, &r.address, &r.token).unwrap();
+}
+
 struct D {
     f: Fx,
     admin: String,
@@ -488,7 +494,7 @@ async fn edit_refuses_a_board_pinned_to_another_row() {
 async fn edit_sees_what_changed_during_the_test() {
     type Change = fn(&Store, i64);
     let cases: [(Change, u16, &str); 4] = [
-        (|s, id| drop(s.pin_device_id(id, ID_B)), 409, DIFFERENT),
+        (|s, id| pin(s, id, ID_B), 409, DIFFERENT),
         (|s, _| drop(s.add_device("X", "x", OTHER, Some(ID_A), 1)), 409, DUPLICATE),
         (|s, id| drop(s.begin_update(id, &build(2), 1)), 409, PENDING),
         (|s, id| drop(s.delete_device(id)), 404, "no such device"),
@@ -952,7 +958,7 @@ fn a_name_only_edit_never_restores_an_old_address_or_token() {
     // Another name, or a pin from the poller, is no conflict.
     let (r, row) = with_change_after_the_read("One", "10.0.0.5", |s, id| drop(s.edit_device(id, "Two", "10.0.0.5", None)));
     assert_eq!((r.status, row), (StatusCode::OK, format!("One 10.0.0.5 {TOKEN}")));
-    let (r, _) = with_change_after_the_read("One", "10.0.0.5", |s, id| drop(s.pin_device_id(id, ID_A)));
+    let (r, _) = with_change_after_the_read("One", "10.0.0.5", |s, id| pin(s, id, ID_A));
     assert_eq!(r.status, StatusCode::OK);
     // Told apart from an update that began.
     let (r, _) = with_change_after_the_read("One", "10.0.0.5", |s, id| drop(s.begin_update(id, &build(2), 1)));

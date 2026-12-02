@@ -11,10 +11,13 @@
 //! record is persistent, so while the upload's fate is unknown a record that
 //! was already there before it ([`Track::baseline`]) proves nothing.
 //!
-//! Time limits use tokio's monotonic clock, never the wall clock, so a clock
-//! jump can't end an update early. After a restart of Shedwatch they count again
-//! from zero: the saved wall-clock start can't be trusted (a Raspberry Pi has no
-//! clock of its own), and a limit that runs late is harmless.
+//! Time limits use tokio's monotonic clock, so a clock jump can't end an update
+//! early. After a restart of Shedwatch they count again from zero: the saved
+//! wall-clock start can't be trusted (a Raspberry Pi has no clock of its own),
+//! and a limit that runs late is harmless. One limit does use the saved start:
+//! giving up on a device that can't be reached, as that would otherwise never
+//! end if Shedwatch restarts often. It also takes 15 minutes without an answer
+//! seen by this process, and its result doesn't say that the update failed.
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -38,7 +41,8 @@ use crate::store::{DeviceRow, Store};
 mod tests;
 
 const NO_RESULT: &str = "no result from device";
-const GAVE_UP: &str = "no result within 24 hours";
+/// Says nothing of the update itself. The web page knows its beginning.
+const GAVE_UP: &str = "gave up waiting: no contact with the device for over 24 hours, so the result is unknown";
 const CONFIRMED: &str = "update confirmed";
 const ROLLED_BACK: &str = "the device went back to its previous firmware";
 const NOT_INSTALLED: &str = "the device could not install the update";
@@ -64,8 +68,11 @@ struct Timing {
     /// A trial first seen late gets this long: the device's own 600 s limit
     /// plus a minute.
     trial: Duration,
-    /// Unsettled this long, reachable or not: failed, so it can be removed.
+    /// Unsettled this long by the wall clock, and not reached for `watch`: given
+    /// up on, so that the device can be edited or removed.
     give_up: Duration,
+    /// How long this process itself must have found it unreachable for that.
+    watch: Duration,
     /// How long `start_update` and `test` wait for other traffic to the board.
     gate: Duration,
     /// The longest `start_update` waits for the device's task.
@@ -84,6 +91,7 @@ impl Timing {
         no_result: Duration::from_secs(15 * 60),
         trial: Duration::from_secs(11 * 60),
         give_up: Duration::from_secs(24 * 3600),
+        watch: Duration::from_secs(15 * 60),
         gate: Duration::from_secs(6),
         start: Duration::from_secs(20),
         retry: Duration::from_secs(30),
@@ -192,6 +200,9 @@ struct Track {
     error: Option<DeviceError>,
     /// When the build was first seen on trial.
     trial_since: Option<Instant>,
+    /// The first of the polls in a row, up to now, that this row's device didn't
+    /// answer.
+    unreachable_since: Option<Instant>,
 }
 
 impl Track {
@@ -206,12 +217,23 @@ impl Track {
             ended: now,
             error: None,
             trial_since: None,
+            unreachable_since: None,
         }
     }
 }
 
+/// What a caller of `start_update` and the step that begins the update tell each
+/// other. The firmware lock orders them: once the caller has set `given_up` and
+/// then held the lock, `began` says for good whether the update begins.
+#[derive(Default)]
+struct Attempt {
+    given_up: AtomicBool,
+    began: AtomicBool,
+}
+
 struct StartCmd {
     build: String,
+    attempt: Arc<Attempt>,
     reply: oneshot::Sender<Result<(), StartError>>,
 }
 
@@ -552,13 +574,19 @@ impl DeviceManager {
             return Err(StartError::NoFirmware);
         }
         let commands = self.commands(&row).await?;
-        let (reply, answer) = oneshot::channel();
-        commands.try_send(StartCmd { build: build_id.to_string(), reply }).map_err(|_| StartError::Busy)?;
-        match tokio::time::timeout(self.timing.start, answer).await {
+        let (reply, mut answer) = oneshot::channel();
+        let attempt = Arc::new(Attempt::default());
+        commands
+            .try_send(StartCmd { build: build_id.to_string(), attempt: attempt.clone(), reply }).map_err(|_| StartError::Busy)?;
+        match tokio::time::timeout(self.timing.start, &mut answer).await {
             Ok(Ok(r)) => r,
-            // Its task is occupied or was restarted. The closed reply channel
-            // keeps the request from being started late.
-            Ok(Err(_)) | Err(_) => Err(StartError::Busy),
+            // Its task is occupied or has ended. Either the update has begun by
+            // now, or it doesn't begin at all.
+            Ok(Err(_)) | Err(_) => {
+                attempt.given_up.store(true, Ordering::SeqCst);
+                let began = self.with_files(move || Ok(attempt.began.load(Ordering::SeqCst))).await;
+                if began.map_err(internal)? { Ok(()) } else { answer.try_recv().unwrap_or(Err(StartError::Busy)) }
+            }
         }
     }
 
@@ -766,7 +794,17 @@ impl DeviceTask {
             Some(id) => *id == s.device_id,
             None => {
                 let (id, device_id) = (self.id, s.device_id.clone());
-                self.manager.db(move |st| st.pin_device_id(id, &device_id)).await?
+                let slot = self.slot.clone();
+                let pin = move |st: &Store| {
+                    Ok((st.pin_device_id(id, &device_id, &slot.address, &slot.token)?, st.device(id)?))
+                };
+                match self.manager.db(pin).await? {
+                    (true, _) => true,
+                    (false, None) => return Ok(Err(StartError::NotFound)),
+                    // The answer is from an address or token the row no longer has.
+                    (false, Some(r)) if !self.slot.is_for(&r) => return Ok(Err(StartError::Busy)),
+                    (false, Some(_)) => false,
+                }
             }
         };
         if !mine {
@@ -789,8 +827,13 @@ impl DeviceTask {
         let _gate = m.gate(&self.slot.address, row.device_id.as_deref()).await;
         let asked = Instant::now();
         let status = self.status(&row).await?.ok();
-        if pending && self.settle(&row, status.as_ref(), asked).await? {
-            self.wait = m.timing.poll;
+        if pending {
+            match self.settle(&row, status.as_ref(), asked).await {
+                Ok(true) => self.wait = m.timing.poll,
+                Ok(false) => {}
+                // Tried again at the next poll. A trial needs its dry run all the same.
+                Err(e) => tracing::error!(device = id, "device update: {e:#}"),
+            }
         }
         if let Some(s) = status
             && s.state == FwState::Trial
@@ -833,17 +876,22 @@ impl DeviceTask {
                 save = Some(state);
             }
             let mut decision = Decision::Wait;
+            if status.is_none() {
+                t.unreachable_since.get_or_insert(asked);
+            } else {
+                t.unreachable_since = None;
+            }
             if let Some(s) = status {
                 if s.build_id == t.build && s.state == FwState::Trial {
                     t.trial_since.get_or_insert(asked);
                 }
                 decision = decide(state, t, s, asked, (m.now_ms)(), &m.timing);
             }
-            match decision {
-                Decision::Finish(..) => decision,
-                _ if asked.saturating_duration_since(t.since) >= m.timing.give_up => Decision::Finish("failed", GAVE_UP),
-                _ => decision,
-            }
+            // With the clock behind the start this is negative: not yet.
+            let age_ms = (m.now_ms)().saturating_sub(t.started_ms);
+            let old = age_ms >= i64::try_from(m.timing.give_up.as_millis()).unwrap_or(i64::MAX);
+            let gone = t.unreachable_since.is_some_and(|x| asked.saturating_duration_since(x) >= m.timing.watch);
+            if old && gone { Decision::Finish("failed", GAVE_UP) } else { decision }
         };
         let id = self.id;
         match decision {
@@ -866,8 +914,8 @@ impl DeviceTask {
     /// Answers a start request and, if it is good, uploads. Returns when to
     /// poll next, or `None` to leave that as it was.
     async fn start(&mut self, cmd: StartCmd) -> Option<Instant> {
-        let StartCmd { build, reply } = cmd;
-        match self.prepare(&build, &reply).await {
+        let StartCmd { build, attempt, reply } = cmd;
+        match self.prepare(&build, &attempt, &reply).await {
             Ok((image, gate)) => {
                 let _ = reply.send(Ok(()));
                 Some(self.upload(&build, image, gate).await)
@@ -884,6 +932,7 @@ impl DeviceTask {
     async fn prepare(
         &mut self,
         build: &str,
+        attempt: &Arc<Attempt>,
         reply: &oneshot::Sender<Result<(), StartError>>,
     ) -> Result<(Vec<u8>, Gate), StartError> {
         let m = self.manager.clone();
@@ -908,8 +957,8 @@ impl DeviceTask {
         let now_ms = (m.now_ms)();
         let begun = {
             let (files, store, slot) = (m.files.clone(), m.store.clone(), self.slot.clone());
-            let (build, device_id) = (build.to_string(), status.device_id.clone());
-            m.with_files(move || begin(&store, &files, &slot, id, &build, &device_id, now_ms)).await
+            let (build, device_id, attempt) = (build.to_string(), status.device_id.clone(), attempt.clone());
+            m.with_files(move || begin(&store, &files, &slot, id, &build, &device_id, now_ms, &attempt)).await
         };
         match begun.map_err(internal)? {
             Begin::Started(image) => {
@@ -920,10 +969,6 @@ impl DeviceTask {
             }
             Begin::Refused(e) => Err(e),
             Begin::Edited => {
-                // If this fails the next task settles it.
-                if let Err(e) = m.db(move |s| s.finish_update(id, "failed", EDITED)).await {
-                    tracing::error!(device = id, "device update: {e:#}");
-                }
                 m.changed();
                 Err(StartError::Busy)
             }
@@ -968,13 +1013,15 @@ impl DeviceTask {
 enum Begin {
     Started(Vec<u8>),
     Refused(StartError),
-    /// Started, but the row no longer has the address or token just checked.
+    /// Started, but the row no longer had the address or token just checked, so
+    /// ended again.
     Edited,
 }
 
 /// Starts the update in the store if nothing changed since the status was
 /// checked. Runs with the firmware lock held, which also makes the check for
 /// another entry for the same board safe.
+#[allow(clippy::too_many_arguments)]
 fn begin(
     store: &Store,
     files: &FirmwareFiles,
@@ -983,7 +1030,11 @@ fn begin(
     build: &str,
     device_id: &str,
     now_ms: i64,
+    attempt: &Attempt,
 ) -> anyhow::Result<Begin> {
+    if attempt.given_up.load(Ordering::SeqCst) {
+        return Ok(Begin::Refused(StartError::Busy));
+    }
     let Ok(image) = files.read(build) else { return Ok(Begin::Refused(StartError::NoFirmware)) };
     let taken = |r: &DeviceRow| r.id != id && r.device_id.as_deref() == Some(device_id) && r.pending_build.is_some();
     if store.devices()?.iter().any(taken) {
@@ -994,6 +1045,14 @@ fn begin(
         return Ok(Begin::Refused(if gone { StartError::NotFound } else { StartError::Busy }));
     }
     // From here edits are refused, so this can't change any more.
-    let same = store.device(id)?.is_some_and(|r| slot.is_for(&r));
-    Ok(if same { Begin::Started(image) } else { Begin::Edited })
+    if store.device(id)?.is_some_and(|r| slot.is_for(&r)) {
+        attempt.began.store(true, Ordering::SeqCst);
+        return Ok(Begin::Started(image));
+    }
+    // Here, as the device's task may be aborted for the edit. If this fails the
+    // next task settles it.
+    if let Err(e) = store.finish_update(id, "failed", EDITED) {
+        tracing::error!(device = id, "device update: {e:#}");
+    }
+    Ok(Begin::Edited)
 }

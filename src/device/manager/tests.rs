@@ -613,12 +613,52 @@ async fn a_device_pinned_meanwhile_to_another_id_is_a_different_device() {
     fake.set(|b| b.delay = s(3));
     h.run();
     tokio::time::sleep(s(1)).await;
-    assert!(h.store.pin_device_id(id, ID_B).unwrap());
+    assert!(h.store.pin_device_id(id, ID_B, ADDR, TOKEN).unwrap());
     tokio::time::sleep(s(4)).await;
     let v = h.view(id).await;
     assert!(!v.online);
     assert_eq!(v.error.as_deref(), Some(DIFFERENT_DEVICE));
     assert_eq!(h.row(id).device_id.as_deref(), Some(ID_B));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_late_answer_from_an_old_address_or_token_is_not_pinned() {
+    let token = TOKEN.replace("sw1_0", "sw1_1");
+    for (address, new_token) in [("10.0.0.7", None), (ADDR, Some(token.as_str()))] {
+        let mut h = harness();
+        let (id, old) = h.add(ADDR, None, idle(1));
+        old.set(|b| b.delay = s(3));
+        lock(&h.fakes).insert("10.0.0.7".into(), Fake::new(DeviceStatus { device_id: ID_B.into(), ..idle(1) }));
+        h.run();
+        tokio::time::sleep(s(1)).await;
+        assert!(h.store.edit_device(id, "Shed", address, new_token).unwrap());
+        tokio::time::sleep(s(4)).await; // no changed() yet
+        assert_eq!(h.row(id).device_id, None, "{address}");
+        h.mgr.changed();
+        tokio::time::sleep(s(4)).await;
+        let want = if new_token.is_some() { ID_A } else { ID_B };
+        assert_eq!(h.row(id).device_id.as_deref(), Some(want));
+        assert!(h.view(id).await.online);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unpinned_device_edited_during_the_check_is_busy_not_another_device() {
+    let mut h = harness();
+    let (id, fake) = h.add(ADDR, None, idle(1));
+    fake.set(|b| b.status = Err(LOST));
+    h.run();
+    tokio::time::sleep(s(1)).await;
+    fake.status_is(idle(1));
+    fake.set(|b| b.delay = s(3));
+    lock(&h.fakes).insert("10.0.0.7".into(), Fake::new(idle(1)));
+    let m = h.mgr.clone();
+    let call = tokio::spawn(async move { m.start_update(id, &build(2)).await });
+    tokio::time::sleep(s(1)).await;
+    assert!(h.store.edit_device(id, "Shed", "10.0.0.7", None).unwrap());
+    assert_eq!(call.await.unwrap(), Err(StartError::Busy));
+    assert_eq!(h.row(id).device_id, None);
+    assert_eq!(fake.count("upload"), 0);
 }
 
 #[tokio::test(start_paused = true)]
@@ -879,6 +919,82 @@ async fn a_device_edited_during_the_check_is_not_uploaded_to() {
     assert_eq!(fake.count("upload"), 0);
 }
 
+/// The end of an update whose row was edited is saved by the step that started
+/// it, which runs to its end even if the device's task is aborted.
+#[test]
+fn an_update_begun_on_an_edited_row_is_ended_in_the_same_step() {
+    let h = harness();
+    let (id, _) = h.add(ADDR, Some(ID_A), idle(1));
+    let slot = Slot::new(&h.row(id));
+    assert!(h.store.edit_device(id, "Shed", "10.0.0.7", None).unwrap());
+    let begun = begin(&h.store, h.mgr.files(), &slot, id, &build(2), ID_A, BASE_MS, &Attempt::default()).unwrap();
+    assert!(matches!(begun, Begin::Edited));
+    assert_eq!(h.state(id), failed(EDITED));
+    assert_eq!(h.row(id).pending_build, None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_update_reported_as_busy_does_not_begin_later() {
+    let (h, id, fake) = one().await;
+    // A long firmware save holds up the start, past the caller's time limit.
+    let held = h.mgr.files_lock.clone().lock_owned().await;
+    let m = h.mgr.clone();
+    let call = tokio::spawn(async move { m.start_update(id, &build(2)).await });
+    tokio::time::sleep(s(30)).await;
+    drop(held);
+    assert_eq!(call.await.unwrap(), Err(StartError::Busy));
+    tokio::time::sleep(s(10)).await;
+    assert_eq!(h.state(id), ("idle".into(), None));
+    assert_eq!(fake.count("upload"), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_update_that_begins_at_the_time_limit_is_not_reported_as_busy() {
+    let (h, id, fake) = one().await;
+    fake.set(|b| b.upload_delay = s(60));
+    // The save that begins the update waits for another writer.
+    let db = rusqlite::Connection::open(h._dir.path().join("t.db")).unwrap();
+    db.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let m = h.mgr.clone();
+    let call = tokio::spawn(async move { m.start_update(id, &build(2)).await });
+    while h.mgr.files_lock.try_lock().is_ok() {
+        tokio::task::yield_now().await;
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    std::thread::sleep(Duration::from_millis(500)); // it is in the store by now
+    tokio::time::advance(s(21)).await;
+    for _ in 0..20 {
+        tokio::task::yield_now().await;
+    }
+    db.execute_batch("ROLLBACK").unwrap();
+    let r = call.await.unwrap();
+    assert_eq!(r, Ok(()), "{:?}", h.state(id));
+    assert_eq!(h.row(id).pending_build, Some(build(2)));
+    tokio::time::sleep(s(1)).await;
+    assert_eq!(fake.count("upload"), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_update_begun_by_a_task_that_then_ends_is_not_reported_as_busy() {
+    let (h, id, _) = one().await;
+    let db = rusqlite::Connection::open(h._dir.path().join("t.db")).unwrap();
+    db.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let m = h.mgr.clone();
+    let call = tokio::spawn(async move { m.start_update(id, &build(2)).await });
+    while h.mgr.files_lock.try_lock().is_ok() {
+        tokio::task::yield_now().await;
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    h.stop.send_replace(true); // ends the task, not what it left running
+    for _ in 0..20 {
+        tokio::task::yield_now().await;
+    }
+    db.execute_batch("ROLLBACK").unwrap();
+    assert_eq!(call.await.unwrap(), Ok(()), "{:?}", h.state(id));
+    assert_eq!(h.row(id).pending_build, Some(build(2)));
+}
+
 #[tokio::test(start_paused = true)]
 async fn not_polled_during_its_upload_and_the_status_comes_right_before() {
     let (h, id, fake) = one().await;
@@ -1130,6 +1246,141 @@ async fn a_clock_jump_ends_nothing() {
     h.clock.store(400 * 86_400_000, Ordering::SeqCst);
     tokio::time::sleep(s(60)).await;
     assert_eq!(h.state(id).0, "trial");
+}
+
+const DAY_MS: i64 = 24 * 3600 * 1000;
+
+/// A device that can't be reached and an update that began `ago_ms` ago, with
+/// the manager running.
+fn unreachable_since(ago_ms: i64) -> (H, i64) {
+    let mut h = harness();
+    let (id, fake) = h.add(ADDR, Some(ID_A), idle(1));
+    fake.set(|b| b.status = Err(LOST));
+    h.store.begin_update(id, &build(2), BASE_MS - ago_ms).unwrap();
+    h.run();
+    (h, id)
+}
+
+#[test]
+fn giving_up_does_not_claim_that_the_update_failed() {
+    assert!(GAVE_UP.starts_with("gave up waiting: "));
+    assert!(!GAVE_UP.contains("fail"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_24_hours_go_on_through_restarts() {
+    let (mut h, id) = unreachable_since(0);
+    for hour in 1..24 {
+        tokio::time::sleep(s(3600)).await;
+        assert_eq!(h.state(id), ("uploading".into(), None), "{hour}");
+        h.stop().await;
+        h.run();
+    }
+    tokio::time::sleep(s(3590)).await;
+    assert_eq!(h.state(id).0, "uploading");
+    tokio::time::sleep(s(20)).await;
+    assert_eq!(h.state(id), failed(GAVE_UP));
+    assert!(h.store.delete_device(id).unwrap());
+}
+
+#[tokio::test(start_paused = true)]
+async fn after_a_restart_it_is_watched_for_15_minutes_before_giving_up() {
+    for days in [1, 2, 400] {
+        let (mut h, id) = unreachable_since(days * DAY_MS);
+        tokio::time::sleep(s(890)).await;
+        assert_eq!(h.state(id), ("uploading".into(), None));
+        // Another restart: this process has to see it for itself.
+        h.stop().await;
+        h.run();
+        tokio::time::sleep(s(890)).await;
+        assert_eq!(h.state(id), ("uploading".into(), None));
+        tokio::time::sleep(s(20)).await;
+        assert_eq!(h.state(id), failed(GAVE_UP));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_sign_of_life_starts_the_15_minutes_again() {
+    let mut h = harness();
+    let (id, fake) = h.add(ADDR, Some(ID_A), idle(1));
+    fake.set(|b| b.status = Err(LOST));
+    h.store.begin_update(id, &build(2), BASE_MS - 2 * DAY_MS).unwrap();
+    h.store.set_update_state(id, "restarting").unwrap();
+    h.run();
+    tokio::time::sleep(s(600)).await;
+    fake.set(|b| b.script = VecDeque::from([Ok(idle(1))]));
+    tokio::time::sleep(s(890)).await;
+    assert_eq!(h.state(id), ("restarting".into(), None));
+    tokio::time::sleep(s(20)).await;
+    assert_eq!(h.state(id), failed(GAVE_UP));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_clock_behind_the_start_does_not_give_up_early() {
+    let (h, id) = unreachable_since(0);
+    h.clock.store(-400 * DAY_MS, Ordering::SeqCst);
+    tokio::time::sleep(s(26 * 3600)).await;
+    assert_eq!(h.state(id), ("uploading".into(), None));
+    // Set right: more than 24 hours, and seen unreachable for long enough.
+    h.clock.store(0, Ordering::SeqCst);
+    tokio::time::sleep(s(6)).await;
+    assert_eq!(h.state(id), failed(GAVE_UP));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_clock_that_jumps_forward_still_leaves_15_minutes() {
+    let (h, id) = unreachable_since(0);
+    h.clock.store(400 * DAY_MS, Ordering::SeqCst);
+    tokio::time::sleep(s(890)).await;
+    assert_eq!(h.state(id), ("uploading".into(), None));
+    tokio::time::sleep(s(20)).await;
+    assert_eq!(h.state(id), failed(GAVE_UP));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_start_time_at_the_end_of_the_range_is_not_early_either() {
+    let (h, id) = unreachable_since(BASE_MS - i64::MAX);
+    tokio::time::sleep(s(3600)).await;
+    assert_eq!(h.state(id), ("uploading".into(), None));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_late_trial_is_not_given_up_on_though_24_hours_have_passed() {
+    let mut h = harness();
+    let (id, fake) = h.add(ADDR, Some(ID_A), idle(1));
+    fake.set(|b| b.status = Err(LOST));
+    h.store.begin_update(id, &build(2), BASE_MS - 2 * DAY_MS).unwrap();
+    h.run();
+    tokio::time::sleep(s(890)).await;
+    fake.status_is(trial(2));
+    tokio::time::sleep(s(650)).await;
+    assert_eq!(h.state(id), ("trial".into(), None));
+    fake.status_is(st(2, 2, UpdateResult::Confirmed));
+    tokio::time::sleep(s(6)).await;
+    assert_eq!(h.state(id).0, "confirmed");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_save_of_the_state_does_not_stop_the_dry_run() {
+    for (state, finish) in [("trial", false), ("confirmed", true)] {
+        let mut h = harness();
+        let (id, fake) = h.add(ADDR, Some(ID_A), DeviceStatus { dry_run_ok: false, ..trial(2) });
+        h.store.begin_update(id, &build(2), BASE_MS).unwrap();
+        if finish {
+            // Another build on trial, and nothing more to learn: saving the end fails.
+            fake.status_is(DeviceStatus { dry_run_ok: false, ..trial(3) });
+        }
+        let db = rusqlite::Connection::open(h._dir.path().join("t.db")).unwrap();
+        db.execute_batch("CREATE TRIGGER no BEFORE UPDATE ON devices BEGIN SELECT RAISE(ABORT, 'disk full'); END").unwrap();
+        h.run();
+        tokio::time::sleep(s(100)).await;
+        assert_eq!(h.state(id), ("uploading".into(), None), "{state}");
+        assert_eq!(fake.count("dry"), 4, "{state}");
+        assert!(fake.count("status") >= 20, "still every 5 s");
+        db.execute_batch("DROP TRIGGER no").unwrap();
+        tokio::time::sleep(s(6)).await;
+        assert_eq!(h.state(id).0, if finish { "failed" } else { "trial" });
+    }
 }
 
 #[tokio::test(start_paused = true)]

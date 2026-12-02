@@ -176,10 +176,11 @@ The spare slot normally holds the previous firmware, which is what the crash saf
 | Updated | The new version was confirmed |
 | Update failed and was undone | The old version came back |
 | Update failed: … | The reason follows |
+| Gave up waiting: … | The device couldn't be reached, so nobody knows how the update ended. Once it is back, its version shows which firmware it runs |
 
 While an update is in progress the device can't be edited, removed or updated again.
 - For a device that can be reached this usually ends within about 15 minutes.
-- A device that **can't be reached keeps its entry locked for up to 24 hours**. The 24 hours start again whenever Shedwatch restarts (saving some settings does that), and there is no button yet to give up sooner. Bring the device back online to end it sooner.
+- A device that **can't be reached keeps its entry locked for up to 24 hours** from the start of the update. Restarting Shedwatch doesn't start the 24 hours again, but after a restart it gives the device at least 15 minutes to answer. If the clock was set back, the lock lasts until the clock has caught up. There is no button yet to give up sooner; bring the device back online to end it sooner.
 - If the device's **address changes during an update**, the entry can't be corrected until then. This is the main reason for a DHCP reservation.
 
 ## When something goes wrong
