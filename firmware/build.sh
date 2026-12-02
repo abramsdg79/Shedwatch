@@ -3,22 +3,30 @@
 # ESP-IDF when IDF_PATH is set (run its export.sh first).
 #
 # Options:
-#   --key PATH          signing key, created if missing
-#                       (default ~/.shedwatch/esp32-signing-key.pem)
+#   --key PATH          signing key (default ~/.shedwatch/esp32-signing-key.pem,
+#                       created if missing)
+#   --generate-key      also create the --key file if missing
 #   --test-image NAME   build a deliberately faulty image into dist-<name>;
 #                       names are in main/Kconfig.projbuild
 set -euo pipefail
 
 IMAGE=espressif/idf:v5.5.1
 key=$HOME/.shedwatch/esp32-signing-key.pem
+explicit=0
+generate_key=0
 test_image=NONE
 while [ $# -gt 0 ]; do
   case $1 in
-    --key) key=${2:?--key needs a path}; shift 2 ;;
+    --key) key=${2:?--key needs a path}; explicit=1; shift 2 ;;
+    --generate-key) generate_key=1; shift ;;
     --test-image) test_image=${2:?--test-image needs a name}; shift 2 ;;
     *) echo "unknown option: $1" >&2; exit 2 ;;
   esac
 done
+if [ "$explicit" = 1 ] && [ "$generate_key" = 0 ] && [ ! -e "$key" ]; then
+  echo "No signing key at $key. Pass --generate-key to create one." >&2
+  exit 1
+fi
 
 here=$(cd "$(dirname "$0")" && pwd)
 key_dir=$(dirname "$key")

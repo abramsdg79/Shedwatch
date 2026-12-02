@@ -2,22 +2,31 @@
 # ESP-IDF when IDF_PATH is set (run its export.ps1 first).
 #
 # Options:
-#   --key PATH          signing key, created if missing
-#                       (default %USERPROFILE%\.shedwatch\esp32-signing-key.pem)
+#   --key PATH          signing key (default
+#                       %USERPROFILE%\.shedwatch\esp32-signing-key.pem, created
+#                       if missing)
+#   --generate-key      also create the --key file if missing (or -GenerateKey)
 #   --test-image NAME   build a deliberately faulty image into dist-<name>;
 #                       names are in main/Kconfig.projbuild
 $ErrorActionPreference = 'Stop'
 
 $image = 'espressif/idf:v5.5.1'
 $key = Join-Path $env:USERPROFILE '.shedwatch\esp32-signing-key.pem'
+$explicit = $false
+$generateKey = $false
 $testImage = 'NONE'
-for ($i = 0; $i -lt $args.Count; $i += 2) {
+for ($i = 0; $i -lt $args.Count; $i++) {
+    if ($args[$i] -in '--generate-key', '-GenerateKey') { $generateKey = $true; continue }
     if ($args[$i] -notin '--key', '--test-image') { throw "unknown option: $($args[$i])" }
     if (-not $args[$i + 1]) { throw "$($args[$i]) needs a value" }
-    if ($args[$i] -eq '--key') { $key = $args[$i + 1] } else { $testImage = $args[$i + 1] }
+    if ($args[$i] -eq '--key') { $key = $args[$i + 1]; $explicit = $true } else { $testImage = $args[$i + 1] }
+    $i++
 }
 
 $key = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($key)
+if ($explicit -and -not $generateKey -and -not (Test-Path -LiteralPath $key)) {
+    throw "No signing key at $key. Pass --generate-key to create one."
+}
 $keyDir = Split-Path $key
 $keyName = Split-Path $key -Leaf
 New-Item -ItemType Directory -Force $keyDir | Out-Null
