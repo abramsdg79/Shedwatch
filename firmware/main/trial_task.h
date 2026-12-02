@@ -8,7 +8,8 @@
 /* Called before anything that could hang, so that a trial always ends.
  * An image whose state is unknown goes on trial. */
 void trial_start(sw_img at_boot);
-/* The crash fallback chose this image and it has been marked valid: no trial. */
+/* No trial: the crash fallback chose this image and it has been marked valid, or
+ * it turned out not to be pending. */
 void trial_skip(void);
 /* NVS, the HTTP server and the spare slot are ready. */
 void trial_init_ok(void);

@@ -19,6 +19,10 @@ CONFIG_SECURE_BOOT_VERIFICATION_KEY="build-key/public.bin"
 
 CONFIG_ESP_TASK_WDT_PANIC=y
 
+# app_main starts Wi-Fi and HTTP, and the crash fallback in it verifies a whole
+# signed image. The default of 3584 bytes leaves little room for that.
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=8192
+
 # A crash must restart the board, or a bad update would never roll back. Verbose
 # logs could contain the Wi-Fi password. (Core dumps aren't built in.)
 CONFIG_ESP_SYSTEM_PANIC_PRINT_REBOOT=y
