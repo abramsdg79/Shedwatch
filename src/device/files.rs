@@ -19,8 +19,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, anyhow, bail};
+use serde::Serialize;
 
-use super::image::{MAX_IMAGE_BYTES, inspect};
+use super::image::{ImageError, MAX_IMAGE_BYTES, inspect};
 use super::proto::is_hex64;
 
 /// Newest files kept after a save (plus any in `keep`).
@@ -33,13 +34,23 @@ const TEMP_ATTEMPTS: usize = 8;
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct FirmwareFile {
     pub build_id: String,
     pub version: String,
     pub size: u64,
     /// The file's modified time, in ms since the Unix epoch.
     pub uploaded_ms: i64,
+}
+
+/// Why a save was refused; nothing was stored. An error from
+/// [`FirmwareFiles::save`] that isn't one of these is an I/O failure.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SaveRefused {
+    #[error(transparent)]
+    Invalid(#[from] ImageError),
+    #[error("firmware {0} is in use by an update and cannot be replaced with different bytes")]
+    InUse(String),
 }
 
 #[derive(Debug, Clone)]
@@ -260,7 +271,7 @@ impl FirmwareFiles {
     /// `keep` can be replaced by different bytes. The file's modified time is
     /// set to `now_ms`.
     pub fn save(&self, bytes: &[u8], now_ms: i64, keep: &[String]) -> anyhow::Result<FirmwareFile> {
-        let info = inspect(bytes).map_err(|e| anyhow!("{e}"))?;
+        let info = inspect(bytes).map_err(SaveRefused::from)?;
         if now_ms < 0 {
             bail!("time before 1970");
         }
@@ -273,7 +284,7 @@ impl FirmwareFiles {
             && Self::is_present(&dest)
             && Self::plain_file_bytes(&dest).as_deref() != Some(bytes)
         {
-            bail!("firmware {} is in use by an update and cannot be replaced with different bytes", info.build_id);
+            return Err(SaveRefused::InUse(info.build_id).into());
         }
         let temp = self.write_temp(bytes, mtime)?;
         if let Err(e) = std::fs::rename(&temp, &dest) {

@@ -386,7 +386,7 @@ fn upload_error_text(e: &DeviceError) -> &'static str {
 }
 
 /// The device's MAC as the firmware prints it: 12 lowercase hex digits.
-fn device_id_ok(id: &str) -> bool {
+pub(crate) fn device_id_ok(id: &str) -> bool {
     id.len() == 12 && id.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
 }
 
@@ -441,6 +441,13 @@ impl DeviceManager {
     /// a call made while an earlier one is being handled is not lost.
     pub fn changed(&self) {
         self.changed.notify_one();
+    }
+
+    /// Whether `changed` was called since the last time this was asked (or
+    /// since the manager last heard of it).
+    #[cfg(test)]
+    pub(crate) async fn take_changed(&self) -> bool {
+        tokio::time::timeout(Duration::ZERO, self.changed.notified()).await.is_ok()
     }
 
     /// Runs a store call off the async threads.

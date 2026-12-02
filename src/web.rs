@@ -6,7 +6,8 @@ use std::convert::Infallible;
 use std::time::Duration;
 
 use axum::body::Bytes;
-use axum::extract::{Path, Query, Request, State};
+use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
+use axum::handler::Handler;
 use axum::middleware::Next;
 use axum::http::{HeaderMap, StatusCode, Uri, header};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
@@ -27,6 +28,8 @@ use crate::forecast::{ForecastService, dashboard_json};
 use crate::auth::Role;
 use crate::poller::{SettingsSnapshot, Tick};
 use crate::store::Store;
+use crate::device::image::MAX_IMAGE_BYTES;
+use crate::web_devices as dev;
 
 #[derive(RustEmbed)]
 #[folder = "web/dist"]
@@ -80,12 +83,18 @@ pub fn router(state: AppState) -> Router {
         .route("/api/info", get(info))
         .route("/api/{*rest}", get(|| async { api_error(StatusCode::NOT_FOUND, "not found") }))
         .route_layer(axum::middleware::from_fn_with_state(state.clone(), require_viewer));
+    // Only the firmware upload has its own body limit: exactly one slot.
     let admin = Router::new()
         .route("/api/config", get(config_get))
         .route("/api/config/discord/test", post(discord_test))
         .route("/api/config/{section}", put(config_put).delete(config_delete))
         .route("/api/auth/user-password", put(user_password_put).delete(user_password_delete))
-        .route("/api/auth/user-sessions", delete(user_sessions_delete));
+        .route("/api/auth/user-sessions", delete(user_sessions_delete))
+        .route("/api/devices", get(dev::devices_list).post(dev::device_add))
+        .route("/api/devices/{id}", put(dev::device_edit).delete(dev::device_remove))
+        .route("/api/devices/{id}/update", post(dev::device_update))
+        .route("/api/firmware", get(dev::firmware_list).post(dev::firmware_add.layer(DefaultBodyLimit::max(MAX_IMAGE_BYTES))))
+        .route("/api/firmware/{build_id}", delete(dev::firmware_remove));
     let public = Router::new()
         .route("/api/ping", get(|| async { Json(json!({ "ok": true })) }))
         .route("/api/auth", get(auth_status))
@@ -112,19 +121,25 @@ async fn info(State(s): State<AppState>) -> Response {
 
 // ---- Settings: admin login and config API ----
 //
-// Writes must carry `Content-Type: application/json` and `X-Shedwatch: 1`: a
+// Writes must carry `Content-Type: application/json` (a firmware upload:
+// `application/octet-stream`) and `X-Shedwatch: 1`: a
 // cross-site page can't send either without a CORS preflight, which this
 // server never grants, so no CSRF. The session cookie is HttpOnly and
 // SameSite=Strict.
 
 /// 403 unless the request is a same-site JSON request from the Settings page.
-fn guard_write(h: &HeaderMap) -> Result<(), Response> {
-    let json = h
+pub(crate) fn guard_write(h: &HeaderMap) -> Result<(), Response> {
+    guard_content(h, "application/json")
+}
+
+/// 403 unless the request has this content type and the `X-Shedwatch` mark.
+pub(crate) fn guard_content(h: &HeaderMap, content_type: &str) -> Result<(), Response> {
+    let typed = h
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.starts_with("application/json"));
+        .is_some_and(|v| v.starts_with(content_type));
     let marked = h.get("x-shedwatch").is_some_and(|v| v == "1");
-    if json && marked { Ok(()) } else { Err(api_error(StatusCode::FORBIDDEN, "forbidden")) }
+    if typed && marked { Ok(()) } else { Err(api_error(StatusCode::FORBIDDEN, "forbidden")) }
 }
 
 /// The connecting peer; unspecified when unknown (tests).
@@ -174,7 +189,7 @@ fn session_role(s: &AppState, h: &HeaderMap) -> Result<Option<Role>, Response> {
 }
 
 /// 401 without a session, 403 for a User.
-fn require_admin(s: &AppState, h: &HeaderMap) -> Result<(), Response> {
+pub(crate) fn require_admin(s: &AppState, h: &HeaderMap) -> Result<(), Response> {
     match session_role(s, h)? {
         Some(Role::Admin) => Ok(()),
         Some(Role::User) => Err(api_error(StatusCode::FORBIDDEN, "admins only")),
@@ -222,7 +237,7 @@ struct PasswordBody {
     code: Option<String>,
 }
 
-fn parse_body<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<T, Response> {
+pub(crate) fn parse_body<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<T, Response> {
     serde_json::from_slice(body).map_err(|_| api_error(StatusCode::BAD_REQUEST, "invalid request body"))
 }
 
@@ -620,11 +635,11 @@ async fn discord_test(State(s): State<AppState>, h: HeaderMap, body: Bytes) -> R
     }
 }
 
-fn api_error(status: StatusCode, msg: &str) -> Response {
+pub(crate) fn api_error(status: StatusCode, msg: &str) -> Response {
     (status, Json(json!({ "error": msg }))).into_response()
 }
 
-fn internal(e: impl std::fmt::Display) -> Response {
+pub(crate) fn internal(e: impl std::fmt::Display) -> Response {
     tracing::error!("web: {e}");
     api_error(StatusCode::INTERNAL_SERVER_ERROR, "internal error")
 }
@@ -863,6 +878,8 @@ mod tests {
     use serde_json::{Value, json};
     use std::time::Duration;
     use tower::ServiceExt;
+
+    mod devices;
 
     struct Fx {
         app: Router,
@@ -1596,6 +1613,14 @@ mod tests {
         ("PUT", "/api/auth/user-password"),
         ("DELETE", "/api/auth/user-password"),
         ("DELETE", "/api/auth/user-sessions"),
+        ("GET", "/api/devices"),
+        ("POST", "/api/devices"),
+        ("PUT", "/api/devices/1"),
+        ("DELETE", "/api/devices/1"),
+        ("POST", "/api/devices/1/update"),
+        ("GET", "/api/firmware"),
+        ("POST", "/api/firmware"),
+        ("DELETE", "/api/firmware/1"),
     ];
     /// (method, path) of the routes anyone may reach.
     const PUBLIC_PATHS: &[(&str, &str)] = &[
@@ -1674,7 +1699,7 @@ mod tests {
     fn router_source() -> &'static str {
         let src = include_str!("web.rs");
         let start = src.find("pub fn router(").unwrap();
-        let len = src[start..].find("\n}\n").unwrap();
+        let len = src[start..].find("\n}").unwrap();
         &src[start..start + len]
     }
 
