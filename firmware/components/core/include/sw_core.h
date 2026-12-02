@@ -63,8 +63,9 @@ typedef enum { SW_TRIAL_WAIT, SW_TRIAL_CONFIRM, SW_TRIAL_REVERT } sw_trial_actio
 void sw_trial_wifi(sw_trial *, uint64_t now_ms, bool up);
 /* Authenticated /status: counts only after 180 s continuous Wi-Fi. */
 void sw_trial_status_request(sw_trial *, uint64_t now_ms);
-/* CONFIRM needs dry_run_ok, status_ok, init_ok and 180 s of continuous Wi-Fi now;
- * otherwise REVERT from 600 s after start_ms; otherwise WAIT (also when not on trial). */
+/* REVERT from 600 s after start_ms, always, even if everything else is met. Before that,
+ * CONFIRM needs dry_run_ok, status_ok, init_ok and 180 s of continuous Wi-Fi now;
+ * otherwise WAIT (also when not on trial). */
 sw_trial_action sw_trial_step(sw_trial *, uint64_t now_ms);
 
 /* Crash fallback: 5 abnormal resets in a row switch slots once. switched is
@@ -79,12 +80,11 @@ void sw_crash_stable(sw_crash *);              /* at 600 s uptime: count = 0 */
 
 /* ssid 1..32 bytes; pass 0 or 8..63; no NUL bytes in either (stored as C strings). */
 bool sw_wifi_valid(const char *ssid, size_t ssid_len, const char *pass, size_t pass_len);
-
 /* Serial frame parser: feed UART bytes one at a time. A frame is a line that
- * starts with "@SW "; its content (without the line end, optional CR removed)
- * is at most 512 bytes. Other lines, and frames containing a NUL byte, are
- * ignored. An overlong frame yields SW_LINE_OVERLONG once; the rest of that
- * line is skipped. */
+ * starts with "@SW "; the whole message, prefix and line end (LF or CRLF)
+ * included, is at most 512 bytes. Other lines, and frames containing a NUL
+ * byte, are ignored. An overlong frame yields SW_LINE_OVERLONG once; the rest
+ * of that line is skipped. */
 #define SW_LINE_MAX 512
 typedef struct {
     char buf[SW_LINE_MAX + 3];

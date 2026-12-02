@@ -201,9 +201,12 @@ static void test_nonce_table(void) {
     /* the 65th is still valid at 69999 (issued at 10064) but the first entries expire at 70000 */
     CHECK(sw_nonce_check(&s, 10000 + 64 + 59999, list[64]));
     CHECK(sw_nonce_consume(&s, 10000 + 59999, list[64]) == SW_NONCE_FULL);
-    sw_nonce_issue(&s, 70000, RND, n);
-    CHECK(sw_nonce_consume(&s, 70000, n) == SW_NONCE_OK);          /* expired entries are reused */
-    CHECK(sw_nonce_consume(&s, 70000, n) == SW_NONCE_BAD);
+    /* at 70000 only list[0] has expired; its slot comes before the live entries.
+     * A replay of a live one must still be BAD while that slot is free for reuse. */
+    CHECK(sw_nonce_consume(&s, 70000, list[5]) == SW_NONCE_BAD);
+    CHECK(sw_nonce_consume(&s, 70000, list[64]) == SW_NONCE_OK);   /* the 65th works after expiry */
+    CHECK(sw_nonce_consume(&s, 70000, list[64]) == SW_NONCE_BAD);
+    CHECK(sw_nonce_consume(&s, 70000, list[5]) == SW_NONCE_BAD);
     /* an expired nonce stays bad, it cannot be replayed once its slot is reused */
     CHECK(sw_nonce_consume(&s, 70001, list[0]) == SW_NONCE_BAD);
 }
@@ -262,12 +265,15 @@ static void test_trial(void) {
     t.wifi = true; t.wifi_since_ms = 9000;                        /* wifi_since in the future */
     sw_trial_status_request(&t, 4000);
     CHECK(!t.status_ok);
-    /* confirmation wins over the deadline when everything is met */
-    memset(&t, 0, sizeof t);
-    t.trial = true; t.init_ok = t.dry_run_ok = true; t.start_ms = 0;
-    sw_trial_wifi(&t, 300000, true);
-    sw_trial_status_request(&t, 480000);
-    CHECK(sw_trial_step(&t, 600000) == SW_TRIAL_CONFIRM);
+    /* everything met: CONFIRM before the deadline, REVERT from 600 s on, however late the first step */
+    static const uint64_t at[] = {599999, 600000, 700000};
+    for (int k = 0; k < 3; k++) {
+        memset(&t, 0, sizeof t);
+        t.trial = true; t.init_ok = t.dry_run_ok = true; t.start_ms = 0;
+        sw_trial_wifi(&t, 300000, true);
+        sw_trial_status_request(&t, 480000);
+        CHECK(sw_trial_step(&t, at[k]) == (k == 0 ? SW_TRIAL_CONFIRM : SW_TRIAL_REVERT));
+    }
     /* not on trial: nothing happens */
     memset(&t, 0, sizeof t);
     CHECK(sw_trial_step(&t, 9999999) == SW_TRIAL_WAIT);
@@ -387,24 +393,24 @@ static void test_line(void) {
     feeds(&l, "@SW {}\n");
     CHECK(frames == 1);
 
-    /* 512 bytes is the most: 4 prefix + 508 payload */
+    /* the whole message, "@SW " and line end included, is at most 512 bytes */
     char buf[1400];
     memset(buf, 'x', sizeof buf);
     memcpy(buf, "@SW ", 4);
     reset_counts();
-    feed(&l, buf, 512); feeds(&l, "\n");
-    CHECK(frames == 1 && got_len == 508 && overlongs == 0);
+    feed(&l, buf, 511); feeds(&l, "\n");                          /* 512 in total */
+    CHECK(frames == 1 && got_len == 507 && overlongs == 0);
     reset_counts();
-    feed(&l, buf, 512); feeds(&l, "\r\n");
-    CHECK(frames == 1 && got_len == 508 && overlongs == 0);
-    /* 513 is too long, reported once, at any longer length too */
+    feed(&l, buf, 510); feeds(&l, "\r\n");                        /* 512 in total */
+    CHECK(frames == 1 && got_len == 506 && overlongs == 0);
+    /* 513 or more is too long, reported once */
     static const size_t lens[] = {513, 514, 515, 600, 1400};
     for (size_t k = 0; k < sizeof lens / sizeof lens[0]; k++) {
         reset_counts();
-        feed(&l, buf, lens[k]); feeds(&l, "\n");
+        feed(&l, buf, lens[k] - 1); feeds(&l, "\n");
         CHECK(frames == 0 && overlongs == 1);
         reset_counts();
-        feed(&l, buf, lens[k]); feeds(&l, "\r\n");
+        feed(&l, buf, lens[k] - 2); feeds(&l, "\r\n");
         CHECK(frames == 0 && overlongs == 1);
         /* resynchronised: the next line is parsed normally */
         feeds(&l, "@SW {\"ok\":1}\n");

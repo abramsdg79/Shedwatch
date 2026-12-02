@@ -23,7 +23,7 @@ void sw_trial_status_request(sw_trial *t, uint64_t now_ms) {
 
 sw_trial_action sw_trial_step(sw_trial *t, uint64_t now_ms) {
     if (!t || !t->trial) return SW_TRIAL_WAIT;
-    if (t->dry_run_ok && t->status_ok && t->init_ok && wifi_stable(t, now_ms)) return SW_TRIAL_CONFIRM;
     if (since(now_ms, t->start_ms) >= SW_TRIAL_DEADLINE_MS) return SW_TRIAL_REVERT;
+    if (t->dry_run_ok && t->status_ok && t->init_ok && wifi_stable(t, now_ms)) return SW_TRIAL_CONFIRM;
     return SW_TRIAL_WAIT;
 }
