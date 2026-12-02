@@ -52,14 +52,34 @@ class Device:
                 c.putheader(k, v)
             try:
                 c.endheaders()
-                for i in range(0, len(body), 4096):
-                    c.send(body[i:i + 4096])
+                self.send_until_answered(c.sock, body)
             except (ConnectionError, TimeoutError):
                 pass  # it may have answered and closed
             r = c.getresponse()
             return r.status, r.headers, r.read()
         finally:
             c.close()
+
+    @staticmethod
+    def send_until_answered(sock, body):
+        """Sends the body, but stops as soon as there is something to read. A device that refuses early answers
+        at once and closes soon after with the body unread; that resets the connection, and a client that is
+        still sending then loses the reply (Windows drops received data on a reset)."""
+        timeout, body = sock.gettimeout(), memoryview(body)
+        sock.setblocking(False)
+        try:
+            while body:
+                readable, writable, _ = select.select([sock], [sock], [], timeout)
+                if readable:
+                    return
+                if not writable:
+                    raise TimeoutError("the device stopped reading")
+                try:
+                    body = body[sock.send(body[:4096]):]
+                except BlockingIOError:
+                    pass
+        finally:
+            sock.settimeout(timeout)
 
     def nonce(self):
         status, headers, body = self.raw("GET", "/api/v1/nonce")
