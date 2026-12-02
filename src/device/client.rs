@@ -536,13 +536,13 @@ mod tests {
     async fn status_uses_the_short_timeout() {
         let s = MockServer::start().await;
         nonce_mock(&s).await;
-        Mock::given(path("/api/v1/status")).respond_with(Delayed(dev(200, STATUS, Sign::Good), Duration::from_secs(3))).mount(&s).await;
+        Mock::given(path("/api/v1/status")).respond_with(Delayed(dev(200, STATUS, Sign::Good), Duration::from_secs(60))).mount(&s).await;
         // The upload limit and the total are long, so only the request limit can stop it.
-        let c = timed(&s, 300, 60_000, 1_000);
+        let c = timed(&s, 1_000, 300_000, 300_000);
         let start = std::time::Instant::now();
         assert!(matches!(c.status().await, Err(DeviceError::Unreachable)));
         let took = start.elapsed();
-        assert!(took >= Duration::from_millis(250) && took < Duration::from_millis(800), "{took:?}");
+        assert!(took >= Duration::from_millis(900) && took < Duration::from_secs(30), "{took:?}");
         assert_eq!(count(&s, "/api/v1/nonce").await, 1);
         assert_eq!(count(&s, "/api/v1/status").await, 1);
     }
@@ -573,8 +573,12 @@ mod tests {
 
     #[tokio::test]
     async fn status_is_bounded_as_a_whole_including_a_401_retry() {
-        let d = Duration::from_millis(200);
-        for (total_ms, ok) in [(5_000, true), (500, false)] {
+        let d = Duration::from_millis(400);
+        // Four requests of at least 400 ms each, every one well inside its own 60 s
+        // limit: more than the 1.2 s limit, though neither attempt alone is. The
+        // last reply of the third case comes so late that the limit must cut it off.
+        let late = Duration::from_secs(60);
+        for (total_ms, last, ok) in [(300_000, d, true), (1_200, d, false), (1_200, late, false)] {
             let s = MockServer::start().await;
             Mock::given(path("/api/v1/nonce"))
                 .respond_with(ResponseTemplate::new(200).set_body_string(format!(r#"{{"nonce":"{NONCE}"}}"#)).set_delay(d))
@@ -582,15 +586,14 @@ mod tests {
                 .await;
             let unauthorized = ResponseTemplate::new(401).set_body_string(r#"{"error":"unauthorized"}"#).set_delay(d);
             Mock::given(path("/api/v1/status")).respond_with(unauthorized).up_to_n_times(1).mount(&s).await;
-            Mock::given(path("/api/v1/status")).respond_with(Delayed(dev(200, STATUS, Sign::Good), d)).mount(&s).await;
-            // Four requests of 200 ms each, every one well inside its own 1 s limit.
+            Mock::given(path("/api/v1/status")).respond_with(Delayed(dev(200, STATUS, Sign::Good), last)).mount(&s).await;
             let start = std::time::Instant::now();
-            let r = timed(&s, 1_000, 5_000, total_ms).status().await;
+            let r = timed(&s, 60_000, 300_000, total_ms).status().await;
             if ok {
                 r.unwrap();
             } else {
                 assert!(matches!(r, Err(DeviceError::Unreachable)), "{r:?}");
-                assert!(start.elapsed() < Duration::from_millis(700), "{:?}", start.elapsed());
+                assert!(start.elapsed() < Duration::from_secs(30), "{:?}", start.elapsed());
             }
         }
     }
