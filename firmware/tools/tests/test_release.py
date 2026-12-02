@@ -358,7 +358,7 @@ def test_a_dist_of_another_version_is_refused(rel, repo):
 
 def test_a_dist_of_another_project_is_refused(rel, repo):
     repo.project = repo.app_project = "other"
-    refused(rel, repo, "holds other", built=True)
+    refused(rel, repo, "holds 'other'", built=True)
 
 
 @pytest.mark.parametrize("field", ["app_version", "app_project"])

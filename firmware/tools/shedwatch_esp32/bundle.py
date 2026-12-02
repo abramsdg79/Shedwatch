@@ -15,8 +15,11 @@ NVS_START, NVS_END = 0x9000, 0xF000  # Wi-Fi and token live here; flashing must 
 MANIFEST = "manifest.json"
 MAX_MANIFEST = 64 * 1024
 MAX_FILE = SLOT_SIZE
+PROJECT = "shedwatch-esp32"
 APP = "shedwatch-esp32.bin"
-REQUIRED = ("bootloader.bin", "partition-table.bin", "ota_data_initial.bin", APP)
+# Where each file belongs; the same for every bundle (see firmware/partitions.csv)
+OFFSETS = {"bootloader.bin": 0x1000, "partition-table.bin": 0x8000, "ota_data_initial.bin": 0xF000, APP: 0x20000}
+REQUIRED = tuple(OFFSETS)
 _SHA = re.compile(r"[0-9a-f]{64}")
 
 
@@ -199,8 +202,16 @@ def _parse(read):
         if f.offset < NVS_END and f.end > NVS_START:
             raise BundleError(f"{f.name} would overwrite the settings area (Wi-Fi and token) at 0x9000-0xEFFF.")
 
+    for f in files:
+        if f.offset != OFFSETS[f.name]:
+            raise BundleError(f"{f.name} is for flash offset {f.offset:#x}, but belongs at {OFFSETS[f.name]:#x}.")
+
+    project = _text(manifest, "project")
+    if project != PROJECT:
+        raise BundleError(f"The bundle holds {project[:40]!r}, not {PROJECT}.")
+
     ordered = tuple(sorted(files, key=lambda f: REQUIRED.index(f.name)))
     return Bundle(
-        project=_text(manifest, "project"), version=_text(manifest, "version"),
+        project=project, version=_text(manifest, "version"),
         build_id=_text(manifest, "build_id"), git=_text(manifest, "git"), chip="esp32", files=ordered,
     )

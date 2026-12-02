@@ -2,6 +2,7 @@ import hashlib
 import json
 import stat
 import zipfile
+from pathlib import Path
 
 import pytest
 from bundles import make_files, make_manifest, write_dir, write_zip
@@ -121,6 +122,46 @@ def test_bad_offset(tmp_path, offset):
     d = bad_manifest(tmp_path, lambda m: m["files"][0].__setitem__("offset", offset))
     with pytest.raises(BundleError):
         bundle.load(d)
+
+
+@pytest.mark.parametrize("file, offset", [
+    (0, 0x0), (0, 0x2000), (1, 0x12000), (2, 0x10000), (2, 0x11000), (3, 0x30000), (3, 0x21000), (3, 0x1A0000)])
+@pytest.mark.parametrize("write", [write_dir, write_zip])
+def test_a_file_at_another_offset_is_refused(tmp_path, write, file, offset):
+    files = make_files()
+    m = make_manifest(files)
+    m["files"][file]["offset"] = offset
+    with pytest.raises(BundleError, match="belongs at|invalid flash offset"):
+        bundle.load(write(tmp_path / "b", files, m))
+
+
+def test_two_files_that_swapped_places_are_refused(tmp_path):
+    def swap(m):
+        m["files"][1]["offset"], m["files"][3]["offset"] = 0x20000, 0x8000
+
+    files = {**make_files(), "shedwatch-esp32.bin": bytes(3072)}  # so that neither overlaps anything
+    m = make_manifest(files)
+    swap(m)
+    with pytest.raises(BundleError, match="belongs at"):
+        bundle.load(write_dir(tmp_path / "d", files, m))
+
+
+@pytest.mark.parametrize("project", ["", "other", "shedwatch-esp32 ", "Shedwatch-ESP32", "shedwatch-esp32\x00"])
+@pytest.mark.parametrize("write", [write_dir, write_zip])
+def test_another_project_is_refused(tmp_path, write, project):
+    files = make_files()
+    with pytest.raises(BundleError, match="not shedwatch-esp32"):
+        bundle.load(write(tmp_path / "b", files, make_manifest(files, project=project)))
+
+
+def test_the_offsets_are_those_of_the_build():
+    """As in partitions.csv; the bootloader's and the table's are ESP-IDF's."""
+    firmware = Path(__file__).resolve().parents[2]
+    rows = [[c.strip() for c in l.split(",")] for l in (firmware / "partitions.csv").read_text().splitlines() if l and l[0] != "#"]
+    at = {r[0]: int(r[3], 16) for r in rows}
+    assert bundle.OFFSETS == {
+        "bootloader.bin": 0x1000, "partition-table.bin": 0x8000,
+        "ota_data_initial.bin": at["otadata"], "shedwatch-esp32.bin": at["ota_0"]}
 
 
 @pytest.mark.parametrize("name", ["../bootloader.bin", "/etc/passwd", "C:\\x.bin", "a/b.bin", "..", "evil.bin", "", 5])
