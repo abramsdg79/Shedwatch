@@ -56,7 +56,7 @@ export function shouldRecreate(readyState: number, silentMs: number): boolean {
   return readyState === 2 /* EventSource.CLOSED */ || silentMs > SILENCE_MS
 }
 
-export const live = $state<LiveState>({
+const EMPTY: LiveState = {
   tick: null,
   connected: false,
   lastTickAt: null,
@@ -65,23 +65,37 @@ export const live = $state<LiveState>({
   drawBuf: [],
   dischargeBuf: [],
   gridDownAt: null,
-})
+}
+
+export const live = $state<LiveState>({ ...EMPTY })
 
 let attempt = 0
 let started = false
+/** The pending poll while logged out, so a login can cut it short. */
+let loginWait: ReturnType<typeof setTimeout> | null = null
 
-/** Opens the live stream; safe to call again. */
+/** Opens the live stream; safe to call again. Called again after a login, it reconnects at once. */
 export function startLive() {
-  if (started) return
-  started = true
-  start()
+  if (!started) {
+    started = true
+    start()
+  } else if (loginWait !== null && canView(session.status)) {
+    clearTimeout(loginWait)
+    loginWait = null
+    start()
+  }
 }
 
 function start() {
+  loginWait = null
   if (typeof EventSource === 'undefined') return
-  // A logged-out viewer reconnects once the session says they may view.
+  // A logged-out viewer reconnects once the session says they may view
+  // (polled at the base delay; a login calls startLive to skip the wait).
+  // What was shown before the logout is not kept.
   if (!canView(session.status)) {
-    setTimeout(start, retryDelay(attempt++))
+    attempt = 0
+    if (live.tick !== null || live.reading !== null) Object.assign(live, { ...EMPTY, drawBuf: [], dischargeBuf: [] })
+    loginWait = setTimeout(start, retryDelay(attempt))
     return
   }
   const es = new EventSource('/api/live')

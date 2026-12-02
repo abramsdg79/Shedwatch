@@ -14,12 +14,13 @@
   let error = $state<string | null>(null)
   let note = $state<string | null>(null)
 
-  async function run(f: () => Promise<void>) {
+  async function run(f: () => Promise<void>, done: string) {
     busy = true
     error = null
     note = null
     try {
       await f()
+      note = done
       await loadSession()
     } catch (e) {
       error = e instanceof Error ? e.message : String(e)
@@ -35,15 +36,19 @@
       note = null
       return
     }
-    run(async () => {
-      await settingsApi.setUserPassword(password)
-      password = confirmation = ''
-    })
+    const changing = locked
+    run(
+      async () => {
+        await settingsApi.setUserPassword(password)
+        password = confirmation = ''
+      },
+      changing ? 'User password changed. Every User device has been logged out.' : 'User password set.',
+    )
   }
 
   function remove() {
     if (!confirm('Remove the User password? Anyone who can reach the address will be able to see the dashboard.')) return
-    run(() => settingsApi.removeUserPassword().then(() => {}))
+    run(() => settingsApi.removeUserPassword().then(() => {}), 'User password removed.')
   }
 </script>
 
@@ -63,7 +68,7 @@
     {#if note}<p class="ok" role="status">{note}</p>{/if}
     <div class="actions">
       {#if locked}
-        <button type="button" disabled={busy} onclick={() => run(() => settingsApi.logoutUsers().then(() => {}))}
+        <button type="button" disabled={busy} onclick={() => run(() => settingsApi.logoutUsers().then(() => {}), 'All User devices logged out.')}
           >Log out all User devices</button
         >
         <button type="button" disabled={busy} onclick={remove}>Remove User password</button>

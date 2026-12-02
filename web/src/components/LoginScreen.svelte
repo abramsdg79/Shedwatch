@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { loadSession } from '../lib/session.svelte'
+  import { canView, loadSession, session } from '../lib/session.svelte'
   import { settingsApi } from '../lib/settingsApi'
 
   let password = $state('')
@@ -14,6 +14,12 @@
       await settingsApi.login(password)
       password = ''
       await loadSession()
+      // Logged in, but the status that would open the dashboard didn't load.
+      if (!canView(session.status)) {
+        formError = session.error
+          ? `Logged in, but couldn't load the dashboard (${session.error}); try again.`
+          : "Logged in, but couldn't load the dashboard; try again."
+      }
     } catch (err) {
       formError = err instanceof Error ? err.message : String(err)
     } finally {
