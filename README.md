@@ -178,6 +178,15 @@ Reads the inverter once and prints values; compare with the inverter screen (che
 ## Uninstall
 `sudo make uninstall` removes the binary, unit and udev rule, but keeps `/etc/shedwatch` and `/var/lib/shedwatch`.
 
+## Illusions of grandeur
+*(Future development.)* The big idea is to read inverters over Wi-Fi, through small ESP32 devices, instead of needing the Shedwatch machine wired to the inverter. **None of this exists yet.**
+
+- **On the ESP32:** a small service that connects to an inverter, joins the Wi-Fi network and exposes the inverter's data through an API, protected by access keys/tokens.
+- **In Shedwatch:** settings to add one or more ESP32 devices, each with its address and access key/token. Shedwatch would collect from them periodically.
+- **One or more inverters:** so systems with several inverters can be monitored by a single running Shedwatch.
+
+When, or whether, this happens depends on time, components and other systems to test with.
+
 ## Licence
 MIT, see [LICENSE](LICENSE). Exception: the patched kernel driver in [deploy/uport1150-rs485/](deploy/uport1150-rs485/) is GPL-2.0-or-later, like the Linux driver it is based on (see its [COPYING](deploy/uport1150-rs485/COPYING)).
 

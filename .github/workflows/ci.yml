@@ -1,0 +1,47 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: System packages
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends build-essential pkg-config libudev-dev
+      - name: Rust toolchain
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+      - name: Web install
+        working-directory: web
+        run: npm ci
+      - name: Web type check
+        working-directory: web
+        run: npm run check
+      - name: Web tests
+        working-directory: web
+        run: npm test
+      - name: Web build
+        working-directory: web
+        run: npm run build
+      - name: Rust tests
+        run: cargo test --locked
+      - name: Deploy script tests
+        run: ./deploy/test-prune.sh && ./deploy/test-migrate.sh
