@@ -45,3 +45,65 @@ jobs:
         run: cargo test --locked
       - name: Deploy script tests
         run: ./deploy/test-prune.sh && ./deploy/test-migrate.sh
+
+  firmware-host:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Firmware host tests
+        run: |
+          cmake -S firmware/test_host -B "$RUNNER_TEMP/host"
+          cmake --build "$RUNNER_TEMP/host"
+          ctest --test-dir "$RUNNER_TEMP/host" --output-on-failure
+
+  firmware-tool:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            python: '3.10'
+          - os: ubuntu-latest
+            python: '3.13'
+          - os: windows-latest
+            python: '3.13'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install
+        run: python -m pip install ./firmware/tools "pytest>=8,<10"
+      - name: Flash tool and release tests
+        run: python -m pytest firmware/tools
+
+  firmware-build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      # Signed with a key made here and thrown away. build.sh runs in the pinned
+      # espressif/idf image, and fails if the signed app doesn't fit a slot.
+      - name: Firmware build and size check
+        run: ./firmware/build.sh --key "$RUNNER_TEMP/throwaway-key/key.pem" --generate-key
+      - name: Delete the key
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/throwaway-key"
+      - name: Check the bundle as the flash tool does
+        working-directory: firmware/tools
+        run: python3 -c "from shedwatch_esp32 import bundle; b = bundle.load('../dist'); print(b.version, b.build_id)"

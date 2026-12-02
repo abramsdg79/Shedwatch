@@ -7,3 +7,30 @@ The files in deploy/uport1150-rs485/ are a modified copy of the
 Linux kernel's ti_usb_3410_5052 driver and are licensed under the GNU General
 Public License, version 2 or later (GPL-2.0-or-later). See
 deploy/uport1150-rs485/COPYING. The MIT licence does not apply to them.
+
+The ESP32 firmware in firmware/ is MIT, but when built (including in releases)
+its bootloader and app also contain the following, whose notices and licence
+texts are in firmware/THIRD-PARTY-LICENSES.txt:
+
+- ESP-IDF v5.5.1, including its prebuilt Wi-Fi and PHY libraries:
+  Copyright Espressif Systems, Apache-2.0
+- Mbed TLS: The Mbed TLS Contributors, used under Apache-2.0
+- FreeRTOS: Copyright Amazon.com, Inc. or its affiliates, MIT
+- Xtensa code and HAL: Copyright Tensilica Inc. and Cadence Design Systems,
+  Inc., MIT
+- HTTP parser: Copyright Igor Sysoev, Joyent, Inc. and other Node
+  contributors, MIT
+- lwIP: Copyright Swedish Institute of Computer Science and others, BSD
+- wpa_supplicant: Copyright Jouni Malinen and contributors, BSD
+- FreeBSD net80211 (in the Wi-Fi library): Copyright Sam Leffler, Errno
+  Consulting, BSD
+- Newlib: several holders, BSD and similar
+- TLSF allocator: Copyright Matthew Conte, BSD-3-Clause
+- UBSAN runtime: Copyright Linaro Limited and Jiří Zárevúcky, BSD-2-Clause
+- fast-pbkdf2 (in ESP-IDF's wpa_supplicant): Joseph Birr-Pixton, CC0
+- libgcc: Free Software Foundation, GPL-3.0 with the GCC Runtime Library
+  Exception, which lets it be linked into this firmware
+
+The flash tool in firmware/tools/ doesn't contain its dependencies. It runs
+esptool (GPL-2.0-or-later) as a separate program and uses pyserial
+(BSD-3-Clause); pip installs both from their own projects.
