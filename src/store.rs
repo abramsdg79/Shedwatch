@@ -554,15 +554,21 @@ impl Store {
 
     /// Removes the User password and logs every User out.
     pub fn remove_user_hash(&self) -> anyhow::Result<()> {
-        let conn = self.conn.lock().map_err(|_| anyhow!("store lock poisoned"))?;
-        conn.execute_batch("BEGIN; DELETE FROM passwords WHERE role = 'user'; DELETE FROM sessions WHERE role = 'user'; COMMIT;")?;
+        let mut conn = self.conn.lock().map_err(|_| anyhow!("store lock poisoned"))?;
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM passwords WHERE role = 'user'", [])?;
+        tx.execute("DELETE FROM sessions WHERE role = 'user'", [])?;
+        tx.commit()?;
         Ok(())
     }
 
     /// Removes the Admin password and every session; the User password is kept.
     pub fn reset_admin(&self) -> anyhow::Result<()> {
-        let conn = self.conn.lock().map_err(|_| anyhow!("store lock poisoned"))?;
-        conn.execute_batch("BEGIN; DELETE FROM passwords WHERE role = 'admin'; DELETE FROM sessions; COMMIT;")?;
+        let mut conn = self.conn.lock().map_err(|_| anyhow!("store lock poisoned"))?;
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM passwords WHERE role = 'admin'", [])?;
+        tx.execute("DELETE FROM sessions", [])?;
+        tx.commit()?;
         Ok(())
     }
 

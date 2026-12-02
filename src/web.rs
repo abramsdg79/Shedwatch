@@ -6,11 +6,12 @@ use std::convert::Infallible;
 use std::time::Duration;
 
 use axum::body::Bytes;
-use axum::extract::{Path, Query, State};
+use axum::extract::{Path, Query, Request, State};
+use axum::middleware::Next;
 use axum::http::{HeaderMap, StatusCode, Uri, header};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Response};
-use axum::routing::{get, post, put};
+use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use rust_embed::RustEmbed;
 use serde::Deserialize;
@@ -23,6 +24,7 @@ use crate::clock::now_ms;
 use crate::config::{SystemConfig, Tariff};
 use crate::energy::{Analysis, SLOT_S, analyse};
 use crate::forecast::{ForecastService, dashboard_json};
+use crate::auth::Role;
 use crate::poller::{SettingsSnapshot, Tick};
 use crate::store::Store;
 
@@ -57,9 +59,12 @@ pub struct AppState {
     pub forecast: std::sync::Arc<ForecastService>,
 }
 
+/// Every `/api` route is in exactly one group: `read` (behind the viewing
+/// lock), `admin` (each handler calls `require_admin`) or `public`. The
+/// `every_api_route_is_classified` test counts the `.route` calls here.
 pub fn router(state: AppState) -> Router {
     std::sync::LazyLock::force(&STARTED_MS);
-    Router::new()
+    let read = Router::new()
         .route("/api/latest", get(latest))
         .route("/api/forecast", get(forecast))
         .route("/api/live", get(live))
@@ -70,16 +75,21 @@ pub fn router(state: AppState) -> Router {
         .route("/api/settings/history", get(settings_history))
         .route("/api/health", get(health))
         .route("/api/info", get(info))
-        .route("/api/auth", get(auth_status))
-        .route("/api/auth/setup", post(auth_setup))
-        .route("/api/auth/login", post(auth_login))
-        .route("/api/auth/logout", post(auth_logout))
+        .route("/api/{*rest}", get(|| async { api_error(StatusCode::NOT_FOUND, "not found") }))
+        .route_layer(axum::middleware::from_fn_with_state(state.clone(), require_viewer));
+    let admin = Router::new()
         .route("/api/config", get(config_get))
         .route("/api/config/discord/test", post(discord_test))
         .route("/api/config/{section}", put(config_put).delete(config_delete))
-        .route("/api/{*rest}", get(|| async { api_error(StatusCode::NOT_FOUND, "not found") }))
-        .fallback(static_file)
-        .with_state(state)
+        .route("/api/auth/user-password", put(user_password_put).delete(user_password_delete))
+        .route("/api/auth/user-sessions", delete(user_sessions_delete));
+    let public = Router::new()
+        .route("/api/ping", get(|| async { Json(json!({ "ok": true })) }))
+        .route("/api/auth", get(auth_status))
+        .route("/api/auth/setup", post(auth_setup))
+        .route("/api/auth/login", post(auth_login))
+        .route("/api/auth/logout", post(auth_logout));
+    read.merge(admin).merge(public).fallback(static_file).with_state(state)
 }
 
 /// When this process started serving; changes on every restart.
@@ -137,23 +147,43 @@ fn session_token(h: &HeaderMap) -> Option<String> {
         .filter(|v| !v.is_empty())
 }
 
-fn logged_in(s: &AppState, h: &HeaderMap) -> bool {
-    session_token(h).is_some_and(|t| {
-        s.store.session_role(&crate::auth::token_hash(&t), now_ms()).map(|r| r.is_some()).unwrap_or_else(|e| {
-            tracing::error!("store: session check failed: {e:#}");
-            false
-        })
-    })
+/// The role of the session the request presents, if it is valid. A store
+/// error is the 500 to return.
+fn session_role(s: &AppState, h: &HeaderMap) -> Result<Option<Role>, Response> {
+    let Some(t) = session_token(h) else { return Ok(None) };
+    s.store.session_role(&crate::auth::token_hash(&t), now_ms()).map_err(internal)
 }
 
-fn require_login(s: &AppState, h: &HeaderMap) -> Result<(), Response> {
-    if logged_in(s, h) { Ok(()) } else { Err(api_error(StatusCode::UNAUTHORIZED, "log in first")) }
+/// 401 without a session, 403 for a User.
+fn require_admin(s: &AppState, h: &HeaderMap) -> Result<(), Response> {
+    match session_role(s, h)? {
+        Some(Role::Admin) => Ok(()),
+        Some(Role::User) => Err(api_error(StatusCode::FORBIDDEN, "admins only")),
+        None => Err(api_error(StatusCode::UNAUTHORIZED, "log in first")),
+    }
 }
 
-/// Starts a session and returns the response that sets its cookie.
-fn start_session(s: &AppState) -> Response {
+/// The viewing lock: once a User password exists, the read routes need a
+/// session (either role).
+async fn require_viewer(State(s): State<AppState>, req: Request, next: Next) -> Response {
+    let locked = match s.store.password_hash(Role::User) {
+        Ok(h) => h.is_some(),
+        Err(e) => return internal(e),
+    };
+    if locked {
+        match session_role(&s, req.headers()) {
+            Ok(Some(_)) => {}
+            Ok(None) => return api_error(StatusCode::UNAUTHORIZED, "log in first"),
+            Err(r) => return r,
+        }
+    }
+    next.run(req).await
+}
+
+/// Starts a session with the role and returns the response that sets its cookie.
+fn start_session(s: &AppState, role: Role) -> Response {
     let token = crate::auth::new_token();
-    if let Err(e) = s.store.put_session(&crate::auth::token_hash(&token), crate::auth::Role::Admin, now_ms() + crate::auth::SESSION_MS) {
+    if let Err(e) = s.store.put_session(&crate::auth::token_hash(&token), role, now_ms() + crate::auth::SESSION_MS) {
         return internal(e);
     }
     let cookie = format!(
@@ -186,16 +216,19 @@ fn too_many(wait_s: i64) -> Response {
 }
 
 async fn auth_status(State(s): State<AppState>, h: HeaderMap) -> Response {
-    match s.store.password_hash(crate::auth::Role::Admin) {
-        Ok(hash) => {
-            if hash.is_none() {
-                // Make (and log) the setup code as soon as someone could need it.
-                s.setup_code.get_or_create();
-            }
-            Json(json!({ "setup_needed": hash.is_none(), "logged_in": logged_in(&s, &h) })).into_response()
-        }
-        Err(e) => internal(e),
+    let (admin, user) = match (s.store.password_hash(Role::Admin), s.store.password_hash(Role::User)) {
+        (Ok(a), Ok(u)) => (a, u),
+        (Err(e), _) | (_, Err(e)) => return internal(e),
+    };
+    if admin.is_none() {
+        // Make (and log) the setup code as soon as someone could need it.
+        s.setup_code.get_or_create();
     }
+    let role = match session_role(&s, &h) {
+        Ok(r) => r,
+        Err(r) => return r,
+    };
+    Json(json!({ "setup_needed": admin.is_none(), "locked": user.is_some(), "role": role })).into_response()
 }
 
 /// Creates the admin password. Needs the one-time setup code from the log, so
@@ -210,7 +243,7 @@ async fn auth_setup(State(s): State<AppState>, ext: axum::http::Extensions, h: H
         Ok(b) => b,
         Err(r) => return r,
     };
-    match s.store.password_hash(crate::auth::Role::Admin) {
+    match s.store.password_hash(Role::Admin) {
         Ok(None) => {}
         Ok(Some(_)) => return api_error(StatusCode::CONFLICT, "a password is already set; log in instead"),
         Err(e) => return internal(e),
@@ -229,18 +262,32 @@ async fn auth_setup(State(s): State<AppState>, ext: axum::http::Extensions, h: H
     if b.password.chars().count() < crate::auth::MIN_PASSWORD {
         return api_error(StatusCode::BAD_REQUEST, "the password must be at least 8 characters");
     }
+    let user_hash = match s.store.password_hash(Role::User) {
+        Ok(h) => h,
+        Err(e) => return internal(e),
+    };
     let Ok(_permit) = s.hash_permits.acquire().await else {
         return internal("hash permits closed");
     };
-    let hash = match tokio::task::spawn_blocking(move || crate::auth::hash_password(&b.password)).await {
-        Ok(Ok(h)) => h,
+    let res = tokio::task::spawn_blocking(move || {
+        if user_hash.is_some_and(|u| crate::auth::verify_password(&b.password, &u)) {
+            return Ok(None);
+        }
+        crate::auth::hash_password(&b.password).map(Some)
+    })
+    .await;
+    let hash = match res {
+        Ok(Ok(Some(h))) => h,
+        Ok(Ok(None)) => {
+            return api_error(StatusCode::BAD_REQUEST, "the admin password must be different from the User password");
+        }
         Ok(Err(e)) => return internal(e),
         Err(e) => return internal(e),
     };
     match s.store.set_admin_hash_if_none(&hash) {
         Ok(true) => {
             s.limiter.succeeded(ip);
-            start_session(&s)
+            start_session(&s, Role::Admin)
         }
         Ok(false) => api_error(StatusCode::CONFLICT, "a password is already set; log in instead"),
         Err(e) => internal(e),
@@ -256,11 +303,13 @@ async fn auth_login(State(s): State<AppState>, ext: axum::http::Extensions, h: H
         Ok(b) => b,
         Err(r) => return r,
     };
-    let hash = match s.store.password_hash(crate::auth::Role::Admin) {
-        Ok(Some(h)) => h,
-        Ok(None) => return api_error(StatusCode::CONFLICT, "no password is set yet"),
-        Err(e) => return internal(e),
+    let (admin, user) = match (s.store.password_hash(Role::Admin), s.store.password_hash(Role::User)) {
+        (Ok(a), Ok(u)) => (a, u),
+        (Err(e), _) | (_, Err(e)) => return internal(e),
     };
+    if admin.is_none() && user.is_none() {
+        return api_error(StatusCode::CONFLICT, "no password is set yet");
+    }
     // One attempt at a time: the lockout count is exact and memory bounded.
     let Ok(_permit) = s.hash_permits.acquire().await else {
         return internal("hash permits closed");
@@ -268,16 +317,100 @@ async fn auth_login(State(s): State<AppState>, ext: axum::http::Extensions, h: H
     if let Err(wait) = s.limiter.check(ip, now_ms()) {
         return too_many(wait);
     }
-    let ok = tokio::task::spawn_blocking(move || crate::auth::verify_password(&b.password, &hash))
-        .await
-        .unwrap_or(false);
-    if !ok {
+    // Admin first, so the Admin password always logs in as Admin.
+    let role = tokio::task::spawn_blocking(move || {
+        let matches = |hash: &Option<String>| hash.as_deref().is_some_and(|h| crate::auth::verify_password(&b.password, h));
+        if matches(&admin) {
+            Some(Role::Admin)
+        } else if matches(&user) {
+            Some(Role::User)
+        } else {
+            None
+        }
+    })
+    .await
+    .unwrap_or(None);
+    let Some(role) = role else {
         s.limiter.failed(ip, now_ms());
         tracing::warn!("settings: failed login");
         return api_error(StatusCode::UNAUTHORIZED, "wrong password");
-    }
+    };
     s.limiter.succeeded(ip);
-    start_session(&s)
+    // The session this browser had is replaced, not left behind.
+    if let Some(t) = session_token(&h)
+        && let Err(e) = s.store.delete_session(&crate::auth::token_hash(&t))
+    {
+        return internal(e);
+    }
+    start_session(&s, role)
+}
+
+/// Sets or replaces the shared User (view-only) password; logs every User out.
+async fn user_password_put(State(s): State<AppState>, h: HeaderMap, body: Bytes) -> Response {
+    if let Err(r) = guard_write(&h).and_then(|()| require_admin(&s, &h)) {
+        return r;
+    }
+    let b: PasswordBody = match parse_body(&body) {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    if b.password.chars().count() < crate::auth::MIN_PASSWORD {
+        return api_error(StatusCode::BAD_REQUEST, "the password must be at least 8 characters");
+    }
+    let admin = match s.store.password_hash(Role::Admin) {
+        Ok(h) => h,
+        Err(e) => return internal(e),
+    };
+    let Ok(_permit) = s.hash_permits.acquire().await else {
+        return internal("hash permits closed");
+    };
+    let res = tokio::task::spawn_blocking(move || {
+        if admin.is_some_and(|a| crate::auth::verify_password(&b.password, &a)) {
+            return Ok(None);
+        }
+        crate::auth::hash_password(&b.password).map(Some)
+    })
+    .await;
+    let hash = match res {
+        Ok(Ok(Some(h))) => h,
+        Ok(Ok(None)) => {
+            return api_error(StatusCode::BAD_REQUEST, "the User password must be different from the admin password");
+        }
+        Ok(Err(e)) => return internal(e),
+        Err(e) => return internal(e),
+    };
+    match s.store.set_user_hash(&hash) {
+        Ok(()) => {
+            tracing::info!("settings: User password set");
+            Json(json!({ "ok": true })).into_response()
+        }
+        Err(e) => internal(e),
+    }
+}
+
+/// Removes the User password (viewing opens again) and logs every User out.
+async fn user_password_delete(State(s): State<AppState>, h: HeaderMap) -> Response {
+    if let Err(r) = guard_write(&h).and_then(|()| require_admin(&s, &h)) {
+        return r;
+    }
+    match s.store.remove_user_hash() {
+        Ok(()) => {
+            tracing::info!("settings: User password removed");
+            Json(json!({ "ok": true })).into_response()
+        }
+        Err(e) => internal(e),
+    }
+}
+
+/// Logs every User out; the User password is kept.
+async fn user_sessions_delete(State(s): State<AppState>, h: HeaderMap) -> Response {
+    if let Err(r) = guard_write(&h).and_then(|()| require_admin(&s, &h)) {
+        return r;
+    }
+    match s.store.delete_sessions(Role::User) {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => internal(e),
+    }
 }
 
 async fn auth_logout(State(s): State<AppState>, h: HeaderMap) -> Response {
@@ -296,7 +429,7 @@ async fn auth_logout(State(s): State<AppState>, h: HeaderMap) -> Response {
 /// The editable settings in effect (never the webhook itself) and the
 /// file-only ones, read-only.
 async fn config_get(State(s): State<AppState>, h: HeaderMap) -> Response {
-    if let Err(r) = require_login(&s, &h) {
+    if let Err(r) = require_admin(&s, &h) {
         return r;
     }
     let c = &s.config.effective;
@@ -377,7 +510,7 @@ async fn config_put(
     h: HeaderMap,
     body: Bytes,
 ) -> Response {
-    if let Err(r) = guard_write(&h).and_then(|()| require_login(&s, &h)) {
+    if let Err(r) = guard_write(&h).and_then(|()| require_admin(&s, &h)) {
         return r;
     }
     if section == "discord" && s.config.sources.discord == crate::overrides::Source::Env {
@@ -408,7 +541,7 @@ async fn config_put(
 }
 
 async fn config_delete(State(s): State<AppState>, Path(section): Path<String>, h: HeaderMap) -> Response {
-    if let Err(r) = guard_write(&h).and_then(|()| require_login(&s, &h)) {
+    if let Err(r) = guard_write(&h).and_then(|()| require_admin(&s, &h)) {
         return r;
     }
     if !crate::overrides::SECTIONS.contains(&section.as_str()) {
@@ -431,7 +564,7 @@ struct TestBody {
 
 /// Sends a test message to the given webhook, else the one in effect.
 async fn discord_test(State(s): State<AppState>, h: HeaderMap, body: Bytes) -> Response {
-    if let Err(r) = guard_write(&h).and_then(|()| require_login(&s, &h)) {
+    if let Err(r) = guard_write(&h).and_then(|()| require_admin(&s, &h)) {
         return r;
     }
     let b: TestBody = if body.is_empty() { TestBody::default() } else {
@@ -769,7 +902,7 @@ mod tests {
     async fn auth_setup_once_then_login() {
         let f = fx();
         let st = send(&f.app, "GET", "/api/auth", None, None, false).await;
-        assert_eq!(serde_json::from_str::<Value>(&st.body).unwrap(), json!({"setup_needed": true, "logged_in": false}));
+        assert_eq!(serde_json::from_str::<Value>(&st.body).unwrap(), json!({"setup_needed": true, "locked": false, "role": null}));
         let code = f.state.setup_code.get_or_create();
         let short = send(&f.app, "POST", "/api/auth/setup", Some(json!({"password": "short", "code": code})), None, true).await;
         assert_eq!(short.status, StatusCode::BAD_REQUEST);
@@ -786,7 +919,7 @@ mod tests {
         let again = send(&f.app, "POST", "/api/auth/setup", Some(json!({"password": "otherpass1", "code": "x"})), None, true).await;
         assert_eq!(again.status, StatusCode::CONFLICT);
         let st = send(&f.app, "GET", "/api/auth", None, Some(&cookie), false).await;
-        assert_eq!(serde_json::from_str::<Value>(&st.body).unwrap(), json!({"setup_needed": false, "logged_in": true}));
+        assert_eq!(serde_json::from_str::<Value>(&st.body).unwrap(), json!({"setup_needed": false, "locked": false, "role": "admin"}));
         let bad = send(&f.app, "POST", "/api/auth/login", Some(json!({"password": "nope"})), None, true).await;
         assert_eq!(bad.status, StatusCode::UNAUTHORIZED);
         let good = send(&f.app, "POST", "/api/auth/login", Some(json!({"password": "longenough"})), None, true).await;
@@ -795,7 +928,7 @@ mod tests {
         let out = send(&f.app, "POST", "/api/auth/logout", None, Some(&c2), true).await;
         assert_eq!(out.status, StatusCode::OK);
         let st = send(&f.app, "GET", "/api/auth", None, Some(&c2), false).await;
-        assert!(st.body.contains("\"logged_in\":false"), "{}", st.body);
+        assert!(st.body.contains("\"role\":null"), "{}", st.body);
     }
 
     #[tokio::test]
@@ -1327,5 +1460,246 @@ mod tests {
         let (s, b) = get(f.app, "/some/page").await;
         assert_eq!(s, StatusCode::OK);
         assert!(b.contains("html"));
+    }
+
+    // ---- Roles and the viewing lock ----
+
+    const READ_PATHS: &[&str] = &[
+        "/api/latest",
+        "/api/forecast",
+        "/api/live",
+        "/api/history",
+        "/api/events?from=0&to=1",
+        "/api/energy?edges=0,86400",
+        "/api/settings",
+        "/api/settings/history?from=0&to=1",
+        "/api/health?from=0&to=1",
+        "/api/info",
+        "/api/nope",
+    ];
+    /// (method, path) of every Admin-only route.
+    const ADMIN_PATHS: &[(&str, &str)] = &[
+        ("GET", "/api/config"),
+        ("PUT", "/api/config/system"),
+        ("DELETE", "/api/config/system"),
+        ("POST", "/api/config/discord/test"),
+        ("PUT", "/api/auth/user-password"),
+        ("DELETE", "/api/auth/user-password"),
+        ("DELETE", "/api/auth/user-sessions"),
+    ];
+    /// (method, path) of the routes anyone may reach.
+    const PUBLIC_PATHS: &[(&str, &str)] = &[
+        ("GET", "/api/auth"),
+        ("GET", "/api/ping"),
+        ("POST", "/api/auth/login"),
+        ("POST", "/api/auth/setup"),
+        ("POST", "/api/auth/logout"),
+    ];
+
+    async fn set_user(f: &Fx, admin_cookie: &str, pw: &str) -> Res {
+        send(&f.app, "PUT", "/api/auth/user-password", Some(json!({"password": pw})), Some(admin_cookie), true).await
+    }
+
+    async fn login(f: &Fx, pw: &str, cookie: Option<&str>) -> String {
+        let r = send(&f.app, "POST", "/api/auth/login", Some(json!({"password": pw})), cookie, true).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+        r.cookie.expect("session cookie")
+    }
+
+    /// Admin password "longenough", User password "viewerpass"; returns (admin, user) cookies.
+    async fn locked(f: &Fx) -> (String, String) {
+        let admin = setup(f).await;
+        let r = set_user(f, &admin, "viewerpass").await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+        let user = login(f, "viewerpass", None).await;
+        (admin, user)
+    }
+
+    /// The status only (the live stream never ends).
+    async fn status(f: &Fx, method: &str, uri: &str, cookie: Option<&str>, body: Option<Value>) -> StatusCode {
+        let mut b = Request::builder().method(method).uri(uri);
+        if body.is_some() {
+            b = b.header("content-type", "application/json").header("x-shedwatch", "1");
+        }
+        if let Some(c) = cookie {
+            b = b.header("cookie", c);
+        }
+        let req = b.body(body.map_or_else(Body::empty, |v| Body::from(v.to_string()))).unwrap();
+        f.app.clone().oneshot(req).await.unwrap().status()
+    }
+
+    async fn auth_json(f: &Fx, cookie: Option<&str>) -> Value {
+        serde_json::from_str(&send(&f.app, "GET", "/api/auth", None, cookie, false).await.body).unwrap()
+    }
+
+    fn error_of(r: &Res) -> String {
+        serde_json::from_str::<Value>(&r.body).unwrap()["error"].as_str().unwrap_or_default().to_string()
+    }
+
+    #[tokio::test]
+    async fn viewing_open_until_user_password_set() {
+        let f = fx();
+        assert_eq!(status(&f, "GET", "/api/latest", None, None).await, StatusCode::OK);
+        let v = auth_json(&f, None).await;
+        assert_eq!((v["locked"].clone(), v["role"].clone()), (json!(false), Value::Null), "{v}");
+        // An Admin password alone does not lock viewing.
+        setup(&f).await;
+        assert_eq!(status(&f, "GET", "/api/latest", None, None).await, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn locked_routes_need_a_session() {
+        let f = fx();
+        let (admin, user) = locked(&f).await;
+        for p in READ_PATHS {
+            assert_eq!(status(&f, "GET", p, None, None).await, StatusCode::UNAUTHORIZED, "{p} without a session");
+            assert_ne!(status(&f, "GET", p, Some(&user), None).await, StatusCode::UNAUTHORIZED, "{p} as User");
+            assert_ne!(status(&f, "GET", p, Some(&admin), None).await, StatusCode::UNAUTHORIZED, "{p} as Admin");
+        }
+        let r = send(&f.app, "GET", "/api/latest", None, None, false).await;
+        assert_eq!(error_of(&r), "log in first");
+    }
+
+    /// The source of `router` (up to its closing brace), without this test module.
+    fn router_source() -> &'static str {
+        let src = include_str!("web.rs");
+        let start = src.find("pub fn router(").unwrap();
+        let len = src[start..].find("\n}\n").unwrap();
+        &src[start..start + len]
+    }
+
+    #[tokio::test]
+    async fn every_api_route_is_classified() {
+        let f = fx();
+        locked(&f).await;
+        for p in READ_PATHS {
+            assert_eq!(status(&f, "GET", p, None, None).await, StatusCode::UNAUTHORIZED, "read {p}");
+        }
+        for (m, p) in ADMIN_PATHS {
+            assert_eq!(status(&f, m, p, None, Some(json!({}))).await, StatusCode::UNAUTHORIZED, "admin {m} {p}");
+        }
+        for (m, p) in PUBLIC_PATHS {
+            let body = (*m != "GET").then(|| json!({}));
+            assert_ne!(status(&f, m, p, None, body).await, StatusCode::UNAUTHORIZED, "public {m} {p}");
+        }
+        assert_eq!(status(&f, "GET", "/api/ping", None, None).await, StatusCode::OK);
+        // Each listed path (query dropped) stands for one `.route` call: a new
+        // `/api` route that is in none of the lists fails here.
+        let mut paths: Vec<&str> = READ_PATHS
+            .iter()
+            .copied()
+            .chain(ADMIN_PATHS.iter().map(|(_, p)| *p))
+            .chain(PUBLIC_PATHS.iter().map(|(_, p)| *p))
+            .map(|p| p.split('?').next().unwrap())
+            .collect();
+        paths.sort_unstable();
+        paths.dedup();
+        assert_eq!(router_source().matches(".route(\"/api").count(), paths.len(), "{paths:?}");
+    }
+
+    #[tokio::test]
+    async fn pwa_files_public_when_locked() {
+        let f = fx();
+        locked(&f).await;
+        for p in ["/", "/manifest.webmanifest", "/sw.js", "/icons/icon-192.png"] {
+            assert_ne!(status(&f, "GET", p, None, None).await, StatusCode::UNAUTHORIZED, "{p}");
+        }
+    }
+
+    #[tokio::test]
+    async fn user_cannot_change_settings() {
+        let f = fx();
+        let (_, user) = locked(&f).await;
+        let r = send(&f.app, "GET", "/api/config", None, Some(&user), false).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN);
+        assert_eq!(error_of(&r), "admins only");
+        let r = set_user(&f, &user, "anotherpass").await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.body);
+        for (m, p) in ADMIN_PATHS {
+            assert_eq!(status(&f, m, p, Some(&user), Some(json!({}))).await, StatusCode::FORBIDDEN, "{m} {p}");
+        }
+    }
+
+    #[tokio::test]
+    async fn login_picks_role_and_replaces_old_session() {
+        let f = fx();
+        let (_, user) = locked(&f).await;
+        assert_eq!(auth_json(&f, Some(&user)).await["role"], "user");
+        let admin = login(&f, "longenough", Some(&user)).await;
+        assert_eq!(auth_json(&f, Some(&admin)).await["role"], "admin");
+        assert_eq!(status(&f, "GET", "/api/latest", Some(&user), None).await, StatusCode::UNAUTHORIZED);
+        assert_eq!(status(&f, "GET", "/api/latest", Some(&admin), None).await, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn login_without_any_password_is_409() {
+        let f = fx();
+        let r = send(&f.app, "POST", "/api/auth/login", Some(json!({"password": "whatever1"})), None, true).await;
+        assert_eq!(r.status, StatusCode::CONFLICT);
+        assert_eq!(error_of(&r), "no password is set yet");
+    }
+
+    #[tokio::test]
+    async fn user_password_rules() {
+        let f = fx();
+        let admin = setup(&f).await;
+        let r = set_user(&f, &admin, "seven77").await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST);
+        assert_eq!(error_of(&r), "the password must be at least 8 characters");
+        let r = set_user(&f, &admin, "longenough").await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST);
+        assert_eq!(error_of(&r), "the User password must be different from the admin password");
+        let unguarded = send(&f.app, "PUT", "/api/auth/user-password", Some(json!({"password": "viewerpass"})), Some(&admin), false).await;
+        assert_eq!(unguarded.status, StatusCode::FORBIDDEN);
+        let r = set_user(&f, &admin, "viewerpass").await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+        assert_eq!(serde_json::from_str::<Value>(&r.body).unwrap(), json!({"ok": true}));
+        assert_eq!(auth_json(&f, None).await["locked"], true);
+    }
+
+    #[tokio::test]
+    async fn changing_user_password_logs_users_out() {
+        let f = fx();
+        let (admin, user) = locked(&f).await;
+        assert_eq!(status(&f, "GET", "/api/latest", Some(&user), None).await, StatusCode::OK);
+        assert_eq!(set_user(&f, &admin, "newviewer1").await.status, StatusCode::OK);
+        assert_eq!(status(&f, "GET", "/api/latest", Some(&user), None).await, StatusCode::UNAUTHORIZED);
+        assert_eq!(status(&f, "GET", "/api/latest", Some(&admin), None).await, StatusCode::OK);
+        login(&f, "newviewer1", None).await;
+    }
+
+    #[tokio::test]
+    async fn log_out_all_users_and_remove() {
+        let f = fx();
+        let (admin, user) = locked(&f).await;
+        let r = send(&f.app, "DELETE", "/api/auth/user-sessions", None, Some(&admin), true).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+        assert_eq!(status(&f, "GET", "/api/latest", Some(&user), None).await, StatusCode::UNAUTHORIZED);
+        assert_eq!(status(&f, "GET", "/api/latest", Some(&admin), None).await, StatusCode::OK);
+        let r = send(&f.app, "DELETE", "/api/auth/user-password", None, Some(&admin), true).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+        assert_eq!(status(&f, "GET", "/api/latest", None, None).await, StatusCode::OK);
+        assert_eq!(auth_json(&f, None).await["locked"], false);
+    }
+
+    #[tokio::test]
+    async fn admin_setup_refuses_user_password() {
+        let f = fx();
+        f.store.set_user_hash(&crate::auth::hash_password("sharedpass1").unwrap()).unwrap();
+        f.store.reset_admin().unwrap();
+        let code = f.state.setup_code.get_or_create();
+        let r = send(&f.app, "POST", "/api/auth/setup", Some(json!({"password": "sharedpass1", "code": code})), None, true).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+        assert_eq!(error_of(&r), "the admin password must be different from the User password");
+        assert_eq!(f.store.password_hash(crate::auth::Role::Admin).unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn ping_is_public() {
+        let f = fx();
+        locked(&f).await;
+        let r = send(&f.app, "GET", "/api/ping", None, None, false).await;
+        assert_eq!(r.status, StatusCode::OK);
+        assert_eq!(serde_json::from_str::<Value>(&r.body).unwrap(), json!({"ok": true}));
     }
 }

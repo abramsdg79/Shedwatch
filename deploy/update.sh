@@ -124,7 +124,7 @@ stopped=0
 
 step "Checking it came back"
 for _ in $(seq 1 20); do
-  if curl -fsS -o /dev/null "$URL/api/latest" 2>/dev/null; then
+  if curl -fsS -o /dev/null "$URL/api/ping" 2>/dev/null; then
     echo "OK: $SERVICE $rev is serving at $URL"
     exit 0
   fi
