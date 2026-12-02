@@ -104,7 +104,7 @@ Docker isn't used if `IDF_PATH` is set: then the build runs with your own ESP-ID
 
 ## Flash and set up a board
 
-This overwrites whatever is on the board. Plug it in, then:
+This overwrites whatever is on the board. Use a normal PowerShell, Command Prompt or terminal window, not PowerShell ISE, where the tool can't ask its questions. Plug the board in, then:
 
 ```
 shedwatch-esp32 flash --bundle "$HOME/Downloads/shedwatch-esp32-0.1.0.zip"   # a release

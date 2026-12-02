@@ -14,7 +14,7 @@ from pathlib import Path
 import serial.tools.list_ports
 
 from . import bundle as bundle_mod
-from . import flasher, token
+from . import console, flasher, token
 from .serial_link import Link, LinkError, LinkTimeout, encode_frame, safe_text
 
 WIFI_WAIT_S = 60
@@ -48,6 +48,10 @@ FLASH_FAILED = (
     "Flashing failed (esptool exit code {code}). The board may now be unbootable, but the flash can simply be "
     "repeated: check the cable and run the same command again. Wi-Fi and token settings were not touched."
 )
+NO_CONSOLE = (
+    "This command needs to ask something, and questions can't be asked here. Run it in a normal PowerShell, Command "
+    "Prompt or terminal window, not PowerShell ISE. In Git Bash, put winpty in front of the command."
+)
 MISSING_ESPTOOL = "esptool isn't installed. Install it with: pip install \"esptool>=5,<6\""
 
 
@@ -70,6 +74,7 @@ class Env:
     list_ports: object = lambda: [p.device for p in serial.tools.list_ports.comports()]
     open_link: object = lambda port: Link(port)
     esptool: object = field(default_factory=flasher.Esptool)
+    can_ask: object = console.can_ask
 
 
 def default_bundle(module_file=__file__):
@@ -80,10 +85,21 @@ def default_bundle(module_file=__file__):
 
 
 def say(env, text=""):
-    print(text, file=env.stdout)
+    print(text, file=env.stdout, flush=True)
+
+
+def complain(env, text):
+    print(text, file=env.stderr, flush=True)
+
+
+def need_console(env, before="", after=""):
+    """Before anything is done to the board by a command that asks a question."""
+    if not env.can_ask():
+        raise ToolError(" ".join(t for t in (before, NO_CONSOLE, after) if t))
 
 
 def ask(env, prompt):
+    need_console(env)
     try:
         return env.input(prompt)
     except EOFError:
@@ -91,6 +107,7 @@ def ask(env, prompt):
 
 
 def secret(env, prompt):
+    need_console(env)
     # getpass falls back to an echoing prompt, with only a warning, when it can't hide the typing
     with warnings.catch_warnings():
         warnings.simplefilter("error", getpass.GetPassWarning)
@@ -118,6 +135,7 @@ def choose_port(env, given):
     say(env, "Several serial ports were found:")
     for i, p in enumerate(ports, 1):
         say(env, f"  {i}. {safe_text(p)}")
+    need_console(env, after="Or give the port with --port.")
     answer = ask(env, "Which one is the board? Number: ").strip()
     if not answer.isdigit() or not 1 <= int(answer) <= len(ports):
         raise ToolError("That isn't one of the listed ports.")
@@ -202,8 +220,8 @@ def send_wifi(env, link, ssid, password):
     try:
         send(link, {"cmd": "set_wifi", "ssid": ssid, "password": password}, 5, WIFI_RECOVER)
     except KeyboardInterrupt:
-        print("Cancelled while the Wi-Fi settings were being sent: they may or may not have been saved. "
-              + WIFI_RECOVER, file=env.stderr)
+        complain(env, "Cancelled while the Wi-Fi settings were being sent: they may or may not have been saved. "
+                 + WIFI_RECOVER)
         raise
 
 
@@ -380,6 +398,11 @@ def probe_before(env, port):
         return None
 
 
+def flash_asks(status):
+    """Whether a flash asks anything of a device with this status (None: it didn't answer)."""
+    return status is None or not (flag(status, "has_token") and flag(status, "has_wifi"))
+
+
 def cmd_flash(env, args):
     path = Path(args.bundle) if args.bundle else default_bundle()
     if path is None:
@@ -394,6 +417,8 @@ def cmd_flash(env, args):
              f"build {safe_text(bundle.build_id[:12])}")
 
     before = probe_before(env, port)
+    if flash_asks(before):
+        need_console(env, after="Nothing was written to the board.")
     check_board(env, port)
 
     say(env, "Writing the firmware. The Wi-Fi and token area is not touched.")
@@ -410,7 +435,7 @@ def cmd_flash(env, args):
                 capture=False,
             )
         except KeyboardInterrupt:
-            print(FLASH_INTERRUPTED, file=env.stderr)
+            complain(env, FLASH_INTERRUPTED)
             raise
     if code != 0:
         raise ToolError(FLASH_FAILED.format(code=code))
@@ -418,6 +443,9 @@ def cmd_flash(env, args):
 
     link, status = wait_for_device(env, port)
     try:
+        if flash_asks(status):
+            need_console(env, "The firmware was written, but the device reports no saved token or no saved Wi-Fi "
+                              "settings (that can be a flash read error: run info to see).")
         return finish_flash(env, link, status, before)
     finally:
         link.close()
@@ -507,6 +535,7 @@ def finish_flash(env, link, status, before):
 
 
 def cmd_configure(env, args):
+    need_console(env)
     port = choose_port(env, args.port)
     with open_link(env, port) as link:
         require_idle(get_status(link, PROBE_WAIT_S, env))
@@ -518,6 +547,7 @@ def cmd_configure(env, args):
 
 
 def cmd_rotate(env, args):
+    need_console(env)
     port = choose_port(env, args.port)
     with open_link(env, port) as link:
         require_idle(get_status(link, PROBE_WAIT_S, env))
@@ -553,6 +583,7 @@ def cmd_info(env, args):
 
 
 def cmd_erase(env, args):
+    need_console(env)
     port = choose_port(env, args.port)
     need_esptool(env)
     check_board(env, port)
@@ -563,7 +594,7 @@ def cmd_erase(env, args):
     try:
         code, _ = env.esptool.run(["--port", port, "--chip", "esp32", "erase-flash"], capture=False)
     except KeyboardInterrupt:
-        print(ERASE_INTERRUPTED, file=env.stderr)
+        complain(env, ERASE_INTERRUPTED)
         raise
     if code != 0:
         raise ToolError(f"Erasing failed (esptool exit code {code}). It can be repeated.")
@@ -603,12 +634,12 @@ def main(argv=None, env=None):
     try:
         return COMMANDS[args.command](env, args)
     except ToolError as e:
-        print(f"Error: {e}", file=env.stderr)
+        complain(env, f"Error: {e}")
         return 1
     except KeyboardInterrupt:
-        print("Cancelled.", file=env.stderr)
+        complain(env, "Cancelled.")
         return 130
     except Exception as e:  # a bug; no traceback, which could carry a secret in a message
-        print(f"Unexpected error ({type(e).__name__}). Nothing else is shown, to keep secrets out of the output.",
-              file=env.stderr)
+        complain(env, f"Unexpected error ({type(e).__name__}). Nothing else is shown, to keep secrets out of the "
+                      "output.")
         return 70

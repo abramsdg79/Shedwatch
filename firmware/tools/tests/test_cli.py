@@ -14,7 +14,7 @@ TOKEN_RE = re.compile(r"sw1_[0-9a-f]{64}")
 
 class Harness:
     def __init__(self, tmp_path, device=None, esptool=None, ports=("COM7",), inputs=(), password=PASSWORD, reflash=False,
-                 boot_s=3.0, reset_on_open=False, token_answer="yes"):
+                 boot_s=3.0, reset_on_open=False, token_answer="yes", interactive=True):
         self.token_answer = token_answer
         self.reflash = reflash
         self.device = device or Device()
@@ -50,7 +50,7 @@ class Harness:
         self.env = cli.Env(
             stdout=self.out, stderr=self.err, input=ask, getpass=getpass, clock=self.clock,
             sleep=self.clock.sleep, list_ports=lambda: list(self.ports), open_link=open_link,
-            esptool=self.esptool,
+            esptool=self.esptool, can_ask=lambda: interactive,
         )
 
     def run(self, *argv):
