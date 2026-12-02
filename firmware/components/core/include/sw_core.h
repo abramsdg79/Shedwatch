@@ -102,6 +102,19 @@ void sw_trial_status_request(sw_trial *, uint64_t now_ms);
  * CONFIRM needs dry_run_ok, status_ok, init_ok and 180 s of continuous Wi-Fi now;
  * otherwise WAIT (also when not on trial). */
 sw_trial_action sw_trial_step(sw_trial *, uint64_t now_ms);
+/* Whether the running image is pending verification. */
+typedef enum { SW_IMG_UNKNOWN, SW_IMG_PENDING, SW_IMG_NOT_PENDING } sw_img;
+/* What to do about that action, given the image's state at boot and now. Only an
+ * image known to be pending is marked invalid, and only one known to have been
+ * on trial is recorded as confirmed. */
+typedef enum {
+    SW_END_WAIT,         /* nothing yet */
+    SW_END_CONFIRM,      /* mark valid and record it */
+    SW_END_KEEP,         /* it wasn't on trial: carry on, recording nothing */
+    SW_END_MARK_INVALID, /* and go back */
+    SW_END_RESTART,      /* the bootloader aborts a pending image and keeps a valid one */
+} sw_trial_end;
+sw_trial_end sw_trial_resolve(sw_trial_action, sw_img at_boot, sw_img now);
 
 /* Crash fallback: 5 abnormal resets in a row switch slots once. switched is
  * cleared by the owner when a new update is confirmed. */
@@ -156,11 +169,11 @@ typedef struct {
 } sw_boot_out;
 sw_boot_out sw_boot_decide(const sw_boot_in *);
 
-/* Is the running image pending verification? Reads up to tries times. If that
- * never works the answer is yes: a needless trial can be confirmed or reverted,
- * a skipped one can't. */
+/* Is the running image pending verification? Reads up to tries times. Unknown
+ * goes on trial too, as a skipped trial can't be made up for, but see
+ * sw_trial_resolve. */
 typedef bool (*sw_read_pending_fn)(void *ctx, bool *pending); /* false: couldn't be read */
-bool sw_pending_verify(sw_read_pending_fn, void *ctx, unsigned tries);
+sw_img sw_read_img(sw_read_pending_fn, void *ctx, unsigned tries);
 
 /* The other slot may be switched to without a trial: it was running before
  * (VALID), and isn't the image of an update that was never confirmed. */

@@ -89,7 +89,7 @@ void app_main(void)
     }
 #endif
 
-    trial_start(ota_pending_verify());
+    trial_start(ota_img_at_boot());
     bool nvs_ok = nvs_store_init();
     if (nvs_ok) {
         ota_boot(reason);

@@ -7,12 +7,14 @@
 #include "esp_partition.h"
 #include "esp_system.h"
 
+#include "sw_core.h"
+
 #define OTA_SLOT_SIZE 0x180000u
 
 const char *ota_build_id(void); /* 64 hex: the app's ELF SHA-256 */
 const esp_partition_t *ota_running(void);
-/* True if that can't be read. The answer is settled by the first call. */
-bool ota_pending_verify(void);
+sw_img ota_img(void);         /* read now; waits 20 ms after each failure */
+sw_img ota_img_at_boot(void); /* settled by the first call */
 bool ota_spare_ok(void); /* there is another slot to update into */
 
 /* Once NVS is open: crash fallback, then the result of the last update. May

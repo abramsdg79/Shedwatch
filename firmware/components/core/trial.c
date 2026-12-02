@@ -27,3 +27,17 @@ sw_trial_action sw_trial_step(sw_trial *t, uint64_t now_ms) {
     if (t->dry_run_ok && t->status_ok && t->init_ok && wifi_stable(t, now_ms)) return SW_TRIAL_CONFIRM;
     return SW_TRIAL_WAIT;
 }
+
+sw_trial_end sw_trial_resolve(sw_trial_action action, sw_img at_boot, sw_img now) {
+    switch (action) {
+    case SW_TRIAL_CONFIRM:
+        if (now == SW_IMG_PENDING) return SW_END_CONFIRM;
+        if (now == SW_IMG_UNKNOWN) return SW_END_WAIT; /* until the deadline */
+        return at_boot == SW_IMG_PENDING ? SW_END_CONFIRM : SW_END_KEEP; /* marked valid by an earlier try */
+    case SW_TRIAL_REVERT:
+        if (now == SW_IMG_PENDING) return SW_END_MARK_INVALID;
+        return now == SW_IMG_UNKNOWN ? SW_END_RESTART : SW_END_KEEP;
+    default:
+        return SW_END_WAIT;
+    }
+}

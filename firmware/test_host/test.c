@@ -519,15 +519,35 @@ static void test_pending(void) {
         actual = a;
         for (fail_first = 0; fail_first < 5; fail_first++) {
             reads = 0;
-            CHECK(sw_pending_verify(read_pending, NULL, 5) == actual && reads == fail_first + 1);
+            CHECK(sw_read_img(read_pending, NULL, 5) == (actual ? SW_IMG_PENDING : SW_IMG_NOT_PENDING) && reads == fail_first + 1);
         }
         reads = 0;
-        CHECK(sw_pending_verify(read_pending, NULL, 5) == true && reads == 5); /* never readable: on trial */
+        CHECK(sw_read_img(read_pending, NULL, 5) == SW_IMG_UNKNOWN && reads == 5);
     }
-    CHECK(sw_pending_verify(read_pending, NULL, 0) && sw_pending_verify(NULL, NULL, 5));
+    CHECK(sw_read_img(read_pending, NULL, 0) == SW_IMG_UNKNOWN && sw_read_img(NULL, NULL, 5) == SW_IMG_UNKNOWN);
     /* unknown must not be recorded as a confirmation */
     sw_boot_out o = boot(true, "", "B", true, SW_UPD_PENDING);
     CHECK(o.trial && o.upd == SW_UPD_PENDING && !o.clear_switched);
+}
+
+static void test_resolve(void) {
+    const sw_img P = SW_IMG_PENDING, N = SW_IMG_NOT_PENDING, U = SW_IMG_UNKNOWN;
+    /* deadline */
+    CHECK(sw_trial_resolve(SW_TRIAL_REVERT, P, P) == SW_END_MARK_INVALID);
+    CHECK(sw_trial_resolve(SW_TRIAL_REVERT, P, N) == SW_END_KEEP);
+    CHECK(sw_trial_resolve(SW_TRIAL_REVERT, P, U) == SW_END_RESTART);
+    CHECK(sw_trial_resolve(SW_TRIAL_REVERT, U, P) == SW_END_MARK_INVALID);
+    CHECK(sw_trial_resolve(SW_TRIAL_REVERT, U, N) == SW_END_KEEP);
+    CHECK(sw_trial_resolve(SW_TRIAL_REVERT, U, U) == SW_END_RESTART);
+    /* conditions met */
+    CHECK(sw_trial_resolve(SW_TRIAL_CONFIRM, P, P) == SW_END_CONFIRM);
+    CHECK(sw_trial_resolve(SW_TRIAL_CONFIRM, P, N) == SW_END_CONFIRM); /* marked valid, but that reported an error */
+    CHECK(sw_trial_resolve(SW_TRIAL_CONFIRM, P, U) == SW_END_WAIT);
+    CHECK(sw_trial_resolve(SW_TRIAL_CONFIRM, U, P) == SW_END_CONFIRM);
+    CHECK(sw_trial_resolve(SW_TRIAL_CONFIRM, U, N) == SW_END_KEEP);
+    CHECK(sw_trial_resolve(SW_TRIAL_CONFIRM, U, U) == SW_END_WAIT);
+    for (int a = 0; a < 3; a++)
+        for (int b = 0; b < 3; b++) CHECK(sw_trial_resolve(SW_TRIAL_WAIT, (sw_img)a, (sw_img)b) == SW_END_WAIT);
 }
 
 static unsigned hmac_calls;
@@ -684,6 +704,7 @@ int main(void) {
     test_line();
     test_boot();
     test_pending();
+    test_resolve();
     test_auth();
     test_command();
     test_http_wifi_helpers();

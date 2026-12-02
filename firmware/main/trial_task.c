@@ -25,6 +25,7 @@ static const char *TAG = "sw_trial";
 static StaticSemaphore_t s_lock_buf;
 static SemaphoreHandle_t s_lock;
 static sw_trial s_trial;
+static sw_img s_at_boot;
 static bool s_unsaved; // under s_lock
 static volatile bool s_init_failed;
 static StackType_t s_stack[4096];
@@ -45,6 +46,8 @@ static void unlock(void)
     xSemaphoreGive(s_lock);
 }
 
+/* Only for an image known to be pending: the call doesn't check, and would
+ * condemn a confirmed one. */
 static void revert(void)
 {
     ESP_LOGE(TAG, "not confirmed in time, going back");
@@ -87,6 +90,12 @@ static void confirm(void)
     unlock();
 }
 
+static void keep(void)
+{
+    ESP_LOGW(TAG, "this image isn't pending: the trial ends, nothing is recorded");
+    trial_skip();
+}
+
 static void stable(void)
 {
     sw_crash c = nvs_store_get_crash();
@@ -127,9 +136,18 @@ static void task(void *arg)
         lock();
         sw_trial_action action = sw_trial_step(&s_trial, now);
         unlock();
-        if (action == SW_TRIAL_REVERT) {
+        sw_trial_end end = SW_END_WAIT;
+        if (action != SW_TRIAL_WAIT) {
+            end = sw_trial_resolve(action, s_at_boot, ota_img());
+        }
+        if (end == SW_END_MARK_INVALID) {
             revert();
-        } else if (action == SW_TRIAL_CONFIRM) {
+        } else if (end == SW_END_RESTART) {
+            ESP_LOGE(TAG, "not confirmed in time, restarting");
+            esp_restart();
+        } else if (end == SW_END_KEEP) {
+            keep();
+        } else if (end == SW_END_CONFIRM) {
             confirm();
             save_at = now + SAVE_RETRY_MS;
         } else if (trial_unsaved() && now >= save_at) {
@@ -154,10 +172,11 @@ static void task(void *arg)
     }
 }
 
-void trial_start(bool pending_verify)
+void trial_start(sw_img at_boot)
 {
+    s_at_boot = at_boot;
     s_lock = xSemaphoreCreateMutexStatic(&s_lock_buf);
-    s_trial = (sw_trial){.trial = pending_verify, .start_ms = now_ms()};
+    s_trial = (sw_trial){.trial = at_boot != SW_IMG_NOT_PENDING, .start_ms = now_ms()};
     xTaskCreateStatic(task, "sw_trial", sizeof s_stack, NULL, 10, s_stack, &s_task);
 }
 

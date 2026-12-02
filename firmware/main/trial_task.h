@@ -3,8 +3,11 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-/* Called before anything that could hang, so that a trial always ends. */
-void trial_start(bool pending_verify);
+#include "sw_core.h"
+
+/* Called before anything that could hang, so that a trial always ends.
+ * An image whose state is unknown goes on trial. */
+void trial_start(sw_img at_boot);
 /* The crash fallback chose this image and it has been marked valid: no trial. */
 void trial_skip(void);
 /* NVS, the HTTP server and the spare slot are ready. */

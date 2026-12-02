@@ -32,12 +32,12 @@ sw_boot_out sw_boot_decide(const sw_boot_in *in) {
     return o;
 }
 
-bool sw_pending_verify(sw_read_pending_fn read, void *ctx, unsigned tries) {
+sw_img sw_read_img(sw_read_pending_fn read, void *ctx, unsigned tries) {
     for (unsigned i = 0; read && i < tries; i++) {
         bool pending;
-        if (read(ctx, &pending)) return pending;
+        if (read(ctx, &pending)) return pending ? SW_IMG_PENDING : SW_IMG_NOT_PENDING;
     }
-    return true;
+    return SW_IMG_UNKNOWN;
 }
 
 bool sw_crash_target_ok(bool other_valid, const char *other_build, const char *upd_build, sw_upd upd) {

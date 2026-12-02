@@ -63,14 +63,20 @@ static bool read_pending(void *ctx, bool *pending)
     return true;
 }
 
-bool ota_pending_verify(void)
+sw_img ota_img(void)
 {
-    static bool known, pending; // first called from app_main, before other tasks
+    return sw_read_img(read_pending, NULL, 5);
+}
+
+sw_img ota_img_at_boot(void)
+{
+    static bool known; // first called from app_main, before other tasks
+    static sw_img img;
     if (!known) {
-        pending = sw_pending_verify(read_pending, NULL, 5);
+        img = ota_img();
         known = true;
     }
-    return pending;
+    return img;
 }
 
 /* How crash_go names an image. */
@@ -146,7 +152,7 @@ void ota_boot(esp_reset_reason_t reason)
     image_name(self, ota_build_id(), ota_running());
     nvs_store_get_update(&u);
     sw_boot_in in = {
-        .pending_verify = ota_pending_verify(),
+        .pending_verify = ota_img_at_boot() != SW_IMG_NOT_PENDING,
         .build = ota_build_id(),
         .self = self,
         .go = go,
@@ -172,11 +178,13 @@ void ota_boot(esp_reset_reason_t reason)
         saved = nvs_store_set_crash_switched(switched);
         crash.switched = switched;
     }
-    if (out.upd != u.result && saved) { // if not saved, the next boot tries both again
-        nvs_store_set_update_result(out.upd);
+    if (out.upd != u.result && saved) {
+        saved = nvs_store_set_update_result(out.upd);
     }
-    if (out.clear_go || go_read != NVS_NONE) {
-        nvs_store_clear_crash_go(); // updates are refused until it is gone
+    // Kept if either wasn't saved, so that the next boot tries again. A new
+    // update clears it first, or is refused.
+    if (saved && (out.clear_go || go_read != NVS_NONE)) {
+        nvs_store_clear_crash_go();
     }
 
     uint8_t count = crash.count;
