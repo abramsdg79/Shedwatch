@@ -200,3 +200,65 @@ def test_default_factory_does_not_open_by_itself(monkeypatch):
     order = seen["order"]
     assert order.index("dtr") < order.index("open") and order.index("rts") < order.index("open")
     assert "port" in order and order.index("port") < order.index("open")
+
+
+# ---- round 2 ----
+
+def test_a_stray_status_reply_is_skipped_while_waiting_for_a_set_reply():
+    link, ser, _, _ = make(Device(silent=True))
+    stray = b'@SW {"ok":true,"device_id":"02005e10a1c4","version":"0.1.0"}\n'
+    real = ser.write
+    ser.write = lambda d: (real(d), ser.rx.extend(stray + b'@SW {"ok":true}\n'))[0]
+    assert link.request({"cmd": "set_token", "token": "sw1_" + "0" * 64}, 2) == {"ok": True}
+    assert link.request({"cmd": "set_wifi", "ssid": "a", "password": ""}, 2) == {"ok": True}
+
+
+def test_only_a_stray_status_reply_is_a_timeout_for_set_commands():
+    link, ser, _, _ = make(Device(silent=True))
+    stray = b'@SW {"ok":true,"device_id":"02005e10a1c4"}\n'
+    real = ser.write
+    ser.write = lambda d: (real(d), ser.rx.extend(stray))[0]
+    with pytest.raises(LinkTimeout):
+        link.request({"cmd": "set_token", "token": "sw1_" + "0" * 64}, 1)
+
+
+def test_status_replies_are_accepted_for_status():
+    link, *_ = make()
+    assert "device_id" in link.request({"cmd": "status"}, 2)
+
+
+class FakeTermiosError(Exception):
+    """Stands in for termios.error, which isn't an OSError."""
+
+
+def fake_termios(monkeypatch, platform):
+    import sys
+    import types
+    mod = types.ModuleType("termios")
+    mod.error = FakeTermiosError
+    monkeypatch.setitem(sys.modules, "termios", mod)
+    monkeypatch.setattr(sys, "platform", platform)
+
+
+@pytest.mark.parametrize("step", ["flush", "write", "reset_input_buffer", "read"])
+def test_termios_errors_become_link_errors_on_unix(monkeypatch, step):
+    fake_termios(monkeypatch, "linux")
+    link, ser, _, _ = make()
+    setattr(ser, step, lambda *a: (_ for _ in ()).throw(FakeTermiosError(25, "inappropriate ioctl")))
+    with pytest.raises(LinkError):
+        link.request({"cmd": "status"}, 1)
+
+
+def test_termios_is_not_imported_on_windows(monkeypatch):
+    import builtins
+    import sys
+    fake_termios(monkeypatch, "win32")
+    asked = []
+    real = builtins.__import__
+    monkeypatch.setattr(builtins, "__import__", lambda name, *a, **k: (asked.append(name), real(name, *a, **k))[1])
+    assert FakeTermiosError not in serial_link._io_errors()
+    assert "termios" not in asked
+    link, ser, _, _ = make()
+    ser.flush = lambda: (_ for _ in ()).throw(FakeTermiosError("x"))
+    with pytest.raises(FakeTermiosError):  # not an I/O error here, so it is not hidden
+        link.request({"cmd": "status"}, 1)

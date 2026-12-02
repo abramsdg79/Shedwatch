@@ -3,6 +3,7 @@
 import argparse
 import getpass
 import ipaddress
+import signal
 import sys
 import tempfile
 import time
@@ -175,9 +176,10 @@ def device_error(reply):
     return f"The device refused the request ({safe_text(code)})."
 
 
-def send(link, request, timeout=5):
-    """For requests that change the device. A refusal is a ToolError. If the request may have been sent but
-    nothing confirmed it, UnknownOutcome: it can't be assumed that nothing happened."""
+def send(link, request, timeout=5, recover="Run the command again."):
+    """For requests that change the device. A refusal (the device answered, or nothing was sent) is a
+    ToolError. If the request may have been sent but nothing confirmed it, UnknownOutcome: it can't be
+    assumed that nothing happened."""
     try:
         encode_frame(request)  # too long or not encodable: nothing is sent
     except LinkError as e:
@@ -186,10 +188,23 @@ def send(link, request, timeout=5):
         reply = link.request(request, timeout)
     except LinkError as e:
         raise UnknownOutcome(f"{e} The device didn't confirm, so the change may or may not have been made. "
-                             "Check with: shedwatch-esp32 info") from None
+                             f"{recover}") from None
     if reply.get("ok") is not True:
         raise ToolError(device_error(reply))
     return reply
+
+
+WIFI_RECOVER = ("Run configure again to be sure (info shows only whether Wi-Fi settings are saved, not which "
+                "ones).")
+
+
+def send_wifi(env, link, ssid, password):
+    try:
+        send(link, {"cmd": "set_wifi", "ssid": ssid, "password": password}, 5, WIFI_RECOVER)
+    except KeyboardInterrupt:
+        print("Cancelled while the Wi-Fi settings were being sent: they may or may not have been saved. "
+              + WIFI_RECOVER, file=env.stderr)
+        raise
 
 
 def get_status(link, wait_s=PROBE_WAIT_S, env=None):
@@ -240,25 +255,61 @@ def require_idle(status):
         raise ToolError(TRIAL_MESSAGE)
 
 
-def print_token(env, tok):
-    say(env, f"Token: {tok}")
-    say(env, "Save the token now: it can't be shown again.")
+def emit(env, *lines):
+    """Prints lines that must not be lost, such as a token. A Ctrl+C that lands during the print is held back
+    (SIGINT ignored where that's possible) and retried if it still gets through; it is raised afterwards."""
+    interrupted = False
+    try:
+        previous = signal.signal(signal.SIGINT, signal.SIG_IGN)
+    except (ValueError, OSError):  # not the main thread
+        previous = None
+    try:
+        for _ in range(3):
+            try:
+                for line in lines:
+                    say(env, line)
+                break
+            except KeyboardInterrupt:
+                interrupted = True
+    finally:
+        if previous is not None:
+            signal.signal(signal.SIGINT, previous)
+    if interrupted:
+        raise KeyboardInterrupt
 
 
-def print_unconfirmed_token(env, tok):
-    say(env, f"Token: {tok}")
-    say(env, "The device did not confirm this token, so it may or may not be active. Try it in Shedwatch. If it is "
-             "rejected, or you can't tell, run `shedwatch-esp32 rotate-token` again over USB: that replaces "
-             "whatever the device holds. This token can't be shown again.")
+def token_lines(tok):
+    return [f"Token: {tok}", "Save the token now: it can't be shown again."]
+
+
+def unconfirmed_token_lines(tok):
+    return [f"Token: {tok}",
+            "The device did not confirm this token, so it may or may not be active. Try it in Shedwatch. If it is "
+            "rejected, or you can't tell, run `shedwatch-esp32 rotate-token` again over USB: that replaces "
+            "whatever the device holds (info can't tell which token is stored). This token can't be shown again."]
+
+
+TOKEN_RECOVER = "Run rotate-token again; info can't show which token the device holds."
 
 
 def send_token(env, link, tok):
-    """Sets the token. Once the request may have been sent and the outcome is unknown (no reply, a read
-    failure, Ctrl+C), the token is shown as unconfirmed, because it may be the one the device now has."""
+    """Sets the token and shows it the moment the outcome is known, before anything else can fail or be
+    interrupted. Only a definite refusal (the device answered no, or nothing was sent) shows no token: any
+    other failure after the request may have gone out (no reply, a read error of any kind, Ctrl+C) leaves it
+    unknown, and the token is shown as unconfirmed because it may be the one the device now has."""
+    shown = False
     try:
-        send(link, {"cmd": "set_token", "token": tok}, 5)
-    except (UnknownOutcome, KeyboardInterrupt):
-        print_unconfirmed_token(env, tok)
+        send(link, {"cmd": "set_token", "token": tok}, 5, TOKEN_RECOVER)
+        shown = True
+        emit(env, *token_lines(tok))
+    except ToolError as e:
+        if not isinstance(e, UnknownOutcome):
+            raise  # a refusal
+        emit(env, *unconfirmed_token_lines(tok))
+        raise
+    except BaseException:
+        if not shown:
+            emit(env, *unconfirmed_token_lines(tok))
         raise
 
 
@@ -399,7 +450,6 @@ def finish_flash(env, link, status, before):
     reflash = before is not None
     had = lambda key: reflash and flag(before, key) is True
     problems = 0
-    new_token = None
     say(env, f"Device ID: {safe_text(status.get('device_id'))}   Version: {safe_text(status.get('version'))}")
 
     # Token: never replace one that exists; ask whenever it isn't certain that there is none to lose.
@@ -419,8 +469,7 @@ def finish_flash(env, link, status, before):
         if confirm(env, question):
             candidate = token.generate()
             try:
-                send_token(env, link, candidate)
-                new_token = candidate
+                send_token(env, link, candidate)  # shows the token as soon as the device has accepted it
             except UnknownOutcome:
                 raise
             except ToolError as e:
@@ -429,34 +478,31 @@ def finish_flash(env, link, status, before):
         else:
             say(env, "No token was set. Run: shedwatch-esp32 rotate-token")
 
-    try:
-        if flag(status, "has_wifi"):
-            say(env, "The device's saved Wi-Fi settings were kept.")
-            go = True
-        else:
-            go = not reflash or confirm(env, "The device reports no saved Wi-Fi settings (a flash read error looks "
-                                             "the same). Set them now?")
-            if go:
-                try:
-                    ssid, password = read_wifi(env)
-                    send(link, {"cmd": "set_wifi", "ssid": ssid, "password": password}, 5)
-                except UnknownOutcome:
-                    say(env, "The Wi-Fi settings may or may not have been set: the device didn't confirm. "
-                             "Check with: shedwatch-esp32 info, or set them again with: shedwatch-esp32 configure")
-                    go = False
-                    problems += 1
-                except ToolError as e:
-                    say(env, f"Wi-Fi was not set: {e}")
-                    say(env, "Run: shedwatch-esp32 configure")
-                    go = False
-                    problems += 1
+    if flag(status, "has_wifi"):
+        say(env, "The device's saved Wi-Fi settings were kept.")
+        go = True
+    else:
+        go = not reflash or confirm(env, "The device reports no saved Wi-Fi settings (a flash read error looks "
+                                         "the same). Set them now?")
         if go:
-            say(env, f"Waiting up to {WIFI_WAIT_S} seconds for an IP address...")
-            state, ip = wait_for_ip(env, link)
-            problems += not report_wifi(env, state, ip)
-    finally:
-        if new_token:
-            print_token(env, new_token)
+            try:
+                ssid, password = read_wifi(env)
+                send_wifi(env, link, ssid, password)
+            except UnknownOutcome:
+                say(env, "The Wi-Fi settings may or may not have been set: the device didn't confirm. "
+                         "Run configure to set them again (info shows only whether Wi-Fi settings are "
+                         "saved, not which ones).")
+                go = False
+                problems += 1
+            except ToolError as e:
+                say(env, f"Wi-Fi was not set: {e}")
+                say(env, "Run: shedwatch-esp32 configure")
+                go = False
+                problems += 1
+    if go:
+        say(env, f"Waiting up to {WIFI_WAIT_S} seconds for an IP address...")
+        state, ip = wait_for_ip(env, link)
+        problems += not report_wifi(env, state, ip)
     return 1 if problems else 0
 
 
@@ -465,7 +511,7 @@ def cmd_configure(env, args):
     with open_link(env, port) as link:
         require_idle(get_status(link, PROBE_WAIT_S, env))
         ssid, password = read_wifi(env)
-        send(link, {"cmd": "set_wifi", "ssid": ssid, "password": password}, 5)
+        send_wifi(env, link, ssid, password)
         say(env, f"Waiting up to {WIFI_WAIT_S} seconds for an IP address...")
         state, ip = wait_for_ip(env, link)
     return 0 if report_wifi(env, state, ip) else 1
@@ -480,9 +526,8 @@ def cmd_rotate(env, args):
         if answer.strip() != "yes":
             raise ToolError("Cancelled; the token was not changed.")
         new = token.generate()
-        send_token(env, link, new)
-    print_token(env, new)
-    say(env, "Update the device's token in Shedwatch now.")
+        send_token(env, link, new)  # shows the token as soon as the device has accepted it
+        say(env, "Update the device's token in Shedwatch now.")
     return 0
 
 

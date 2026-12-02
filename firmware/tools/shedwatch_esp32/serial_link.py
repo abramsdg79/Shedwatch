@@ -5,6 +5,7 @@ garbage and bytes that aren't UTF-8 surround it, so only whole lines that begin
 with `@SW ` and hold a JSON object with a boolean "ok" count as replies."""
 
 import json
+import sys
 import time
 
 import serial
@@ -22,6 +23,19 @@ class LinkError(Exception):
 
 class LinkTimeout(LinkError):
     pass
+
+
+def _io_errors():
+    """What a failing port raises. On Linux and macOS pyserial can also raise termios.error, which isn't an
+    OSError; termios doesn't exist (and isn't imported) on Windows."""
+    errors = (serial.SerialException, OSError)
+    if sys.platform != "win32":
+        try:
+            import termios
+            errors += (termios.error,)
+        except ImportError:
+            pass
+    return errors
 
 
 def safe_text(value, limit=120):
@@ -87,14 +101,14 @@ class Link:
             ser.dtr = False
             ser.rts = False
             ser.open()
-        except (serial.SerialException, OSError, ValueError) as e:
+        except (*_io_errors(), ValueError) as e:
             raise LinkError(f"Can't open {safe_text(str(port))}: {safe_text(str(e))}") from None
         self._ser = ser
 
     def close(self):
         try:
             self._ser.close()
-        except (serial.SerialException, OSError):
+        except _io_errors():
             pass
 
     def __enter__(self):
@@ -109,18 +123,20 @@ class Link:
             self._ser.reset_input_buffer()  # nothing left over can pass as the reply
             self._ser.write(frame)
             self._ser.flush()
-        except (serial.SerialException, OSError) as e:
+        except _io_errors() as e:
             raise LinkError(f"Can't write to {safe_text(str(self.port))}: {safe_text(str(e))}") from None
-        return self._read_reply(timeout)
+        # Only status is answered with a device_id. One that turns up for another request is a late reply to an
+        # earlier status request, not the answer.
+        return self._read_reply(timeout, stray_status=request.get("cmd") != "status")
 
-    def _read_reply(self, timeout):
+    def _read_reply(self, timeout, stray_status=False):
         deadline = self._clock() + timeout
         buf = bytearray()
         skipping = False  # inside a line that was too long
         while True:
             try:
                 chunk = self._ser.read(max(1, min(self._ser.in_waiting, _LINE_MAX)))
-            except (serial.SerialException, OSError) as e:
+            except _io_errors() as e:
                 raise LinkError(f"Can't read from {safe_text(str(self.port))}: {safe_text(str(e))}") from None
             if chunk:
                 buf += chunk
@@ -134,7 +150,7 @@ class Link:
                         skipping = False
                         continue
                     reply = parse_reply(line)
-                    if reply is not None:
+                    if reply is not None and not (stray_status and "device_id" in reply):
                         return reply
                 if len(buf) > _LINE_MAX:
                     buf.clear()
