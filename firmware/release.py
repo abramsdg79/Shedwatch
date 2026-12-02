@@ -28,7 +28,7 @@ except ImportError:
     sys.exit("The Python package `cryptography` is missing. Install the flash tool: "
              "python -m pip install ./firmware/tools")
 
-ROOT = Path(__file__).resolve().parent
+ROOT = Path(os.path.abspath(__file__)).parent  # not resolved: see check_folder
 sys.path.insert(0, str(ROOT / "tools"))
 sys.dont_write_bytecode = True  # nothing new in the tree that was checked
 
@@ -38,6 +38,15 @@ PROJECT = "shedwatch-esp32"
 APP = bundle.APP
 FILES = (bundle.MANIFEST, *bundle.REQUIRED)
 PUBLIC_KEY = "keys/release_public.pem"
+CLEANED = ("build", "dist", "dist-release")
+# What builds and tests leave in firmware/. None of it is read by a build: `build` and `dist` are deleted first,
+# and build-key is written anew. Everything else that Git ignores there might be.
+OUTPUTS = re.compile(
+    r"(build|dist)(-[a-z0-9_]+)?/.*"
+    r"|(.*/)?__pycache__/[^/]+\.pyc"
+    r"|tools/(build|\.pytest_cache|shedwatch_esp32\.egg-info)/.*",
+    re.DOTALL,
+)
 SIGNATURE_LEN = 68  # ECDSA v1: a zero version word, r, s
 
 
@@ -54,7 +63,7 @@ def git(root, *args):
                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL)
     if p.returncode:
         raise Refused(f"git {args[0]} failed: {p.stderr.strip()}")
-    return p.stdout.strip()
+    return p.stdout.rstrip("\n")
 
 
 def read_version(root):
@@ -81,6 +90,15 @@ def check_tree(root):
     if wanted not in tags:
         raise Refused(f"HEAD is tagged {', '.join(tags)}, but version.txt says {version}, so the tag must be {wanted}.")
     return version, git(root, "describe", "--always", "--dirty", "--abbrev=7", "--exclude", "*")
+
+
+def check_ignored(root):
+    """Git ignores some files, for more reasons than .gitignore, and so doesn't count them as changes."""
+    out = git(root, "ls-files", "--others", "--ignored", "--exclude-standard", "-z", ".")
+    odd = [name for name in out.split("\0") if name and not OUTPUTS.fullmatch(name)]
+    if odd:
+        raise Refused("Git ignores these files in the firmware folder, but a build might use them. Delete or move them:\n"
+                      + "\n".join(odd))
 
 
 # ---- keys ----
@@ -148,23 +166,47 @@ def write_public(root, key):
 
 def run_build(root, key):
     if os.name == "nt":
-        cmd = ["powershell", "-NoProfile", "-File", str(root / "build.ps1")]
+        cmd = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(root / "build.ps1")]
     else:
         cmd = ["bash", str(root / "build.sh")]
     if subprocess.run([*cmd, "--key", str(key)]).returncode:
         raise Refused("The build failed.")
 
 
-def clean(folder):
-    if folder.is_symlink():
-        raise Refused(f"{folder.name} is a link; remove it.")
+def is_link(path):
+    """A symlink or, on Windows, a junction or any other reparse point. False if there is nothing there."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return False
+    return stat.S_ISLNK(st.st_mode) or bool(getattr(st, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def check_folder(root, name):
+    """firmware/<name>, if it's safe to delete: in this repository, with no link on the way to it. It is never
+    resolved, as that would follow a link."""
+    folder = root / name
+    for path in (root, folder):
+        if is_link(path):
+            raise Refused(f"{path} is a link. Remove it and try again.")
+    top = os.path.realpath(git(root, "rev-parse", "--show-toplevel"))
+    expected = os.path.join(top, "firmware", name)
+    if os.path.normcase(os.path.realpath(folder)) != os.path.normcase(expected):
+        raise Refused(f"{root} isn't this repository's firmware folder.")
+    if folder.exists() and not folder.is_dir():
+        raise Refused(f"{folder} isn't a folder. Remove it and try again.")
+    return folder
+
+
+def clean(root, name):
+    folder = check_folder(root, name)
     if not folder.exists():
         return
-    path = str(folder.resolve())
+    path = os.path.abspath(folder)
     if os.name == "nt":  # or the paths of build files can be too long to delete
-        path = "\\\\?\\" + path
+        path = "\\\\?\\UNC" + path[1:] if path.startswith("\\\\") else "\\\\?\\" + path
     try:
-        shutil.rmtree(path)
+        shutil.rmtree(path)  # removes links inside, without following them
     except OSError as e:
         raise Refused(f"Can't delete {folder}: {e.strerror}. Delete it by hand and try again.") from None
 
@@ -232,18 +274,41 @@ def check_zip(path, public, version, label):
     return check_bundle(path, public, version, label)
 
 
+def quote(text):
+    """For a POSIX shell or, on Windows, PowerShell (which also takes curly quotes as quotes)."""
+    text = str(text)
+    if os.name == "nt":
+        text = re.sub("(['\u2018\u2019\u201a\u201b])", r"\1\1", text)
+    else:
+        text = text.replace("'", "'\\''")
+    return f"'{text}'"
+
+
+def publish_command(root, version, out):
+    # No empty argument: Windows PowerShell drops it
+    return " ".join([
+        "gh release create", f"v{version}", *map(quote, (out, root.parent / "NOTICE", root / "THIRD-PARTY-LICENSES.txt")),
+        "--verify-tag", "--title", quote(f"ESP32 firmware {version}"),
+        "--notes", quote("Firmware for classic ESP32 boards. See docs/esp32.md."),
+    ])
+
+
 def release(root, key, build=run_build):
+    for name in CLEANED:  # all of them, before anything is deleted
+        check_folder(root, name)
     version, label = check_tree(root)
     public = check_key(root, key)
+    check_ignored(root)
 
     # Nothing from an earlier build may end up in a release.
+    for name in CLEANED:
+        clean(root, name)
     dist, out_dir = root / "dist", root / "dist-release"
-    for folder in (root / "build", dist, out_dir):
-        clean(folder)
     build(root, key)
 
     if check_tree(root) != (version, label):
         raise Refused("HEAD changed during the build.")
+    check_ignored(root)
     if not dist.is_dir():
         raise Refused("The build left no dist folder.")
     out_dir.mkdir()
@@ -257,13 +322,11 @@ def release(root, key, build=run_build):
     out = out_dir / f"{PROJECT}-{version}.zip"
     part.rename(out)
 
-    tag = f"v{version}"
-    assets = " ".join(f'"{p}"' for p in (out, root.parent / "NOTICE", root / "THIRD-PARTY-LICENSES.txt"))
     print(f"\nWrote {out}")
     print(f"build {b.build_id}, git {label}")
     print(f"ZIP SHA-256 {hashlib.sha256(out.read_bytes()).hexdigest()}")
-    print("\nNothing has been published. To publish, push the tag, then run:\n")
-    print(f'gh release create {tag} {assets} --verify-tag --title "ESP32 firmware {version}" --notes ""')
+    print("\nNothing has been published. To publish, push the tag, then run this from inside the repository:\n")
+    print(publish_command(root, version, out))
     return out
 
 

@@ -58,6 +58,8 @@ python -m venv $HOME\shedwatch-esp32
 $env:Path = "$HOME\shedwatch-esp32\Scripts;$env:Path"
 ```
 
+On Debian and Ubuntu, if `venv` is missing, first run `sudo apt install python3-venv`.
+
 Then `shedwatch-esp32 --help` works in that terminal window. In a new window, repeat the last `activate` or `$env:Path` line. `pipx install ./firmware/tools` also works if you have pipx.
 
 It has five commands, all over USB. Each takes `--port` (`--port COM5`, `--port /dev/ttyUSB0`); without it the tool uses the only serial port, or asks if there are several.
@@ -105,12 +107,14 @@ Docker isn't used if `IDF_PATH` is set: then the build runs with your own ESP-ID
 This overwrites whatever is on the board. Plug it in, then:
 
 ```
-shedwatch-esp32 flash --bundle shedwatch-esp32-0.1.0.zip     # a release
-shedwatch-esp32 flash --bundle firmware/dist                 # your own build
+shedwatch-esp32 flash --bundle "$HOME/Downloads/shedwatch-esp32-0.1.0.zip"   # a release
+shedwatch-esp32 flash --bundle firmware/dist                                 # your own build
 ```
 
+Give the path to where your browser saved the ZIP, with its real name. `firmware/dist` works from the repository folder.
+
 1. The tool first asks the board for its settings, which takes about 10 seconds on a new one, then checks the chip and flash size and writes the firmware.
-2. On a board that didn't answer, it asks whether to create a token: answer **yes** for a new board.
+2. On a board that didn't answer, it asks whether to create a token: answer **yes** for a new board, or one you have just erased.
 3. It prints the **token** (`sw1_` and 64 characters). **Save it now; it is shown only once** and the device never gives it out again.
 4. It asks for the Wi-Fi name and password. The password isn't shown as you type.
 5. It waits up to 60 seconds and prints the **IP address**. If the device can't connect it says why, as far as it can tell, and keeps trying by itself. Fix the settings with `shedwatch-esp32 configure`. Being too far from the router can look like a wrong password.
@@ -119,7 +123,7 @@ Write down the device ID, IP address and token.
 
 **Give the device a fixed address.** It gets its address from your router (DHCP), which may change it. In the router, add a *DHCP reservation* for the device; its MAC address is the device ID with colons (`02005e10a1c4` is `02:00:5e:10:a1:c4`).
 
-Flashing again later keeps the Wi-Fi settings and token. If the tool asks about creating a token on a device that Shedwatch already uses, answer **no**.
+Flashing again later keeps the Wi-Fi settings and token. If the tool asks about creating a token on a device that Shedwatch already uses, answer **no**, unless you have run `erase`, which deleted the old token: then answer **yes** and enter the new token in Shedwatch.
 
 If flashing fails or is interrupted, the board may not start until you run the same command again. If the tool can't talk to the board, hold its **BOOT** button while it connects, try another cable, and close other programs that use the port.
 
@@ -189,7 +193,7 @@ While an update is in progress the device can't be edited, removed or updated ag
 | "refused: the device is still trying out its last update" | Wait up to 10 minutes |
 | The update was undone | Keep Shedwatch running and USB unplugged, check the signal (dBm in the list), and try again |
 | The device doesn't start, or keeps restarting | Flash it again over USB. Wi-Fi and token are kept |
-| "couldn't save to its flash", or flashing again doesn't help | `shedwatch-esp32 erase`, then `flash`. **Erase deletes the Wi-Fi settings and token**, so it must be set up again and needs a new token in Shedwatch |
+| "couldn't save to its flash", or flashing again doesn't help | `shedwatch-esp32 erase`, then `flash`. **Erase deletes the Wi-Fi settings and token**, so answer **yes** when `flash` asks about a token, and enter the new one in Shedwatch (**Edit**) |
 | Giving the board away | `shedwatch-esp32 erase` |
 
 ## Signing keys

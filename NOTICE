@@ -28,8 +28,8 @@ texts are in firmware/THIRD-PARTY-LICENSES.txt:
 - TLSF allocator: Copyright Matthew Conte, BSD-3-Clause
 - UBSAN runtime: Copyright Linaro Limited and Jiří Zárevúcky, BSD-2-Clause
 - fast-pbkdf2 (in ESP-IDF's wpa_supplicant): Joseph Birr-Pixton, CC0
-- libgcc: Free Software Foundation, GPL-3.0 with the GCC Runtime Library
-  Exception, which lets it be linked into this firmware
+- libgcc and libstdc++: Copyright Free Software Foundation, GPL-3.0 with the GCC
+  Runtime Library Exception
 
 The flash tool in firmware/tools/ doesn't contain its dependencies. It runs
 esptool (GPL-2.0-or-later) as a separate program and uses pyserial

@@ -485,3 +485,213 @@ def test_gitignore_hides_private_keys_but_not_the_public_one(tmp_path):
     (tmp_path / "other.pem").write_text("x")
     shown = git(tmp_path, "ls-files", "--others", "--exclude-standard").splitlines()
     assert shown == [".gitignore", "firmware/keys/README.md", "firmware/keys/release_public.pem"]
+
+
+# ---- deleting old builds never reaches outside the repository ----
+
+def link_dir(link, target):
+    """A junction on Windows (no privilege needed), a symlink elsewhere."""
+    if os.name == "nt":
+        subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)], check=True, stdout=subprocess.DEVNULL)
+    else:
+        link.symlink_to(target, target_is_directory=True)
+
+
+@pytest.fixture
+def victim(tmp_path):
+    """A folder that must survive, outside the repository but inside this test's own folder."""
+    target = tmp_path / "victim"
+    (target / "sub").mkdir(parents=True)
+    (target / "file").write_text("x")
+    (target / "sub" / "file").write_text("x")
+    return target
+
+
+def survived(target):
+    return (target / "file").read_text() == "x" and (target / "sub" / "file").read_text() == "x"
+
+
+@pytest.mark.parametrize("name", ["build", "dist", "dist-release"])
+def test_a_link_in_place_of_a_folder_is_refused(rel, repo, victim, name):
+    first = repo.root / "build" / "keep.o"
+    if name != "build":
+        first.parent.mkdir()
+        first.write_text("x")
+    link_dir(repo.root / name, victim)
+    with pytest.raises(rel.Refused, match="is a link"):
+        rel.release(repo.root, repo.key_path, repo.build)
+    assert survived(victim) and repo.builds == 0
+    assert name == "build" or first.exists()  # all are checked before any is deleted
+
+
+def test_a_link_in_place_of_the_firmware_folder_is_refused(rel, repo, tmp_path):
+    moved = tmp_path / "moved"
+    repo.root.rename(moved)
+    link_dir(repo.root, moved)
+    (moved / "build").mkdir()
+    (moved / "build" / "file").write_text("x")
+    with pytest.raises(rel.Refused, match="is a link"):
+        rel.release(repo.root, repo.key_path, repo.build)
+    with pytest.raises(rel.Refused, match="is a link"):
+        rel.clean(repo.root, "build")
+    assert (moved / "build" / "file").exists() and repo.builds == 0
+
+
+def test_a_link_that_appears_after_the_check_is_not_followed(rel, repo, victim, monkeypatch):
+    monkeypatch.setattr(rel, "check_folder", lambda root, name: root / name)
+    link_dir(repo.root / "build", victim)
+    with pytest.raises(rel.Refused, match="Can't delete"):
+        rel.clean(repo.root, "build")
+    assert survived(victim)
+
+
+@pytest.mark.parametrize("deep", [False, True])
+def test_links_inside_a_folder_are_removed_not_followed(rel, repo, victim, deep):
+    inside = repo.root / "build" / "sub"
+    inside.mkdir(parents=True)
+    link_dir(inside / "link", victim)
+    (repo.root / "build" / "normal").write_text("x")
+    if deep:  # the link itself is past 260 characters
+        prefix = "\\\\?\\" if os.name == "nt" else ""
+        folder = prefix + os.path.join(str(inside), "a" * 100, "b" * 100, "c" * 100)
+        os.makedirs(folder)
+        os.rename(inside / "link", os.path.join(folder, "link"))
+    rel.release(repo.root, repo.key_path, repo.build)
+    assert not (repo.root / "build").exists()
+    assert survived(victim)
+
+
+@pytest.mark.parametrize("to_dir", [False, True])
+def test_symlinks_inside_a_folder_are_removed_not_followed(rel, repo, victim, to_dir):
+    (repo.root / "build").mkdir()
+    try:
+        (repo.root / "build" / "link").symlink_to(victim if to_dir else victim / "file", target_is_directory=to_dir)
+    except OSError:
+        pytest.skip("can't make symlinks here")
+    rel.release(repo.root, repo.key_path, repo.build)
+    assert not (repo.root / "build").exists()
+    assert survived(victim)
+
+
+def test_a_file_in_place_of_a_folder_is_refused(rel, repo):
+    (repo.top / ".git/info/exclude").write_text("build\n")
+    (repo.root / "build").write_text("x")
+    refused(rel, repo, "isn't a folder")
+
+
+def test_only_the_repositorys_own_firmware_folder_is_cleaned(rel, repo):
+    nested = repo.top / "copy" / "firmware"
+    (nested / "build").mkdir(parents=True)
+    with pytest.raises(rel.Refused, match="isn't this repository's firmware folder"):
+        rel.clean(nested, "build")
+    assert (nested / "build").exists()
+
+
+def test_a_repository_reached_through_a_link_still_works(rel, repo, tmp_path):
+    link_dir(tmp_path / "alias", repo.top)
+    repo.root = tmp_path / "alias" / "firmware"
+    (repo.root / "build").mkdir()
+    rel.release(repo.root, repo.key_path, repo.build)
+    assert not (repo.root / "build").exists()
+
+
+# ---- files Git doesn't show ----
+
+@pytest.mark.parametrize("where", ["info/exclude", "core.excludesFile", ".gitignore"])
+@pytest.mark.parametrize("name", ["sdkconfig.defaults.esp32", "main/extra.h", "components/x/CMakeLists.txt",
+                                  "tools/json.py", "tools/shedwatch_esp32/extra.py", "sdkconfig", " build/x.c", "buildx/x.c", "main/build/x.c",
+                                  "main/__pycache__/x.h"])
+def test_an_ignored_file_among_the_sources_is_refused(rel, repo, tmp_path, where, name):
+    if where == "info/exclude":
+        (repo.top / ".git/info/exclude").write_text("/firmware/**\n")
+    elif where == "core.excludesFile":
+        (tmp_path / "ignore").write_text("/firmware/**\n")
+        git(repo.top, "config", "core.excludesFile", str(tmp_path / "ignore"))
+    else:
+        (repo.top / ".gitignore").write_text("/firmware/**\n")
+        repo.commit()
+        repo.retag()
+    path = repo.root / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("x")
+    assert git(repo.top, "status", "--porcelain", "--untracked-files=all") == ""
+    refused(rel, repo, "ignores")
+
+
+def test_an_ignored_file_that_appears_during_the_build_is_refused(rel, repo):
+    (repo.top / ".git/info/exclude").write_text("extra.h\n")
+    repo.after = lambda dist: (repo.root / "extra.h").write_text("x")
+    refused(rel, repo, "ignores", built=True)
+
+
+def test_build_outputs_are_not_mistaken_for_sources(rel, repo):
+    for name in ("build/x.o", "build-crash_boot/x.o", "build-key/public.bin", "dist/x", "dist-no_wifi/x",
+                 "dist-release/x.zip", "__pycache__/release.cpython-313.pyc",
+                 "tools/shedwatch_esp32/__pycache__/bundle.cpython-313.pyc", "tools/build/lib/x.py",
+                 "tools/shedwatch_esp32.egg-info/PKG-INFO", "tools/.pytest_cache/README.md"):
+        (repo.root / name).parent.mkdir(parents=True, exist_ok=True)
+        (repo.root / name).write_text("x")
+    (repo.top / ".git/info/exclude").write_text("/firmware/**\n")
+    (repo.top / "outside.pem").write_text("x")  # ignored, and not read by the build
+    assert rel.release(repo.root, repo.key_path, repo.build).is_file()
+
+
+# ---- the printed command ----
+
+def parse_sh(line, tmp_path):
+    sh = shutil.which("sh")
+    if not sh:
+        pytest.skip("no sh here")
+    return run_printer([sh, "-c"], line, "'{}' '{}' ", tmp_path)
+
+
+def parse_powershell(line, tmp_path):
+    if os.name != "nt":
+        pytest.skip("Windows PowerShell only")
+    return run_printer(["powershell", "-NoProfile", "-Command", "-"], line, "& '{}' '{}' ", tmp_path)
+
+
+def run_printer(shell, line, call, tmp_path):
+    """Runs the line with `gh` replaced by a program that only prints its arguments."""
+    assert line.startswith("gh ")
+    printer = tmp_path / "printer.py"
+    printer.write_text("import json, sys\nprint(json.dumps(sys.argv[1:]))\n")
+    line = call.format(sys.executable, printer) + line[3:]
+    stdin = line + "\n" if shell[-1] == "-" else None
+    p = subprocess.run(shell if stdin else [*shell, line], input=stdin, check=True, text=True, stdout=subprocess.PIPE)
+    return json.loads(p.stdout)
+
+
+def wanted_argv(top):
+    root = top / "firmware"
+    return ["release", "create", "v1.2.3", str(root / "dist-release" / "shedwatch-esp32-1.2.3.zip"),
+            str(top / "NOTICE"), str(root / "THIRD-PARTY-LICENSES.txt"), "--verify-tag",
+            "--title", "ESP32 firmware 1.2.3", "--notes"]
+
+
+@pytest.mark.parametrize("parse", [parse_sh, parse_powershell], ids=["sh", "powershell"])
+@pytest.mark.parametrize("folder", ["plain", "with spaces", "a $HOME b", "a;b&c (d) `e %PATH% #!", "d'Arc"])
+def test_the_printed_command_means_what_it_says(rel, tmp_path, capsys, parse, folder):
+    if "'" in folder and (parse is parse_sh) == (os.name == "nt"):
+        pytest.skip("a quote in a path is written for this system's own shell")
+    (tmp_path / folder).mkdir()
+    repo = Repo(tmp_path / folder)
+    rel.release(repo.root, repo.key_path, repo.build)
+    line = next(x for x in capsys.readouterr().out.splitlines() if x.startswith("gh "))
+    argv = parse(line, tmp_path)
+    assert argv[:-1] == wanted_argv(repo.top)
+    assert argv[-1].strip() and not argv[-1].startswith("-")  # a note
+    assert all(argv)
+
+
+def test_the_output_says_where_to_run_the_command(rel, repo, capsys):
+    rel.release(repo.root, repo.key_path, repo.build)
+    assert "from inside the repository" in capsys.readouterr().out
+
+
+def test_windows_may_run_the_build_script(rel, tmp_path, monkeypatch):
+    calls = []
+    monkeypatch.setattr(rel.subprocess, "run", lambda cmd: calls.append(cmd) or subprocess.CompletedProcess(cmd, 0))
+    monkeypatch.setattr(rel.os, "name", "nt")
+    rel.run_build(tmp_path, "k.pem")
+    assert calls[0][:6] == ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(tmp_path / "build.ps1")]
