@@ -135,7 +135,9 @@
     const back = opener
     opener = null
     if (back) void tick().then(() => {
-      if (!alive) return
+      // Not if the focus has moved on to somewhere else on the page meanwhile.
+      const at = document.activeElement
+      if (!alive || (at?.isConnected && at !== document.body && !section?.contains(at))) return
       const target = back.isConnected && !back.matches(':disabled') ? back : addButton
       target?.focus()
     })
