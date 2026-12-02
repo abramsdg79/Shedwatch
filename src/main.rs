@@ -69,8 +69,8 @@ fn reset_password(path: &std::path::Path) -> anyhow::Result<()> {
     let store = shedwatch::store::Store::open(&cfg.storage.path)?;
     store.reset_admin()?;
     println!(
-        "Settings password removed. Open the Settings tab to set a new one; it asks for a setup code, which the \
-         monitor writes to its log: sudo journalctl -u shedwatch | grep 'setup code'"
+        "Admin password removed (the User password, if set, is kept) and every device logged out. Open the \
+         Settings tab to set a new one; it asks for a setup code, which the monitor writes to its log: sudo journalctl -u shedwatch | grep 'setup code'"
     );
     Ok(())
 }

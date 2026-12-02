@@ -6,10 +6,11 @@ use anyhow::{Context, anyhow};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use crate::aggregate::Sample;
+use crate::auth::Role;
 use crate::event::{Event, EventKind};
 
 const SAMPLE_SECS: i64 = 30;
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 
 /// Grid voltage below this is a sag, above `SWELL_V` a swell (230 V ± 10%, NRS 048).
 pub const SAG_V: f32 = 207.0;
@@ -114,6 +115,17 @@ CREATE TABLE sessions (
 );
 ";
 
+/// One password per role, and the role each login session was made for.
+const MIGRATION_4: &str = "
+CREATE TABLE passwords (
+    role TEXT PRIMARY KEY CHECK (role IN ('admin', 'user')),
+    password_hash TEXT NOT NULL
+);
+INSERT INTO passwords (role, password_hash) SELECT 'admin', password_hash FROM admin;
+DROP TABLE admin;
+ALTER TABLE sessions ADD COLUMN role TEXT NOT NULL DEFAULT 'admin';
+";
+
 const RAW_COLS: &str = "ts, n, pv1_w, pv2_w, pv_w, load_w, grid_w, battery_w, inverter_w, soc, \
 battery_v, battery_temp_c, grid_v, grid_hz, grid_connected, inverter_state, dc_temp_c, \
 radiator_temp_c, fault_bits, day_pv_kwh, day_load_kwh, day_grid_import_kwh, \
@@ -184,7 +196,7 @@ impl Store {
                 "database schema version {version} is newer than supported version {SCHEMA_VERSION}"
             );
         }
-        for (to, migration) in [(1, MIGRATION_1), (2, MIGRATION_2), (3, MIGRATION_3)] {
+        for (to, migration) in [(1, MIGRATION_1), (2, MIGRATION_2), (3, MIGRATION_3), (4, MIGRATION_4)] {
             if version < to {
                 conn.execute_batch(&format!(
                     "BEGIN; {migration} PRAGMA user_version = {to}; COMMIT;"
@@ -514,42 +526,71 @@ impl Store {
         Ok(conn.execute("DELETE FROM app_config WHERE section = ?1", params![section])? > 0)
     }
 
-    pub fn admin_hash(&self) -> anyhow::Result<Option<String>> {
+    pub fn password_hash(&self, role: Role) -> anyhow::Result<Option<String>> {
         let conn = self.conn.lock().map_err(|_| anyhow!("store lock poisoned"))?;
-        Ok(conn.query_row("SELECT password_hash FROM admin WHERE id = 1", [], |r| r.get(0)).optional()?)
+        Ok(conn
+            .query_row("SELECT password_hash FROM passwords WHERE role = ?1", params![role.as_str()], |r| r.get(0))
+            .optional()?)
     }
 
-    /// Sets the admin password hash unless one is set; whether it was set.
+    /// Sets the Admin password hash unless one is set; whether it was set.
     pub fn set_admin_hash_if_none(&self, hash: &str) -> anyhow::Result<bool> {
         let conn = self.conn.lock().map_err(|_| anyhow!("store lock poisoned"))?;
-        Ok(conn.execute("INSERT OR IGNORE INTO admin (id, password_hash) VALUES (1, ?1)", params![hash])? > 0)
+        Ok(conn.execute(
+            "INSERT OR IGNORE INTO passwords (role, password_hash) VALUES ('admin', ?1)",
+            params![hash],
+        )? > 0)
     }
 
-    /// Removes the admin password and every session.
+    /// Sets or replaces the User password hash and logs every User out.
+    pub fn set_user_hash(&self, hash: &str) -> anyhow::Result<()> {
+        let mut conn = self.conn.lock().map_err(|_| anyhow!("store lock poisoned"))?;
+        let tx = conn.transaction()?;
+        tx.execute("INSERT OR REPLACE INTO passwords (role, password_hash) VALUES ('user', ?1)", params![hash])?;
+        tx.execute("DELETE FROM sessions WHERE role = 'user'", [])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Removes the User password and logs every User out.
+    pub fn remove_user_hash(&self) -> anyhow::Result<()> {
+        let conn = self.conn.lock().map_err(|_| anyhow!("store lock poisoned"))?;
+        conn.execute_batch("BEGIN; DELETE FROM passwords WHERE role = 'user'; DELETE FROM sessions WHERE role = 'user'; COMMIT;")?;
+        Ok(())
+    }
+
+    /// Removes the Admin password and every session; the User password is kept.
     pub fn reset_admin(&self) -> anyhow::Result<()> {
         let conn = self.conn.lock().map_err(|_| anyhow!("store lock poisoned"))?;
-        conn.execute_batch("BEGIN; DELETE FROM admin; DELETE FROM sessions; COMMIT;")?;
+        conn.execute_batch("BEGIN; DELETE FROM passwords WHERE role = 'admin'; DELETE FROM sessions; COMMIT;")?;
         Ok(())
     }
 
     /// `token_hash` is the SHA-256 of the cookie token, never the token.
-    pub fn put_session(&self, token_hash: &str, expires_ms: i64) -> anyhow::Result<()> {
+    pub fn put_session(&self, token_hash: &str, role: Role, expires_ms: i64) -> anyhow::Result<()> {
         let conn = self.conn.lock().map_err(|_| anyhow!("store lock poisoned"))?;
         conn.execute(
-            "INSERT OR REPLACE INTO sessions (token_hash, expires_ms) VALUES (?1, ?2)",
-            params![token_hash, expires_ms],
+            "INSERT OR REPLACE INTO sessions (token_hash, expires_ms, role) VALUES (?1, ?2, ?3)",
+            params![token_hash, expires_ms, role.as_str()],
         )?;
         Ok(())
     }
 
-    /// Whether the session exists and has not expired (expired ones are removed).
-    pub fn session_valid(&self, token_hash: &str, now_ms: i64) -> anyhow::Result<bool> {
+    /// The role of the session if it exists and has not expired (expired ones are removed).
+    pub fn session_role(&self, token_hash: &str, now_ms: i64) -> anyhow::Result<Option<Role>> {
         let conn = self.conn.lock().map_err(|_| anyhow!("store lock poisoned"))?;
         conn.execute("DELETE FROM sessions WHERE expires_ms <= ?1", params![now_ms])?;
-        Ok(conn
-            .query_row("SELECT 1 FROM sessions WHERE token_hash = ?1", params![token_hash], |_| Ok(()))
-            .optional()?
-            .is_some())
+        let role: Option<String> = conn
+            .query_row("SELECT role FROM sessions WHERE token_hash = ?1", params![token_hash], |r| r.get(0))
+            .optional()?;
+        Ok(role.as_deref().and_then(Role::parse))
+    }
+
+    /// Logs out every session of the role.
+    pub fn delete_sessions(&self, role: Role) -> anyhow::Result<()> {
+        let conn = self.conn.lock().map_err(|_| anyhow!("store lock poisoned"))?;
+        conn.execute("DELETE FROM sessions WHERE role = ?1", params![role.as_str()])?;
+        Ok(())
     }
 
     pub fn delete_session(&self, token_hash: &str) -> anyhow::Result<()> {
@@ -654,22 +695,73 @@ mod tests {
     }
 
     #[test]
-    fn admin_and_sessions() {
+    fn roles_and_sessions() {
         let (_d, store) = open_tmp();
-        assert_eq!(store.admin_hash().unwrap(), None);
+        assert_eq!(store.password_hash(Role::Admin).unwrap(), None);
+        assert_eq!(store.password_hash(Role::User).unwrap(), None);
         assert!(store.set_admin_hash_if_none("h1").unwrap());
         assert!(!store.set_admin_hash_if_none("h2").unwrap(), "second setup refused");
-        assert_eq!(store.admin_hash().unwrap().as_deref(), Some("h1"));
-        store.put_session("tok", 5_000).unwrap();
-        assert!(store.session_valid("tok", 4_000).unwrap());
-        assert!(!store.session_valid("tok", 5_000).unwrap(), "expired");
-        assert!(!store.session_valid("other", 1).unwrap());
-        store.delete_session("tok").unwrap();
-        assert!(!store.session_valid("tok", 1).unwrap());
-        store.put_session("a", 9_000).unwrap();
+        store.set_user_hash("u1").unwrap();
+        assert_eq!(store.password_hash(Role::User).unwrap().as_deref(), Some("u1"));
+        assert_eq!(store.password_hash(Role::Admin).unwrap().as_deref(), Some("h1"));
+        store.put_session("a", Role::Admin, 9_000).unwrap();
+        store.put_session("u", Role::User, 5_000).unwrap();
+        assert_eq!(store.session_role("a", 4_000).unwrap(), Some(Role::Admin));
+        assert_eq!(store.session_role("u", 4_000).unwrap(), Some(Role::User));
+        assert_eq!(store.session_role("u", 5_000).unwrap(), None, "expired");
+        store.put_session("u", Role::User, 9_000).unwrap();
+        store.set_user_hash("u2").unwrap();
+        assert_eq!(store.session_role("u", 1).unwrap(), None, "new User password drops User sessions");
+        assert_eq!(store.session_role("a", 1).unwrap(), Some(Role::Admin));
+        store.delete_sessions(Role::Admin).unwrap();
+        assert_eq!(store.session_role("a", 1).unwrap(), None);
+        store.put_session("u", Role::User, 9_000).unwrap();
+        store.remove_user_hash().unwrap();
+        assert_eq!(store.password_hash(Role::User).unwrap(), None);
+        assert_eq!(store.session_role("u", 1).unwrap(), None);
+        store.put_session("t", Role::Admin, 9_000).unwrap();
+        store.delete_session("t").unwrap();
+        assert_eq!(store.session_role("t", 1).unwrap(), None);
+    }
+
+    #[test]
+    fn reset_admin_keeps_user_password() {
+        let (_d, store) = open_tmp();
+        assert!(store.set_admin_hash_if_none("h").unwrap());
+        store.set_user_hash("u").unwrap();
+        store.put_session("a", Role::Admin, 9_000).unwrap();
+        store.put_session("u", Role::User, 9_000).unwrap();
         store.reset_admin().unwrap();
-        assert_eq!(store.admin_hash().unwrap(), None);
-        assert!(!store.session_valid("a", 1).unwrap(), "reset drops sessions");
+        assert_eq!(store.password_hash(Role::Admin).unwrap(), None);
+        assert_eq!(store.password_hash(Role::User).unwrap().as_deref(), Some("u"));
+        assert_eq!(store.session_role("a", 1).unwrap(), None);
+        assert_eq!(store.session_role("u", 1).unwrap(), None);
+    }
+
+    #[test]
+    fn migration_4_keeps_admin_and_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db.sqlite");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(&format!(
+                "BEGIN; {MIGRATION_1} {MIGRATION_2} {MIGRATION_3} PRAGMA user_version = 3; COMMIT;"
+            ))
+            .unwrap();
+            conn.execute("INSERT INTO admin (id, password_hash) VALUES (1, 'h')", []).unwrap();
+            conn.execute("INSERT INTO sessions (token_hash, expires_ms) VALUES ('t', 9000)", []).unwrap();
+        }
+        let store = Store::open(&path).unwrap();
+        assert_eq!(store.password_hash(Role::Admin).unwrap().as_deref(), Some("h"));
+        assert_eq!(store.session_role("t", 1).unwrap(), Some(Role::Admin));
+        assert_eq!(store.password_hash(Role::User).unwrap(), None);
+        let version: i64 = store
+            .conn
+            .lock()
+            .unwrap()
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 4);
     }
 
     fn open_tmp() -> (tempfile::TempDir, Store) {

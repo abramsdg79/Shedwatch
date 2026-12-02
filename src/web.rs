@@ -134,7 +134,7 @@ fn session_token(h: &HeaderMap) -> Option<String> {
 
 fn logged_in(s: &AppState, h: &HeaderMap) -> bool {
     session_token(h).is_some_and(|t| {
-        s.store.session_valid(&crate::auth::token_hash(&t), now_ms()).unwrap_or_else(|e| {
+        s.store.session_role(&crate::auth::token_hash(&t), now_ms()).map(|r| r.is_some()).unwrap_or_else(|e| {
             tracing::error!("store: session check failed: {e:#}");
             false
         })
@@ -148,7 +148,7 @@ fn require_login(s: &AppState, h: &HeaderMap) -> Result<(), Response> {
 /// Starts a session and returns the response that sets its cookie.
 fn start_session(s: &AppState) -> Response {
     let token = crate::auth::new_token();
-    if let Err(e) = s.store.put_session(&crate::auth::token_hash(&token), now_ms() + crate::auth::SESSION_MS) {
+    if let Err(e) = s.store.put_session(&crate::auth::token_hash(&token), crate::auth::Role::Admin, now_ms() + crate::auth::SESSION_MS) {
         return internal(e);
     }
     let cookie = format!(
@@ -179,7 +179,7 @@ fn too_many(wait_s: i64) -> Response {
 }
 
 async fn auth_status(State(s): State<AppState>, h: HeaderMap) -> Response {
-    match s.store.admin_hash() {
+    match s.store.password_hash(crate::auth::Role::Admin) {
         Ok(hash) => {
             if hash.is_none() {
                 // Make (and log) the setup code as soon as someone could need it.
@@ -203,7 +203,7 @@ async fn auth_setup(State(s): State<AppState>, ext: axum::http::Extensions, h: H
         Ok(b) => b,
         Err(r) => return r,
     };
-    match s.store.admin_hash() {
+    match s.store.password_hash(crate::auth::Role::Admin) {
         Ok(None) => {}
         Ok(Some(_)) => return api_error(StatusCode::CONFLICT, "a password is already set; log in instead"),
         Err(e) => return internal(e),
@@ -249,7 +249,7 @@ async fn auth_login(State(s): State<AppState>, ext: axum::http::Extensions, h: H
         Ok(b) => b,
         Err(r) => return r,
     };
-    let hash = match s.store.admin_hash() {
+    let hash = match s.store.password_hash(crate::auth::Role::Admin) {
         Ok(Some(h)) => h,
         Ok(None) => return api_error(StatusCode::CONFLICT, "no password is set yet"),
         Err(e) => return internal(e),

@@ -13,6 +13,31 @@ pub const MAX_FAILURES: usize = 5;
 pub const LOCK_WINDOW_MS: i64 = 15 * 60_000;
 pub const COOKIE: &str = "shedwatch_session";
 
+/// Who a login is for: `User` only views, `Admin` also changes settings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Role {
+    User,
+    Admin,
+}
+
+impl Role {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Role::User => "user",
+            Role::Admin => "admin",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Role> {
+        match s {
+            "user" => Some(Role::User),
+            "admin" => Some(Role::Admin),
+            _ => None,
+        }
+    }
+}
+
 pub fn hash_password(pw: &str) -> anyhow::Result<String> {
     use argon2::password_hash::{PasswordHasher, SaltString, rand_core::OsRng};
     let salt = SaltString::generate(&mut OsRng);
