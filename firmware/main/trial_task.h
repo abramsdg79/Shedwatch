@@ -17,6 +17,9 @@ void trial_wifi(bool up);
 void trial_status_request(void); /* an authenticated /status */
 void trial_dry_run_passed(void); /* of a slot-sized body */
 
+/* Confirmed, but that couldn't be saved yet; it is retried. */
+bool trial_unsaved(void);
+
 typedef struct {
     bool active, dry_run_ok;
     uint32_t remaining_s;

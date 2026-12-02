@@ -46,8 +46,8 @@ static void status(void)
 {
     uint8_t mac[6] = {0}, key[32];
     char ssid[33], pass[64], ip[16], json[400];
-    bool has_wifi = nvs_store_get_wifi(ssid, pass);
-    bool has_token = nvs_store_get_key(key);
+    bool has_wifi = nvs_store_get_wifi(ssid, pass) == NVS_FOUND;
+    bool has_token = nvs_store_get_key(key) == NVS_FOUND;
     mbedtls_platform_zeroize(ssid, sizeof ssid);
     mbedtls_platform_zeroize(pass, sizeof pass);
     mbedtls_platform_zeroize(key, sizeof key);

@@ -34,15 +34,24 @@ bool nvs_store_ok(void)
     return s_ok;
 }
 
-static bool get_str(const char *key, char *out, size_t size)
+#define TRIES 3
+
+static nvs_result get_str(const char *key, char *out, size_t size)
 {
-    out[0] = 0;
-    size_t len = size;
-    if (!s_ok || nvs_get_str(s_nvs, key, out, &len) != ESP_OK) {
-        mbedtls_platform_zeroize(out, size);
-        return false;
+    esp_err_t err = ESP_ERR_NVS_NOT_INITIALIZED;
+    for (int i = 0; s_ok && i < TRIES; i++) {
+        size_t len = size;
+        out[0] = 0;
+        err = nvs_get_str(s_nvs, key, out, &len);
+        if (err == ESP_OK) {
+            return NVS_FOUND;
+        }
+        if (err == ESP_ERR_NVS_NOT_FOUND) {
+            break;
+        }
     }
-    return true;
+    mbedtls_platform_zeroize(out, size);
+    return err == ESP_ERR_NVS_NOT_FOUND ? NVS_NONE : NVS_ERROR;
 }
 
 static bool done(const char *key, esp_err_t err)
@@ -58,7 +67,12 @@ static bool done(const char *key, esp_err_t err)
 
 static bool set_str(const char *key, const char *value)
 {
-    return s_ok && done(key, nvs_set_str(s_nvs, key, value));
+    for (int i = 0; s_ok && i < TRIES; i++) {
+        if (done(key, nvs_set_str(s_nvs, key, value))) {
+            return true;
+        }
+    }
+    return false;
 }
 
 static uint8_t get_u8(const char *key)
@@ -72,19 +86,22 @@ static uint8_t get_u8(const char *key)
 
 static bool set_u8(const char *key, uint8_t value)
 {
-    return s_ok && done(key, nvs_set_u8(s_nvs, key, value));
+    for (int i = 0; s_ok && i < TRIES; i++) {
+        if (done(key, nvs_set_u8(s_nvs, key, value))) {
+            return true;
+        }
+    }
+    return false;
 }
 
-bool nvs_store_get_wifi(char ssid[33], char pass[64])
+nvs_result nvs_store_get_wifi(char ssid[33], char pass[64])
 {
-    if (!get_str("ssid", ssid, 33) || ssid[0] == 0) {
+    nvs_result r = get_str("ssid", ssid, 33);
+    if (r != NVS_FOUND) {
         pass[0] = 0;
-        return false;
+        return r;
     }
-    if (!get_str("pass", pass, 64)) {
-        return false; // a half-saved pair: never join without the password
-    }
-    return true;
+    return get_str("pass", pass, 64); // never join without the password
 }
 
 bool nvs_store_set_wifi(const char *ssid, const char *pass)
@@ -92,12 +109,15 @@ bool nvs_store_set_wifi(const char *ssid, const char *pass)
     return set_str("pass", pass) && set_str("ssid", ssid);
 }
 
-bool nvs_store_get_key(uint8_t key[32])
+nvs_result nvs_store_get_key(uint8_t key[32])
 {
     char text[69];
-    bool ok = get_str("token", text, sizeof text) && sw_token_decode(text, key);
+    nvs_result r = get_str("token", text, sizeof text);
+    if (r == NVS_FOUND && !sw_token_decode(text, key)) {
+        r = NVS_ERROR;
+    }
     mbedtls_platform_zeroize(text, sizeof text);
-    return ok;
+    return r;
 }
 
 bool nvs_store_set_token(const char *token)
@@ -140,19 +160,28 @@ bool nvs_store_set_crash_switched(bool switched)
     return set_u8("crash_sw", switched);
 }
 
-void nvs_store_get_crash_go(char build[65])
+nvs_result nvs_store_get_crash_go(char image[CRASH_GO_LEN])
 {
-    get_str("crash_go", build, 65);
+    return get_str("crash_go", image, CRASH_GO_LEN);
 }
 
-bool nvs_store_set_crash_go(const char *build)
+bool nvs_store_set_crash_go(const char *image)
 {
-    if (build[0]) {
-        return set_str("crash_go", build);
+    return set_str("crash_go", image);
+}
+
+bool nvs_store_clear_crash_go(void)
+{
+    char image[CRASH_GO_LEN];
+    for (int i = 0; s_ok && i < TRIES; i++) {
+        esp_err_t err = nvs_erase_key(s_nvs, "crash_go");
+        if (err != ESP_ERR_NVS_NOT_FOUND) {
+            done("crash_go", err);
+        }
+        if (nvs_store_get_crash_go(image) == NVS_NONE) {
+            return true;
+        }
     }
-    if (!s_ok) {
-        return false;
-    }
-    esp_err_t err = nvs_erase_key(s_nvs, "crash_go");
-    return err == ESP_ERR_NVS_NOT_FOUND || done("crash_go", err);
+    ESP_LOGE(TAG, "crash_go can't be cleared");
+    return false;
 }

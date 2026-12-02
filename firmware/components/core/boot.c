@@ -16,9 +16,9 @@ static bool same(const char *a, const char *b) { return a && b && a[0] && strcmp
 sw_boot_out sw_boot_decide(const sw_boot_in *in) {
     sw_boot_out o = {.upd = in->upd};
     /* A crash_go for another build is cleared too: left behind, it would let a
-     * later update to that build skip its trial. */
+     * later update to that image skip its trial. */
     o.clear_go = in->go && in->go[0];
-    if (same(in->go, in->build)) {
+    if (same(in->go, in->self)) {
         o.mark_valid = in->pending_verify;
         o.switched = true;
         if (!same(in->upd_build, in->build)) o.upd = SW_UPD_ROLLED_BACK;
@@ -30,6 +30,14 @@ sw_boot_out sw_boot_decide(const sw_boot_in *in) {
         o.clear_switched = running;
     }
     return o;
+}
+
+bool sw_pending_verify(sw_read_pending_fn read, void *ctx, unsigned tries) {
+    for (unsigned i = 0; read && i < tries; i++) {
+        bool pending;
+        if (read(ctx, &pending)) return pending;
+    }
+    return true;
 }
 
 bool sw_crash_target_ok(bool other_valid, const char *other_build, const char *upd_build, sw_upd upd) {

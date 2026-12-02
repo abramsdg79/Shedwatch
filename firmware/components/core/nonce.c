@@ -20,9 +20,9 @@ void sw_nonce_issue(sw_nonces *s, uint64_t now_ms, const uint8_t rnd[8], char ou
     tag(s, head, out + 32); /* also writes the NUL */
 }
 
-/* Authentic and unexpired; sets *exp_ms to the first millisecond it is no longer valid. */
-static bool verify(const sw_nonces *s, uint64_t now_ms, const char *nonce, uint64_t *exp_ms) {
-    if (!s || !s->hmac || !sw_is_hex_exact(nonce, NONCE_LEN)) return false;
+/* Sets *exp_ms to the first millisecond a valid nonce is no longer valid. */
+static sw_refusal verify(const sw_nonces *s, uint64_t now_ms, const char *nonce, uint64_t *exp_ms) {
+    if (!s || !s->hmac || !sw_is_hex_exact(nonce, NONCE_LEN)) return SW_REFUSE_NOT_AUTHENTIC;
     uint8_t head[16];
     char want[33];
     sw_hex_decode(nonce, head, 16);
@@ -30,16 +30,24 @@ static bool verify(const sw_nonces *s, uint64_t now_ms, const char *nonce, uint6
     bool ok = sw_hex_eq_ct(want, nonce + 32, 32);
     uint64_t ts = 0;
     for (int i = 0; i < 8; i++) ts = ts << 8 | head[i];
-    if (!ok || now_ms < ts || now_ms - ts >= SW_NONCE_TTL_MS) return false;
+    if (!ok) return SW_REFUSE_NOT_AUTHENTIC;
+    if (now_ms < ts) return SW_REFUSE_FUTURE;
+    if (now_ms - ts >= SW_NONCE_TTL_MS) return SW_REFUSE_EXPIRED;
     if (exp_ms) *exp_ms = ts > UINT64_MAX - SW_NONCE_TTL_MS ? UINT64_MAX : ts + SW_NONCE_TTL_MS;
-    return true;
+    return SW_REFUSE_NONE;
 }
 
-bool sw_nonce_check(sw_nonces *s, uint64_t now_ms, const char *nonce) { return verify(s, now_ms, nonce, NULL); }
+sw_refusal sw_nonce_inspect(const sw_nonces *s, uint64_t now_ms, const char *nonce) {
+    return verify(s, now_ms, nonce, NULL);
+}
+
+bool sw_nonce_check(sw_nonces *s, uint64_t now_ms, const char *nonce) {
+    return verify(s, now_ms, nonce, NULL) == SW_REFUSE_NONE;
+}
 
 sw_nonce_result sw_nonce_consume(sw_nonces *s, uint64_t now_ms, const char *nonce) {
     uint64_t exp;
-    if (!verify(s, now_ms, nonce, &exp)) return SW_NONCE_BAD;
+    if (verify(s, now_ms, nonce, &exp) != SW_REFUSE_NONE) return SW_NONCE_BAD;
     size_t free_slot = USED_N;
     for (size_t i = 0; i < USED_N; i++) {
         if (s->used[i].nonce[0] == 0 || s->used[i].exp_ms <= now_ms) {

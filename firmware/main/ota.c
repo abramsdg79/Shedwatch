@@ -1,6 +1,7 @@
 #include "ota.h"
 
 #include <stdatomic.h>
+#include <stdio.h>
 #include <string.h>
 
 #include "esp_app_desc.h"
@@ -49,10 +50,33 @@ const esp_partition_t *ota_running(void)
     return esp_ota_get_running_partition();
 }
 
-bool ota_pending_verify(void)
+static bool read_pending(void *ctx, bool *pending)
 {
     esp_ota_img_states_t state;
-    return esp_ota_get_state_partition(ota_running(), &state) == ESP_OK && state == ESP_OTA_IMG_PENDING_VERIFY;
+    esp_err_t err = esp_ota_get_state_partition(ota_running(), &state);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "reading this image's state failed: %s", esp_err_to_name(err));
+        vTaskDelay(pdMS_TO_TICKS(20));
+        return false;
+    }
+    *pending = state == ESP_OTA_IMG_PENDING_VERIFY;
+    return true;
+}
+
+bool ota_pending_verify(void)
+{
+    static bool known, pending; // first called from app_main, before other tasks
+    if (!known) {
+        pending = sw_pending_verify(read_pending, NULL, 5);
+        known = true;
+    }
+    return pending;
+}
+
+/* How crash_go names an image. */
+static void image_name(char out[CRASH_GO_LEN], const char *build, const esp_partition_t *slot)
+{
+    snprintf(out, CRASH_GO_LEN, "%s@%u", build, (unsigned)slot->subtype);
 }
 
 static const esp_partition_t *spare(void)
@@ -89,7 +113,7 @@ static void crash_fallback(void)
     const esp_partition_t *other = spare();
     esp_ota_img_states_t state;
     esp_app_desc_t desc;
-    char build[65];
+    char build[65], image[CRASH_GO_LEN];
     nvs_update u;
     if (!other || esp_ota_get_partition_description(other, &desc) != ESP_OK) {
         ESP_LOGE(TAG, "crash loop, and no other image");
@@ -97,15 +121,16 @@ static void crash_fallback(void)
     }
     bool valid = esp_ota_get_state_partition(other, &state) == ESP_OK && state == ESP_OTA_IMG_VALID;
     hex32(desc.app_elf_sha256, build);
+    image_name(image, build, other);
     nvs_store_get_update(&u);
-    if (!sw_crash_target_ok(valid, build, u.build, u.result) || !nvs_store_set_crash_go(build)) {
+    if (!sw_crash_target_ok(valid, build, u.build, u.result) || !nvs_store_set_crash_go(image)) {
         ESP_LOGE(TAG, "crash loop, but the other image isn't known to be good");
         return;
     }
     esp_err_t err = esp_ota_set_boot_partition(other); // checks the image and its signature
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "crash loop, but the other image is unusable: %s", esp_err_to_name(err));
-        nvs_store_set_crash_go("");
+        nvs_store_clear_crash_go();
         return;
     }
     nvs_store_set_crash_switched(true);
@@ -115,13 +140,15 @@ static void crash_fallback(void)
 
 void ota_boot(esp_reset_reason_t reason)
 {
-    char go[65];
+    char go[CRASH_GO_LEN], self[CRASH_GO_LEN];
     nvs_update u;
-    nvs_store_get_crash_go(go);
+    nvs_result go_read = nvs_store_get_crash_go(go);
+    image_name(self, ota_build_id(), ota_running());
     nvs_store_get_update(&u);
     sw_boot_in in = {
         .pending_verify = ota_pending_verify(),
         .build = ota_build_id(),
+        .self = self,
         .go = go,
         .upd_build = u.build,
         .upd_slot_matches = u.slot == ota_running()->subtype,
@@ -140,15 +167,16 @@ void ota_boot(esp_reset_reason_t reason)
     }
     sw_crash crash = nvs_store_get_crash();
     bool switched = out.switched || (crash.switched && !out.clear_switched);
+    bool saved = true;
     if (switched != crash.switched) {
-        nvs_store_set_crash_switched(switched);
+        saved = nvs_store_set_crash_switched(switched);
         crash.switched = switched;
     }
-    if (out.upd != u.result) {
+    if (out.upd != u.result && saved) { // if not saved, the next boot tries both again
         nvs_store_set_update_result(out.upd);
     }
-    if (out.clear_go) {
-        nvs_store_set_crash_go("");
+    if (out.clear_go || go_read != NVS_NONE) {
+        nvs_store_clear_crash_go(); // updates are refused until it is gone
     }
 
     uint8_t count = crash.count;
@@ -280,6 +308,12 @@ static ota_result receive(ota_read_fn read, void *ctx, uint32_t len, const char 
     if (!dry_run) {
         if (trial_get().active) {
             return fail(409, "on_trial");
+        }
+        // A stale crash_go could let this update skip its trial, and an unsaved
+        // confirmation would overwrite its record.
+        char go[CRASH_GO_LEN];
+        if (trial_unsaved() || (nvs_store_get_crash_go(go) != NVS_NONE && !nvs_store_clear_crash_go())) {
+            return fail(409, "busy");
         }
         if (!slot) {
             return fail(500, "internal");

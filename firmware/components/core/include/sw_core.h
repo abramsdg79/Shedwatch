@@ -49,6 +49,41 @@ bool sw_nonce_check(sw_nonces *, uint64_t now_ms, const char *nonce);
  * entries are unexpired, otherwise records it and returns OK. Expired entries are reused. */
 sw_nonce_result sw_nonce_consume(sw_nonces *, uint64_t now_ms, const char *nonce);
 
+/* --- Authentication --- */
+
+/* Why a request was refused. The names are for the log and hold no secrets. */
+typedef enum {
+    SW_REFUSE_NONE,
+    SW_REFUSE_NO_TOKEN,
+    SW_REFUSE_STORAGE, /* the token can't be read */
+    SW_REFUSE_HMAC,    /* HMAC couldn't be computed */
+    SW_REFUSE_NO_HEADERS,
+    SW_REFUSE_MALFORMED,
+    SW_REFUSE_NOT_AUTHENTIC,
+    SW_REFUSE_EXPIRED,
+    SW_REFUSE_FUTURE,
+    SW_REFUSE_MAC,
+    SW_REFUSE_USED,
+    SW_REFUSE_FULL,
+    SW_REFUSE_COUNT
+} sw_refusal;
+const char *sw_refusal_name(sw_refusal);
+int sw_refusal_status(sw_refusal); /* HTTP status; 0 for NONE */
+/* What is wrong with a nonce, whether or not it has been used. Writes no state. */
+sw_refusal sw_nonce_inspect(const sw_nonces *, uint64_t now_ms, const char *nonce);
+/* Nonce, then MAC, and only then uses the nonce up. */
+sw_refusal sw_auth_check(sw_nonces *, uint64_t now_ms, const uint8_t key[32], const char *method, const char *path,
+                         const char *nonce, uint32_t len, const char *body_sha, const char *given_mac);
+
+/* At most one log line per reason in 10 s. Fixed size. */
+#define SW_LOG_INTERVAL_MS 10000u
+typedef struct {
+    uint64_t next_ms[SW_REFUSE_COUNT];
+    uint32_t skipped[SW_REFUSE_COUNT];
+} sw_log_limit;
+/* True: log now, with the number left out since the last line. */
+bool sw_log_allow(sw_log_limit *, sw_refusal, uint64_t now_ms, uint32_t *skipped);
+
 /* Update trial. The owner sets trial, start_ms and init_ok; the rest is driven by
  * the calls below. */
 #define SW_TRIAL_WIFI_MS 180000u
@@ -105,6 +140,7 @@ const char *sw_upd_name(sw_upd); /* unknown values are "none" */
 typedef struct {
     bool pending_verify;   /* the running image is PENDING_VERIFY */
     const char *build;     /* running build ID */
+    const char *self;      /* the running image as crash_go names it (build and slot) */
     const char *go;        /* crash_go, or "" */
     const char *upd_build; /* last attempted update, or "" */
     bool upd_slot_matches; /* the last update was written to the running slot */
@@ -119,6 +155,12 @@ typedef struct {
     sw_upd upd;          /* new last-update result */
 } sw_boot_out;
 sw_boot_out sw_boot_decide(const sw_boot_in *);
+
+/* Is the running image pending verification? Reads up to tries times. If that
+ * never works the answer is yes: a needless trial can be confirmed or reverted,
+ * a skipped one can't. */
+typedef bool (*sw_read_pending_fn)(void *ctx, bool *pending); /* false: couldn't be read */
+bool sw_pending_verify(sw_read_pending_fn, void *ctx, unsigned tries);
 
 /* The other slot may be switched to without a trial: it was running before
  * (VALID), and isn't the image of an update that was never confirmed. */

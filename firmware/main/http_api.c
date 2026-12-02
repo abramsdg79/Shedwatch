@@ -34,6 +34,7 @@
 static const char *TAG = "sw_http";
 static SemaphoreHandle_t s_nonce_lock;
 static sw_nonces s_nonces;
+static bool s_hmac_failed; // the last HMAC since hmac_begin()
 
 // The server has one task and handles one request at a time.
 static int s_fd = -1;         // the connection being read
@@ -48,8 +49,24 @@ static uint64_t now_ms(void)
 static void hmac(const uint8_t *key, size_t klen, const uint8_t *msg, size_t mlen, uint8_t out[32])
 {
     if (mbedtls_md_hmac(mbedtls_md_info_from_type(MBEDTLS_MD_SHA256), key, klen, msg, mlen, out) != 0) {
-        esp_fill_random(out, 32); // out of memory: match nothing
+        esp_fill_random(out, 32); // match nothing
+        s_hmac_failed = true;
     }
+}
+
+/* HMACs run between these, so a failure is seen rather than taken for a wrong
+ * MAC. Also protects s_nonces. */
+static void hmac_begin(void)
+{
+    xSemaphoreTake(s_nonce_lock, portMAX_DELAY);
+    s_hmac_failed = false;
+}
+
+static bool hmac_end(void) // false if any failed
+{
+    bool ok = !s_hmac_failed;
+    xSemaphoreGive(s_nonce_lock);
+    return ok;
 }
 
 // --- connections ---
@@ -145,26 +162,37 @@ static void linger(httpd_req_t *req)
     }
 }
 
+static bool sign(const auth *a, int status, const char *json, char mac[65])
+{
+    char sha[65];
+    uint8_t digest[32];
+    if (mbedtls_sha256((const uint8_t *)json, strlen(json), digest, 0) != 0) {
+        return false;
+    }
+    for (int i = 0; i < 32; i++) {
+        snprintf(sha + 2 * i, 3, "%02x", digest[i]);
+    }
+    hmac_begin();
+    bool ok = sw_response_mac(hmac, a->key, a->nonce, status, sha, mac);
+    return hmac_end() && ok;
+}
+
 /* Signed if a is not NULL. Always returns ESP_FAIL, which closes the
  * connection without reading the rest of the body. */
 static esp_err_t respond(httpd_req_t *req, const auth *a, int status, const char *json)
 {
-    char mac[65] = "", sha[65];
-    uint8_t digest[32];
+    char mac[65] = "";
+    if (a && !sign(a, status, json, mac)) {
+        ESP_LOGE(TAG, "signing a response failed");
+        a = NULL;
+        status = 500;
+        json = "{\"error\":\"internal\"}";
+    }
     httpd_resp_set_status(req, status_line(status));
     httpd_resp_set_type(req, "application/json");
     httpd_resp_set_hdr(req, "Connection", "close");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
     if (a) {
-        if (mbedtls_sha256((const uint8_t *)json, strlen(json), digest, 0) != 0) {
-            return ESP_FAIL;
-        }
-        for (int i = 0; i < 32; i++) {
-            snprintf(sha + 2 * i, 3, "%02x", digest[i]);
-        }
-        if (!sw_response_mac(hmac, a->key, a->nonce, status, sha, mac)) {
-            return ESP_FAIL;
-        }
         httpd_resp_set_hdr(req, "X-SW-Auth", mac);
     }
     if (httpd_resp_send(req, json, HTTPD_RESP_USE_STRLEN) == ESP_OK) {
@@ -187,69 +215,71 @@ static bool is_hex64(const char *s)
     return strlen(s) == 64 && strspn(s, "0123456789abcdef") == 64;
 }
 
-/* Returns 0, or the status to send. Headers, then nonce, then MAC, and only
- * then is the nonce used up. */
-static int check(httpd_req_t *req, const char *method, bool need_length, auth *a, const char **code)
+/* Headers, then nonce, then MAC, and only then is the nonce used up. */
+static sw_refusal check(httpd_req_t *req, const char *method, bool need_length, auth *a)
 {
-    char given[65], want[65], length[16];
+    char given[65], length[16];
     uint32_t len = 0;
 
-    *code = "unauthorized";
-    if (!nvs_store_get_key(a->key)) {
-        return 401;
+    nvs_result token = nvs_store_get_key(a->key);
+    if (token != NVS_FOUND) {
+        return token == NVS_NONE ? SW_REFUSE_NO_TOKEN : SW_REFUSE_STORAGE;
     }
     size_t n = httpd_req_get_hdr_value_len(req, "X-SW-Nonce");
     size_t b = httpd_req_get_hdr_value_len(req, "X-SW-Body-SHA256");
     size_t m = httpd_req_get_hdr_value_len(req, "X-SW-Auth");
     if (n == 0 && b == 0 && m == 0) {
-        return 401;
+        return SW_REFUSE_NO_HEADERS;
     }
-    *code = "bad_request";
     if (httpd_req_get_hdr_value_str(req, "X-SW-Nonce", a->nonce, sizeof a->nonce) != ESP_OK || !is_hex64(a->nonce) ||
         httpd_req_get_hdr_value_str(req, "X-SW-Body-SHA256", a->body_sha, sizeof a->body_sha) != ESP_OK ||
         !is_hex64(a->body_sha) ||
         httpd_req_get_hdr_value_str(req, "X-SW-Auth", given, sizeof given) != ESP_OK || !is_hex64(given)) {
-        return 400;
+        return SW_REFUSE_MALFORMED;
     }
     if (httpd_req_get_hdr_value_len(req, "Transfer-Encoding") != 0) {
-        return 400;
+        return SW_REFUSE_MALFORMED;
     }
     if (httpd_req_get_hdr_value_len(req, "Content-Length") != 0) {
         if (httpd_req_get_hdr_value_str(req, "Content-Length", length, sizeof length) != ESP_OK ||
             !sw_parse_length(length, &len)) {
-            return 400;
+            return SW_REFUSE_MALFORMED;
         }
     } else if (need_length) {
-        return 400;
+        return SW_REFUSE_MALFORMED;
     }
     if (len != req->content_len) { // what the server will actually read
-        return 400;
+        return SW_REFUSE_MALFORMED;
     }
     a->len = len;
 
-    *code = "unauthorized";
-    int status = 0;
-    xSemaphoreTake(s_nonce_lock, portMAX_DELAY);
-    uint64_t now = now_ms();
-    if (!sw_nonce_check(&s_nonces, now, a->nonce) ||
-        !sw_request_mac(hmac, a->key, method, req->uri, a->nonce, len, a->body_sha, want) ||
-        !sw_hex_eq_ct(given, want, 64)) {
-        status = 401;
-    } else {
-        switch (sw_nonce_consume(&s_nonces, now, a->nonce)) {
-        case SW_NONCE_OK:
-            break;
-        case SW_NONCE_FULL:
-            status = 429;
-            *code = "busy_nonces";
-            break;
-        default:
-            status = 401;
-        }
+    hmac_begin();
+    sw_refusal r = sw_auth_check(&s_nonces, now_ms(), a->key, method, req->uri, a->nonce, len, a->body_sha, given);
+    return hmac_end() ? r : SW_REFUSE_HMAC;
+}
+
+/* Fixed state, RAM only, and at most one line per reason in 10 s. */
+static void log_refusal(sw_refusal r)
+{
+    static sw_log_limit limit; // only the server task
+    uint32_t skipped;
+    if (sw_log_allow(&limit, r, now_ms(), &skipped)) {
+        ESP_LOGW(TAG, "request refused: %s (%u more since the last)", sw_refusal_name(r), (unsigned)skipped);
     }
-    xSemaphoreGive(s_nonce_lock);
-    mbedtls_platform_zeroize(want, sizeof want);
-    return status;
+}
+
+static const char *refusal_code(int status)
+{
+    switch (status) {
+    case 400:
+        return "bad_request";
+    case 401:
+        return "unauthorized";
+    case 429:
+        return "busy_nonces";
+    default:
+        return "internal";
+    }
 }
 
 typedef esp_err_t (*handler)(httpd_req_t *req, const auth *a);
@@ -257,10 +287,17 @@ typedef esp_err_t (*handler)(httpd_req_t *req, const auth *a);
 static esp_err_t authenticated(httpd_req_t *req, const char *method, bool need_length, handler h)
 {
     auth a = {0};
-    const char *code;
+    esp_err_t err;
     s_unread = req->content_len;
-    int status = check(req, method, need_length, &a, &code);
-    esp_err_t err = status == 0 ? h(req, &a) : error(req, status == 429 ? &a : NULL, status, code);
+    sw_refusal r = check(req, method, need_length, &a);
+    if (r == SW_REFUSE_NONE) {
+        err = h(req, &a);
+    } else {
+        int status = sw_refusal_status(r);
+        log_refusal(r);
+        // With the table full the request was genuine, so that answer is signed.
+        err = error(req, r == SW_REFUSE_FULL ? &a : NULL, status, refusal_code(status));
+    }
     mbedtls_platform_zeroize(&a, sizeof a);
     return err;
 }
@@ -278,9 +315,12 @@ static esp_err_t get_nonce(httpd_req_t *req)
     uint8_t rnd[8];
     s_unread = req->content_len;
     esp_fill_random(rnd, sizeof rnd);
-    xSemaphoreTake(s_nonce_lock, portMAX_DELAY);
+    hmac_begin();
     sw_nonce_issue(&s_nonces, now_ms(), rnd, nonce);
-    xSemaphoreGive(s_nonce_lock);
+    if (!hmac_end()) { // it would never be accepted
+        log_refusal(SW_REFUSE_HMAC);
+        return error(req, NULL, 500, "internal");
+    }
     snprintf(json, sizeof json, "{\"nonce\":\"%s\"}", nonce);
     return respond(req, NULL, 200, json);
 }

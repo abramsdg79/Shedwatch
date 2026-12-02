@@ -436,7 +436,7 @@ static void test_line(void) {
 }
 
 static sw_boot_out boot(bool pending, const char *go, const char *upd_build, bool slot, sw_upd upd) {
-    sw_boot_in in = {pending, "B", go, upd_build, slot, upd};
+    sw_boot_in in = {pending, "B", "B@1", go, upd_build, slot, upd};
     return sw_boot_decide(&in);
 }
 
@@ -467,21 +467,27 @@ static void test_boot(void) {
     o = boot(false, "", "B", true, SW_UPD_CONFIRMED);
     CHECK(o.upd == SW_UPD_CONFIRMED && !o.clear_switched);
     /* crash fallback landed here: no trial, valid at once */
-    o = boot(true, "B", "A", false, SW_UPD_CONFIRMED);
+    o = boot(true, "B@1", "A", false, SW_UPD_CONFIRMED);
     CHECK(!o.trial && o.mark_valid && o.switched && o.clear_go && !o.clear_switched && o.upd == SW_UPD_ROLLED_BACK);
     /* the same, resumed after a power cut */
-    o = boot(false, "B", "A", false, SW_UPD_CONFIRMED);
+    o = boot(false, "B@1", "A", false, SW_UPD_CONFIRMED);
     CHECK(!o.trial && !o.mark_valid && o.switched && o.clear_go && o.upd == SW_UPD_ROLLED_BACK);
     /* fell back from a USB flash to the last confirmed update: that update wasn't rolled back */
-    o = boot(true, "B", "B", true, SW_UPD_CONFIRMED);
+    o = boot(true, "B@1", "B", true, SW_UPD_CONFIRMED);
     CHECK(o.mark_valid && o.switched && o.upd == SW_UPD_CONFIRMED);
     /* crash_go for another build never skips a trial, and is always cleared */
-    o = boot(true, "A", "B", true, SW_UPD_PENDING);
+    o = boot(true, "A@0", "B", true, SW_UPD_PENDING);
     CHECK(o.trial && !o.mark_valid && !o.switched && o.clear_go && o.upd == SW_UPD_PENDING);
-    o = boot(false, "A", "", false, SW_UPD_NONE);
+    o = boot(false, "A@0", "", false, SW_UPD_NONE);
     CHECK(!o.trial && !o.mark_valid && !o.switched && o.clear_go);
     o = boot(true, "", "", false, SW_UPD_NONE);
     CHECK(o.trial);
+
+    /* the same build in the other slot: power cut before the switch, so it wasn't used */
+    o = boot(false, "B@0", "B", true, SW_UPD_CONFIRMED);
+    CHECK(!o.mark_valid && !o.switched && o.clear_go && o.upd == SW_UPD_CONFIRMED);
+    o = boot(true, "B@0", "B", true, SW_UPD_PENDING);
+    CHECK(o.trial && !o.mark_valid && !o.switched && o.clear_go);
 
     CHECK(sw_crash_target_ok(true, "B", "A", SW_UPD_CONFIRMED));
     CHECK(sw_crash_target_ok(true, "B", "", SW_UPD_NONE));
@@ -496,6 +502,93 @@ static void test_boot(void) {
     CHECK(!strcmp(sw_upd_name(SW_UPD_NONE), "none") && !strcmp(sw_upd_name(SW_UPD_PENDING), "pending"));
     CHECK(!strcmp(sw_upd_name(SW_UPD_CONFIRMED), "confirmed") && !strcmp(sw_upd_name(SW_UPD_FAILED), "failed"));
     CHECK(!strcmp(sw_upd_name(SW_UPD_ROLLED_BACK), "rolled_back") && !strcmp(sw_upd_name((sw_upd)99), "none"));
+}
+
+static unsigned reads, fail_first;
+static bool actual;
+static bool read_pending(void *ctx, bool *pending) {
+    (void)ctx;
+    *pending = !actual; /* a failed read may leave anything here */
+    if (reads++ < fail_first) return false;
+    *pending = actual;
+    return true;
+}
+
+static void test_pending(void) {
+    for (int a = 0; a < 2; a++) {
+        actual = a;
+        for (fail_first = 0; fail_first < 5; fail_first++) {
+            reads = 0;
+            CHECK(sw_pending_verify(read_pending, NULL, 5) == actual && reads == fail_first + 1);
+        }
+        reads = 0;
+        CHECK(sw_pending_verify(read_pending, NULL, 5) == true && reads == 5); /* never readable: on trial */
+    }
+    CHECK(sw_pending_verify(read_pending, NULL, 0) && sw_pending_verify(NULL, NULL, 5));
+    /* unknown must not be recorded as a confirmation */
+    sw_boot_out o = boot(true, "", "B", true, SW_UPD_PENDING);
+    CHECK(o.trial && o.upd == SW_UPD_PENDING && !o.clear_switched);
+}
+
+static unsigned hmac_calls;
+static void broken_hmac(const uint8_t *k, size_t kl, const uint8_t *m, size_t ml, uint8_t out[32]) {
+    (void)k; (void)kl; (void)m; (void)ml;
+    memset(out, 0x11 + (int)hmac_calls++, 32); /* differs each time, like random */
+}
+
+static void test_auth(void) {
+    static sw_nonces s;
+    uint8_t key[32] = {7}, other[32] = {8}, rnd[8] = {1};
+    const char *sha = VECS[0].body_sha256;
+    char n[65], m[65], bad[65];
+    nonces_init(&s, 1);
+    sw_nonce_issue(&s, 100000, rnd, n);
+    CHECK(sw_request_mac(test_hmac, key, "GET", "/a", n, 5, sha, m));
+#define AUTH(now, k, meth, path, len, mac) sw_auth_check(&s, now, k, meth, path, n, len, sha, mac)
+    CHECK(sw_nonce_inspect(&s, 100000, n) == SW_REFUSE_NONE && sw_nonce_inspect(&s, 159999, n) == SW_REFUSE_NONE);
+    CHECK(sw_nonce_inspect(&s, 160000, n) == SW_REFUSE_EXPIRED && sw_nonce_inspect(&s, 99999, n) == SW_REFUSE_FUTURE);
+    CHECK(sw_nonce_inspect(&s, 100000, NULL) == SW_REFUSE_NOT_AUTHENTIC && sw_nonce_inspect(&s, 100000, "00") == SW_REFUSE_NOT_AUTHENTIC);
+    strcpy(bad, n); bad[40] = bad[40] == '0' ? '1' : '0';
+    CHECK(sw_nonce_inspect(&s, 100000, bad) == SW_REFUSE_NOT_AUTHENTIC);
+    CHECK(sw_auth_check(&s, 100000, key, "GET", "/a", bad, 5, sha, m) == SW_REFUSE_NOT_AUTHENTIC);
+    CHECK(AUTH(160000, key, "GET", "/a", 5, m) == SW_REFUSE_EXPIRED);
+    CHECK(AUTH(99999, key, "GET", "/a", 5, m) == SW_REFUSE_FUTURE);
+    CHECK(AUTH(100001, other, "GET", "/a", 5, m) == SW_REFUSE_MAC);
+    CHECK(AUTH(100001, key, "POST", "/a", 5, m) == SW_REFUSE_MAC);
+    CHECK(AUTH(100001, key, "GET", "/b", 5, m) == SW_REFUSE_MAC);
+    CHECK(AUTH(100001, key, "GET", "/ b", 5, m) == SW_REFUSE_MAC);
+    CHECK(AUTH(100001, key, "GET", "/a", 6, m) == SW_REFUSE_MAC);
+    CHECK(AUTH(100001, key, "GET", "/a", 5, "") == SW_REFUSE_MAC && AUTH(100001, key, "GET", "/a", 5, NULL) == SW_REFUSE_MAC);
+    for (int i = 0; i < 64; i++) CHECK(s.used[i].nonce[0] == 0); /* nothing refused was used up */
+    CHECK(AUTH(100001, key, "GET", "/a", 5, m) == SW_REFUSE_NONE);
+    CHECK(AUTH(100001, key, "GET", "/a", 5, m) == SW_REFUSE_USED);
+    for (int i = 1; i < 64; i++) {
+        rnd[1] = (uint8_t)i;
+        sw_nonce_issue(&s, 100000, rnd, n);
+        CHECK(sw_request_mac(test_hmac, key, "GET", "/a", n, 5, sha, m) && AUTH(100001, key, "GET", "/a", 5, m) == SW_REFUSE_NONE);
+    }
+    rnd[2] = 1;
+    sw_nonce_issue(&s, 100000, rnd, n);
+    CHECK(sw_request_mac(test_hmac, key, "GET", "/a", n, 5, sha, m) && AUTH(100001, key, "GET", "/a", 5, m) == SW_REFUSE_FULL);
+    s.hmac = broken_hmac; /* matches nothing */
+    CHECK(AUTH(100001, key, "GET", "/a", 5, m) == SW_REFUSE_NOT_AUTHENTIC);
+
+    static const int status[SW_REFUSE_COUNT] = {0, 401, 500, 500, 401, 400, 401, 401, 401, 401, 401, 429};
+    for (int i = 0; i < SW_REFUSE_COUNT; i++) {
+        CHECK(sw_refusal_status((sw_refusal)i) == status[i]);
+        for (int j = 0; j < i; j++) CHECK(strcmp(sw_refusal_name((sw_refusal)i), sw_refusal_name((sw_refusal)j)) != 0);
+    }
+    CHECK(sw_refusal_status((sw_refusal)99) == 500 && sw_refusal_name((sw_refusal)99) != NULL);
+
+    sw_log_limit l = {0};
+    uint32_t k = 9;
+    CHECK(sw_log_allow(&l, SW_REFUSE_MAC, 0, &k) && k == 0);
+    for (uint32_t i = 0; i < 1000; i++) CHECK(!sw_log_allow(&l, SW_REFUSE_MAC, i, &k));
+    CHECK(sw_log_allow(&l, SW_REFUSE_USED, 5, &k) && k == 0); /* other reasons aren't hidden */
+    CHECK(!sw_log_allow(&l, SW_REFUSE_MAC, 9999, &k));
+    CHECK(sw_log_allow(&l, SW_REFUSE_MAC, 10000, &k) && k == 1001);
+    CHECK(!sw_log_allow(&l, SW_REFUSE_MAC, 19999, &k) && sw_log_allow(&l, SW_REFUSE_MAC, 20000, &k) && k == 1);
+    CHECK(!sw_log_allow(&l, SW_REFUSE_COUNT, 0, &k) && !sw_log_allow(NULL, SW_REFUSE_MAC, 0, &k));
 }
 
 static char cmd_buf[600];
@@ -590,6 +683,8 @@ int main(void) {
     test_wifi();
     test_line();
     test_boot();
+    test_pending();
+    test_auth();
     test_command();
     test_http_wifi_helpers();
     printf("%d checks, %d failed\n", checks, fails);

@@ -11,6 +11,7 @@
 
 const char *ota_build_id(void); /* 64 hex: the app's ELF SHA-256 */
 const esp_partition_t *ota_running(void);
+/* True if that can't be read. The answer is settled by the first call. */
 bool ota_pending_verify(void);
 bool ota_spare_ok(void); /* there is another slot to update into */
 

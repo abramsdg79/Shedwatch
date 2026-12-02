@@ -16,6 +16,7 @@ import http.client
 import json
 import os
 import re
+import select
 import socket
 import sys
 import time
@@ -205,25 +206,26 @@ def check_stalled(d):
 
 
 def check_slow_headers(d):
-    """A header byte every 2 s must not hold the device."""
+    """Headers arriving a byte at a time must not hold the device past 10 s."""
     s = socket.create_connection((d.host, d.port), timeout=5)
-    s.sendall(b"GET /api/v1/nonce HTTP/1.1\r\n")
+    s.sendall(b"GET /api/v1/nonce HTTP/1.1\r\nX-Slow: ")
     began = time.monotonic()
+    closed = None
     try:
-        for _ in range(20):
-            time.sleep(2)
-            s.sendall(b"X")
-            if s.recv(1) is not None:  # a 408, or the end
-                break
-    except socket.timeout:
-        pass
+        while closed is None and time.monotonic() - began < 25:
+            s.sendall(b"x")
+            end = time.monotonic() + 1
+            while closed is None and (left := end - time.monotonic()) > 0:
+                # A 408 may come first; only the end of the connection counts.
+                if select.select([s], [], [], left)[0] and not s.recv(256):
+                    closed = time.monotonic() - began
     except ConnectionError:
-        pass
+        closed = time.monotonic() - began
     finally:
         s.close()
+    assert closed is not None, "the device never closed the connection"
+    assert closed < 15, f"slow headers held the device for {closed:.0f} s"
     d.status()
-    took = time.monotonic() - began
-    assert took < 25, f"slow headers held the device for {took:.0f} s"
 
 
 def check_dry_run(d):

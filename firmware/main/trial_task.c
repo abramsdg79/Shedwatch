@@ -19,11 +19,13 @@
 
 #define STABLE_MS 600000
 #define INIT_FAILED_MS 60000
+#define SAVE_RETRY_MS 10000
 
 static const char *TAG = "sw_trial";
 static StaticSemaphore_t s_lock_buf;
 static SemaphoreHandle_t s_lock;
 static sw_trial s_trial;
+static bool s_unsaved; // under s_lock
 static volatile bool s_init_failed;
 static StackType_t s_stack[4096];
 static StaticTask_t s_task;
@@ -51,8 +53,25 @@ static void revert(void)
     esp_restart(); // still pending, so the bootloader rolls back
 }
 
-/* The trial stays on (so no update can start) until everything is saved. A
- * power cut after the image is marked valid is finished off at the next boot. */
+/* The result goes last: until it is saved, the next boot finishes this off. */
+static bool save_confirmed(void)
+{
+    nvs_update u;
+    if (!nvs_store_set_crash_switched(false)) {
+        return false;
+    }
+    nvs_store_get_update(&u);
+    if (strcmp(u.build, ota_build_id()) != 0 || u.slot != ota_running()->subtype) {
+        strcpy(u.build, ota_build_id());
+        u.slot = ota_running()->subtype;
+        u.result = SW_UPD_CONFIRMED;
+        return nvs_store_set_update(&u);
+    }
+    return nvs_store_set_update_result(SW_UPD_CONFIRMED);
+}
+
+/* Once marked valid the trial ends even if saving fails, or its deadline would
+ * revert a confirmed image. Updates are refused until it is saved. */
 static void confirm(void)
 {
     esp_err_t err = esp_ota_mark_app_valid_cancel_rollback();
@@ -60,22 +79,11 @@ static void confirm(void)
         ESP_LOGE(TAG, "marking the image valid failed: %s", esp_err_to_name(err));
         return; // tried again until the deadline
     }
-    nvs_update u;
-    nvs_store_get_update(&u);
-    if (strcmp(u.build, ota_build_id()) != 0 || u.slot != ota_running()->subtype) {
-        strcpy(u.build, ota_build_id());
-        u.slot = ota_running()->subtype;
-        u.result = SW_UPD_CONFIRMED;
-        nvs_store_set_update(&u);
-    } else {
-        nvs_store_set_update_result(SW_UPD_CONFIRMED);
-    }
-    if (nvs_store_get_crash().switched) {
-        nvs_store_set_crash_switched(false);
-    }
-    ESP_LOGI(TAG, "update confirmed");
+    bool saved = save_confirmed();
+    ESP_LOGI(TAG, "update confirmed%s", saved ? "" : ", but not saved yet");
     lock();
     s_trial.trial = false;
+    s_unsaved = !saved;
     unlock();
 }
 
@@ -110,6 +118,7 @@ static void test_crash(uint64_t now, bool on_trial)
 static void task(void *arg)
 {
     bool stable_done = false;
+    uint64_t save_at = 0;
     // If this task hangs, a trial would never end: panic instead.
     esp_task_wdt_add(NULL);
     for (;;) {
@@ -122,6 +131,14 @@ static void task(void *arg)
             revert();
         } else if (action == SW_TRIAL_CONFIRM) {
             confirm();
+            save_at = now + SAVE_RETRY_MS;
+        } else if (trial_unsaved() && now >= save_at) {
+            save_at = now + SAVE_RETRY_MS;
+            if (save_confirmed()) {
+                lock();
+                s_unsaved = false;
+                unlock();
+            }
         }
         if (s_init_failed && now >= INIT_FAILED_MS) {
             abort();
@@ -182,6 +199,14 @@ void trial_dry_run_passed(void)
     lock();
     s_trial.dry_run_ok = true;
     unlock();
+}
+
+bool trial_unsaved(void)
+{
+    lock();
+    bool unsaved = s_unsaved;
+    unlock();
+    return unsaved;
 }
 
 trial_info trial_get(void)

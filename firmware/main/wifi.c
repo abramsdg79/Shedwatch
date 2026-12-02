@@ -46,7 +46,8 @@ static volatile sw_wifi_state s_state = SW_WIFI_UNCONFIGURED;
 static timer s_timer;
 static int64_t s_due_ms;
 static uint32_t s_backoff;
-static bool s_configured, s_restarting, s_associated;
+static bool s_restarting, s_associated;
+static nvs_result s_config; // whether the driver has the saved details
 
 static int64_t now_ms(void)
 {
@@ -89,13 +90,13 @@ static void retry_later(void)
     set_timer(T_RETRY, s_backoff * 1000LL);
 }
 
-/* Loads the saved details into the driver. The driver must not be connecting. */
-static bool configure(void)
+/* Loads the saved details into the driver, which must not be connecting. */
+static void configure(void)
 {
     wifi_config_t c = {0};
     char ssid[33], pass[64];
-    s_configured = nvs_store_get_wifi(ssid, pass);
-    if (s_configured) {
+    s_config = nvs_store_get_wifi(ssid, pass);
+    if (s_config == NVS_FOUND) {
         memcpy(c.sta.ssid, ssid, strnlen(ssid, sizeof c.sta.ssid));
         memcpy(c.sta.password, pass, strnlen(pass, sizeof c.sta.password));
         c.sta.scan_method = WIFI_ALL_CHANNEL_SCAN; // strongest access point
@@ -107,13 +108,15 @@ static bool configure(void)
         esp_err_t err = esp_wifi_set_config(WIFI_IF_STA, &c);
         if (err != ESP_OK) {
             ESP_LOGE(TAG, "configuring failed: %s", esp_err_to_name(err));
+            s_config = NVS_ERROR;
         }
+    } else if (s_config == NVS_ERROR) {
+        ESP_LOGE(TAG, "the saved details can't be read");
     }
     mbedtls_platform_zeroize(&c, sizeof c);
     mbedtls_platform_zeroize(ssid, sizeof ssid);
     mbedtls_platform_zeroize(pass, sizeof pass);
-    s_state = s_configured ? SW_WIFI_CONNECTING : SW_WIFI_UNCONFIGURED;
-    return s_configured;
+    s_state = s_config == NVS_NONE ? SW_WIFI_UNCONFIGURED : SW_WIFI_CONNECTING;
 }
 
 /* Stops and restarts the driver, the one way to change the details from any
@@ -135,6 +138,15 @@ static void restart_driver(void)
 
 static void join(void)
 {
+    if (s_config == NVS_ERROR) {
+        configure();
+    }
+    if (s_config != NVS_FOUND) {
+        if (s_config == NVS_ERROR) {
+            retry_later();
+        }
+        return;
+    }
     esp_err_t err = esp_wifi_connect();
     if (err == ESP_OK) {
         set_timer(T_JOIN, CONNECT_MS);
@@ -157,9 +169,7 @@ static void handle(const message *m)
     if (m->ev == EV_STARTED) {
         s_restarting = false;
         s_timer = T_NONE;
-        if (s_configured) {
-            join();
-        }
+        join();
         return;
     }
     if (s_restarting) {
