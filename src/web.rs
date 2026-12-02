@@ -617,13 +617,47 @@ async fn settings(State(s): State<AppState>) -> Json<Option<SettingsSnapshot>> {
     Json(s.settings.borrow().clone())
 }
 
-async fn live(State(s): State<AppState>) -> Sse<impl tokio_stream::Stream<Item = Result<SseEvent, Infallible>>> {
+/// How often an open live stream re-checks that its session is still valid.
+const LIVE_RECHECK: Duration = Duration::from_secs(60);
+
+/// What an open live stream carries: a tick, or the timer to re-check access.
+enum LiveMsg {
+    Tick(Tick),
+    Recheck,
+}
+
+/// True when the install is locked and the request has no valid session. A
+/// store error counts as revoked (fail closed).
+fn live_revoked(s: &AppState, h: &HeaderMap) -> bool {
+    match s.store.password_hash(Role::User) {
+        Ok(None) => false,
+        Ok(Some(_)) => !matches!(session_role(s, h), Ok(Some(_))),
+        Err(_) => true,
+    }
+}
+
+async fn live(
+    State(s): State<AppState>,
+    h: HeaderMap,
+) -> Sse<impl tokio_stream::Stream<Item = Result<SseEvent, Infallible>>> {
     // Subscribe before reading latest so no tick falls between the two.
     let rx = s.hub_tx.subscribe();
     let first = s.latest.borrow().clone();
     let updates = BroadcastStream::new(rx).filter_map(|r| r.ok()); // Lagged: skip
-    let stream = tokio_stream::iter(first)
-        .chain(updates)
+    let ticks = tokio_stream::iter(first).chain(updates).map(LiveMsg::Tick);
+    // Deadlines fixed from now, not from the first poll.
+    let start = tokio::time::Instant::now();
+    let rechecks = tokio_stream::iter(1u32..)
+        .then(move |n| tokio::time::sleep_until(start + LIVE_RECHECK * n))
+        .map(|()| LiveMsg::Recheck);
+    let stream = ticks
+        .merge(rechecks)
+        .map_while(move |m| match m {
+            LiveMsg::Tick(t) => Some(Some(t)),
+            LiveMsg::Recheck if live_revoked(&s, &h) => None,
+            LiveMsg::Recheck => Some(None),
+        })
+        .filter_map(|t| t)
         .filter_map(|t| SseEvent::default().event("tick").json_data(&t).ok())
         .map(Ok);
     Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
@@ -1445,6 +1479,47 @@ mod tests {
         .expect("timed out");
         assert!(found.contains("event: tick"), "{found}");
         assert!(found.contains("\"ts_ms\":42"), "{found}");
+    }
+
+    /// Reads frames until one contains `needle`; `None` if the body ends first.
+    async fn read_until(body: &mut Body, needle: &str) -> Option<String> {
+        while let Some(frame) = body.frame().await {
+            if let Some(data) = frame.unwrap().data_ref() {
+                let text = String::from_utf8_lossy(data);
+                if text.contains(needle) {
+                    return Some(text.into_owned());
+                }
+            }
+        }
+        None
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn live_stream_ends_after_users_logged_out() {
+        let f = fx();
+        let (_admin, user) = locked(&f).await;
+        let req = Request::get("/api/live").header("cookie", &user).body(Body::empty()).unwrap();
+        let res = f.app.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let mut body = res.into_body();
+        f.writer.tx.send(tick(7)).unwrap();
+        let got = read_until(&mut body, "event: tick").await.expect("tick");
+        assert!(got.contains("\"ts_ms\":7"), "{got}");
+        f.store.delete_sessions(Role::User).unwrap();
+        tokio::time::advance(LIVE_RECHECK + Duration::from_secs(1)).await;
+        let ended = tokio::time::timeout(Duration::from_secs(1), read_until(&mut body, "event: tick")).await;
+        assert_eq!(ended.expect("stream should have ended"), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn live_stream_stays_open_when_unlocked() {
+        let f = fx();
+        let res = f.app.clone().oneshot(Request::get("/api/live").body(Body::empty()).unwrap()).await.unwrap();
+        let mut body = res.into_body();
+        tokio::time::advance(LIVE_RECHECK * 3).await;
+        f.writer.tx.send(tick(9)).unwrap();
+        let got = tokio::time::timeout(Duration::from_secs(1), read_until(&mut body, "event: tick")).await;
+        assert!(got.expect("timed out").expect("stream ended").contains("\"ts_ms\":9"));
     }
 
     #[tokio::test]
