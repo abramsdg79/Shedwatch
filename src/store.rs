@@ -1218,6 +1218,32 @@ mod tests {
         assert_eq!(user_version(&Store::open(&path).unwrap()), 5);
     }
 
+    #[test]
+    fn open_fails_when_a_migration_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db.sqlite");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(&format!(
+                "BEGIN; {MIGRATION_1} {MIGRATION_2} {MIGRATION_3} {MIGRATION_4} PRAGMA user_version = 4; COMMIT;"
+            ))
+            .unwrap();
+            // Already there, so migration 5's CREATE TABLE fails.
+            conn.execute_batch("CREATE TABLE devices (x)").unwrap();
+        }
+        let err = match Store::open(&path) {
+            Ok(_) => panic!("a failed migration must not open"),
+            Err(e) => format!("{e:#}"),
+        };
+        assert!(err.contains("migrating database to schema 5"), "{err}");
+        let conn = Connection::open(&path).unwrap();
+        let v: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
+        assert_eq!(v, 4);
+        // And the table that was in the way is untouched.
+        let n: i64 = conn.query_row("SELECT COUNT(*) FROM pragma_table_info('devices')", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 1);
+    }
+
     const TOKEN: &str = "sw1_0000000000000000000000000000000000000000000000000000000000000001";
     const B1: &str = "abababababababababababababababababababababababababababababababab";
     const B2: &str = "2222222222222222222222222222222222222222222222222222222222222222";

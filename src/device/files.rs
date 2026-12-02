@@ -246,11 +246,17 @@ impl FirmwareFiles {
         std::fs::read(path).ok()
     }
 
+    /// Whether anything at all is at `path`; unknown counts as present.
+    fn is_present(path: &std::path::Path) -> bool {
+        !matches!(std::fs::symlink_metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+    }
+
     /// Checks and stores an image under its build ID, replacing a file of the
     /// same build, then removes all but the newest five. Files named in `keep`
     /// (and the one just saved) are never removed, so more than five can remain,
     /// and a file in `keep` is only ever "replaced" by identical bytes (an
-    /// update may be reading it); anything else is an error. A build not in
+    /// update may be reading it); anything else is an error. A build in `keep`
+    /// with no file at all is simply saved. A build not in
     /// `keep` can be replaced by different bytes. The file's modified time is
     /// set to `now_ms`.
     pub fn save(&self, bytes: &[u8], now_ms: i64, keep: &[String]) -> anyhow::Result<FirmwareFile> {
@@ -263,7 +269,10 @@ impl FirmwareFiles {
         self.ensure_dir()?;
         self.clean_temps();
         let dest = self.dir.join(file_name(&info.build_id));
-        if keep.contains(&info.build_id) && Self::plain_file_bytes(&dest).as_deref() != Some(bytes) {
+        if keep.contains(&info.build_id)
+            && Self::is_present(&dest)
+            && Self::plain_file_bytes(&dest).as_deref() != Some(bytes)
+        {
             bail!("firmware {} is in use by an update and cannot be replaced with different bytes", info.build_id);
         }
         let temp = self.write_temp(bytes, mtime)?;
@@ -626,6 +635,21 @@ mod tests {
         // Not kept: it can be repaired.
         assert!(f.save(&image(1), 3000, &[]).is_ok());
         assert_eq!(f.read(&id(1)).unwrap(), image(1));
+    }
+
+    #[test]
+    fn a_kept_build_whose_file_is_missing_can_be_saved() {
+        let (_d, f) = files();
+        // No folder yet.
+        f.save(&image(1), 1000, &[id(1)]).unwrap();
+        assert_eq!(f.read(&id(1)).unwrap(), image(1));
+        // Folder present, file gone; any bytes of that build will do.
+        assert!(f.delete(&id(1)).unwrap());
+        let again = f.save(&image_variant(1), 2000, &[id(1)]).unwrap();
+        assert_eq!(again.uploaded_ms, 2000);
+        assert_eq!(f.read(&id(1)).unwrap(), image_variant(1));
+        // Present again, so protected again.
+        assert!(f.save(&image(1), 3000, &[id(1)]).is_err());
     }
 
     #[test]
