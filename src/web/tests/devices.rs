@@ -35,10 +35,11 @@ impl Respond for Wire {
     fn respond(&self, req: &wiremock::Request) -> ResponseTemplate {
         let c = self.0.lock().unwrap();
         let h = |n: &str| req.headers.get(n).map(|v| v.to_str().unwrap().to_string()).unwrap_or_default();
-        let nonce = h("x-sw-nonce");
+        let (nonce, cnonce, auth) = (h("x-sw-nonce"), h("x-sw-cnonce"), h("x-sw-auth"));
         let sha = sha256_hex(&req.body);
-        let want = request_mac(&Token::parse(c.token).unwrap(), req.method.as_str(), req.url.path(), &nonce, req.body.len(), &sha);
-        if want != h("x-sw-auth") {
+        let t = Token::parse(c.token).unwrap();
+        let want = request_mac(&t, req.method.as_str(), req.url.path(), &nonce, &cnonce, req.body.len(), &sha);
+        if want != auth {
             return ResponseTemplate::new(401).set_body_string(r#"{"error":"unauthorized"}"#);
         }
         let ok = if req.method.as_str() == "POST" {
@@ -54,7 +55,7 @@ impl Respond for Wire {
         let (code, body) = c.reply.clone().unwrap_or((200, ok.to_string()));
         let r = ResponseTemplate::new(code).set_body_string(body.clone());
         match c.sign {
-            Some(t) => r.insert_header("X-SW-Auth", response_mac(&Token::parse(t).unwrap(), &nonce, code, body.as_bytes()).as_str()),
+            Some(t) => r.insert_header("X-SW-Auth", response_mac(&Token::parse(t).unwrap(), &nonce, &auth, code, body.as_bytes()).as_str()),
             None => r,
         }
     }

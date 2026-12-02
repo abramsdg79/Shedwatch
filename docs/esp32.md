@@ -210,7 +210,7 @@ Every firmware is signed with a private key, and contains the matching public ke
 ## Security limits
 
 - **Don't port-forward the device or put it on the internet.** For access from elsewhere use a VPN such as Netbird.
-- **The connection proves who is talking; it doesn't hide anything.** Requests and replies are signed using the token, and the token itself is never sent over the network. But it is plain HTTP: someone on your network can read the status and the firmware as they pass.
+- **The connection proves who is talking; it doesn't hide anything.** Requests and replies are signed using the token, and the token itself is never sent over the network. A signed reply only counts for the request it answers, so a recorded one is of no use. But it is plain HTTP: someone on your network can read the status and the firmware as they pass.
 - **Anyone on your network can get in its way.** The device handles one request at a time. A computer that keeps opening connections can hold it up for 10 seconds at a time, over and over. They can't log in or install anything, but the device may look offline, and a trial may run out of time and be undone. Keep it on a network you trust.
 - **Anyone holding the board can read its Wi-Fi password and token** from its flash memory, and can flash anything onto it. Nothing is encrypted there. If a board is stolen, change the Wi-Fi password and remove the device.
 - **Shedwatch stores the token in readable form,** because signing needs it, in its database and so in every backup of it. Keep those private. It isn't shown again in the app or returned by the web API. Someone who has the token and can reach the device can restart it, and can install firmware that has been signed with the device's key.

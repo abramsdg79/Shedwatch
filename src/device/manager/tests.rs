@@ -1376,8 +1376,8 @@ mod http {
                 Some(q) => format!("{}?{q}", req.url.path()),
                 None => req.url.path().to_string(),
             };
-            let (nonce, sha) = (h("x-sw-nonce"), sha256_hex(&req.body));
-            if request_mac(&t, req.method.as_str(), &path, &nonce, req.body.len(), &sha) != h("x-sw-auth") {
+            let (nonce, cnonce, auth, sha) = (h("x-sw-nonce"), h("x-sw-cnonce"), h("x-sw-auth"), sha256_hex(&req.body));
+            if request_mac(&t, req.method.as_str(), &path, &nonce, &cnonce, req.body.len(), &sha) != auth {
                 return ResponseTemplate::new(401);
             }
             let mut st = lock(&self.status);
@@ -1393,7 +1393,7 @@ mod http {
                 }
                 _ => (serde_json::to_string(&*st).unwrap(), Duration::ZERO),
             };
-            let mac = response_mac(&t, &nonce, 200, body.as_bytes());
+            let mac = response_mac(&t, &nonce, &auth, 200, body.as_bytes());
             ResponseTemplate::new(200).set_body_string(body).insert_header("X-SW-Auth", mac.as_str()).set_delay(delay)
         }
     }

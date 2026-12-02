@@ -18,9 +18,11 @@ static void rec_hmac(const uint8_t *k, size_t kl, const uint8_t *m, size_t ml, u
 }
 
 
+#define CN "0123456789abcdef0123456789abcdef"
+
 static void test_vectors(void) {
     size_t n = sizeof VECS / sizeof VECS[0];
-    CHECK(n >= 6);
+    CHECK(n >= 9);
     for (size_t i = 0; i < n; i++) {
         const vec_case *v = &VECS[i];
         uint8_t key[32], other[32];
@@ -29,9 +31,10 @@ static void test_vectors(void) {
         memset(other, 0x55, 32);
         for (int pass = 0; pass < 2; pass++) { /* pass 1: a wrong key must not match */
             bool ok = strcmp(v->kind, "request") == 0
-                          ? sw_request_mac(rec_hmac, pass ? other : key, v->method, v->path, v->nonce,
+                          ? sw_request_mac(rec_hmac, pass ? other : key, v->method, v->path, v->nonce, v->cnonce,
                                            (uint32_t)v->content_length, v->body_sha256, out)
-                          : sw_response_mac(rec_hmac, pass ? other : key, v->nonce, v->status, v->body_sha256, out);
+                          : sw_response_mac(rec_hmac, pass ? other : key, v->nonce, v->request_auth, v->status,
+                                            v->body_sha256, out);
             CHECK(ok);
             CHECK(last_len == strlen(v->canonical) && memcmp(last_msg, v->canonical, last_len) == 0);
             CHECK((strcmp(out, v->mac) == 0) == (pass == 0));
@@ -43,37 +46,74 @@ static void test_vectors(void) {
 static void test_mac_inputs(void) {
     uint8_t key[32] = {1};
     char out[65] = "keep";
-    const char *n = VECS[0].nonce, *s = VECS[0].body_sha256;
-    CHECK(sw_request_mac(test_hmac, key, "GET", "/a", n, 0, s, out));
-    CHECK(!sw_request_mac(test_hmac, key, NULL, "/a", n, 0, s, out) && out[0] == 0);
-    CHECK(!sw_request_mac(test_hmac, key, "GET", NULL, n, 0, s, out));
-    CHECK(!sw_request_mac(test_hmac, key, "GET", "/a", NULL, 0, s, out));
-    CHECK(!sw_request_mac(test_hmac, key, "GET", "/a", n, 0, NULL, out));
-    CHECK(!sw_request_mac(test_hmac, key, "GET", "/a", n, 0, s, NULL));
-    CHECK(!sw_request_mac(NULL, key, "GET", "/a", n, 0, s, out));
-    CHECK(!sw_request_mac(test_hmac, NULL, "GET", "/a", n, 0, s, out));
-    CHECK(!sw_request_mac(test_hmac, key, "", "/a", n, 0, s, out));
-    CHECK(!sw_request_mac(test_hmac, key, "GET\nX", "/a", n, 0, s, out));
-    CHECK(!sw_request_mac(test_hmac, key, "GET", "/a\nb", n, 0, s, out));
-    CHECK(!sw_request_mac(test_hmac, key, "GET", "", n, 0, s, out));
-    CHECK(!sw_request_mac(test_hmac, key, "GET", "/a", "0123", 0, s, out));
+    const char *n = VECS[0].nonce, *s = VECS[0].body_sha256, *v_auth = VECS[0].mac;
+    CHECK(sw_request_mac(test_hmac, key, "GET", "/a", n, CN, 0, s, out));
+    CHECK(!sw_request_mac(test_hmac, key, NULL, "/a", n, CN, 0, s, out) && out[0] == 0);
+    CHECK(!sw_request_mac(test_hmac, key, "GET", NULL, n, CN, 0, s, out));
+    CHECK(!sw_request_mac(test_hmac, key, "GET", "/a", NULL, CN, 0, s, out));
+    CHECK(!sw_request_mac(test_hmac, key, "GET", "/a", n, CN, 0, NULL, out));
+    CHECK(!sw_request_mac(test_hmac, key, "GET", "/a", n, CN, 0, s, NULL));
+    CHECK(!sw_request_mac(NULL, key, "GET", "/a", n, CN, 0, s, out));
+    CHECK(!sw_request_mac(test_hmac, NULL, "GET", "/a", n, CN, 0, s, out));
+    CHECK(!sw_request_mac(test_hmac, key, "", "/a", n, CN, 0, s, out));
+    CHECK(!sw_request_mac(test_hmac, key, "GET\nX", "/a", n, CN, 0, s, out));
+    CHECK(!sw_request_mac(test_hmac, key, "GET", "/a\nb", n, CN, 0, s, out));
+    CHECK(!sw_request_mac(test_hmac, key, "GET", "", n, CN, 0, s, out));
+    CHECK(!sw_request_mac(test_hmac, key, "GET", "/a", "0123", CN, 0, s, out));
     char up[65];
     strcpy(up, n); up[20] = 'A'; /* uppercase hex */
-    CHECK(!sw_request_mac(test_hmac, key, "GET", "/a", up, 0, s, out));
+    CHECK(!sw_request_mac(test_hmac, key, "GET", "/a", up, CN, 0, s, out));
     strcpy(up, s); up[3] = 'g';
-    CHECK(!sw_request_mac(test_hmac, key, "GET", "/a", n, 0, up, out));
+    CHECK(!sw_request_mac(test_hmac, key, "GET", "/a", n, CN, 0, up, out));
     char longp[1500];
     memset(longp, 'a', sizeof longp); longp[0] = '/'; longp[sizeof longp - 1] = 0;
-    CHECK(!sw_request_mac(test_hmac, key, "GET", longp, n, 0, s, out));
-    CHECK(!sw_response_mac(test_hmac, key, n, 99, s, out));
-    CHECK(!sw_response_mac(test_hmac, key, n, 600, s, out));
-    CHECK(!sw_response_mac(test_hmac, key, n, -200, s, out));
-    CHECK(!sw_response_mac(test_hmac, key, NULL, 200, s, out));
-    CHECK(!sw_response_mac(test_hmac, key, n, 200, "short", out));
-    CHECK(sw_response_mac(test_hmac, key, n, 100, s, out) && sw_response_mac(test_hmac, key, n, 599, s, out));
+    CHECK(!sw_request_mac(test_hmac, key, "GET", longp, n, CN, 0, s, out));
+    CHECK(!sw_response_mac(test_hmac, key, n, v_auth, 99, s, out));
+    CHECK(!sw_response_mac(test_hmac, key, n, v_auth, 600, s, out));
+    CHECK(!sw_response_mac(test_hmac, key, n, v_auth, -200, s, out));
+    CHECK(!sw_response_mac(test_hmac, key, NULL, v_auth, 200, s, out));
+    CHECK(!sw_response_mac(test_hmac, key, n, v_auth, 200, "short", out));
+    CHECK(sw_response_mac(test_hmac, key, n, v_auth, 100, s, out) && sw_response_mac(test_hmac, key, n, v_auth, 599, s, out));
     /* the largest content length and a 32-bit-wide value print in full */
-    CHECK(sw_request_mac(rec_hmac, key, "POST", "/a", n, 4294967295u, s, out));
+    CHECK(sw_request_mac(rec_hmac, key, "POST", "/a", n, CN, 4294967295u, s, out));
     CHECK(strstr(last_msg, "\n4294967295\n") != NULL);
+
+    /* cnonce: exactly 32 lowercase hex */
+    static const char *const bad[] = {NULL, "", "0123456789abcdef0123456789abcde", "0123456789abcdef0123456789abcdef0",
+                                      "0123456789ABCDEF0123456789abcdef", "0123456789abcdef0123456789abcdeg"};
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) CHECK(!sw_request_mac(test_hmac, key, "GET", "/a", n, bad[i], 0, s, out));
+    CHECK(!sw_response_mac(test_hmac, key, n, NULL, 200, s, out) && !sw_response_mac(test_hmac, key, n, CN, 200, s, out));
+
+    /* The longest message fits its buffer, and a path one byte longer is refused. */
+    char method[18], path[1026];
+    memset(method, 'M', sizeof method); method[16] = 0;
+    memset(path, 'a', sizeof path); path[0] = '/'; path[1024] = 0;
+    CHECK(sw_request_mac(rec_hmac, key, method, path, n, CN, 4294967295u, s, out));
+    CHECK(last_len == 4 + 17 + 1025 + 65 + 33 + 11 + 64 && memcmp(last_msg + last_len - 64, s, 64) == 0);
+    path[1024] = 'a'; path[1025] = 0;
+    CHECK(!sw_request_mac(test_hmac, key, "GET", path, n, CN, 0, s, out));
+    path[1024] = 0; method[16] = 'M'; method[17] = 0;
+    CHECK(!sw_request_mac(test_hmac, key, method, "/a", n, CN, 0, s, out));
+    for (const char *c = " \x7f\t\x80"; *c; c++) {
+        char odd[4] = {'/', *c, 'a', 0};
+        CHECK(!sw_request_mac(test_hmac, key, "GET", odd, n, CN, 0, s, out));
+    }
+}
+
+/* A reply counts only for the request it answers. */
+static void test_reply_is_bound(void) {
+    uint8_t key[32] = {1};
+    const char *n = VECS[0].nonce, *s = VECS[0].body_sha256;
+    static const char *const cn2 = "ffeeddccbbaa99887766554433221100";
+    char status[65], upload[65], again[65], a[65], b[65];
+    CHECK(sw_request_mac(test_hmac, key, "GET", "/api/v1/status", n, CN, 0, s, status));
+    CHECK(sw_request_mac(test_hmac, key, "POST", "/api/v1/firmware", n, CN, 0, s, upload));
+    CHECK(sw_request_mac(test_hmac, key, "GET", "/api/v1/status", n, cn2, 0, s, again));
+    CHECK(strcmp(status, upload) != 0 && strcmp(status, again) != 0);
+    CHECK(sw_response_mac(test_hmac, key, n, status, 200, s, a));
+    CHECK(sw_response_mac(test_hmac, key, n, upload, 200, s, b) && strcmp(a, b) != 0);
+    CHECK(sw_response_mac(test_hmac, key, n, again, 200, s, b) && strcmp(a, b) != 0);
+    CHECK(sw_response_mac(test_hmac, key, n, status, 200, s, b) && strcmp(a, b) == 0);
 }
 
 static void test_token(void) {
@@ -563,14 +603,14 @@ static void test_auth(void) {
     char n[65], m[65], bad[65];
     nonces_init(&s, 1);
     sw_nonce_issue(&s, 100000, rnd, n);
-    CHECK(sw_request_mac(test_hmac, key, "GET", "/a", n, 5, sha, m));
-#define AUTH(now, k, meth, path, len, mac) sw_auth_check(&s, now, k, meth, path, n, len, sha, mac)
+    CHECK(sw_request_mac(test_hmac, key, "GET", "/a", n, CN, 5, sha, m));
+#define AUTH(now, k, meth, path, len, mac) sw_auth_check(&s, now, k, meth, path, n, CN, len, sha, mac)
     CHECK(sw_nonce_inspect(&s, 100000, n) == SW_REFUSE_NONE && sw_nonce_inspect(&s, 159999, n) == SW_REFUSE_NONE);
     CHECK(sw_nonce_inspect(&s, 160000, n) == SW_REFUSE_EXPIRED && sw_nonce_inspect(&s, 99999, n) == SW_REFUSE_FUTURE);
     CHECK(sw_nonce_inspect(&s, 100000, NULL) == SW_REFUSE_NOT_AUTHENTIC && sw_nonce_inspect(&s, 100000, "00") == SW_REFUSE_NOT_AUTHENTIC);
     strcpy(bad, n); bad[40] = bad[40] == '0' ? '1' : '0';
     CHECK(sw_nonce_inspect(&s, 100000, bad) == SW_REFUSE_NOT_AUTHENTIC);
-    CHECK(sw_auth_check(&s, 100000, key, "GET", "/a", bad, 5, sha, m) == SW_REFUSE_NOT_AUTHENTIC);
+    CHECK(sw_auth_check(&s, 100000, key, "GET", "/a", bad, CN, 5, sha, m) == SW_REFUSE_NOT_AUTHENTIC);
     CHECK(AUTH(160000, key, "GET", "/a", 5, m) == SW_REFUSE_EXPIRED);
     CHECK(AUTH(99999, key, "GET", "/a", 5, m) == SW_REFUSE_FUTURE);
     CHECK(AUTH(100001, other, "GET", "/a", 5, m) == SW_REFUSE_MAC);
@@ -579,17 +619,22 @@ static void test_auth(void) {
     CHECK(AUTH(100001, key, "GET", "/ b", 5, m) == SW_REFUSE_MAC);
     CHECK(AUTH(100001, key, "GET", "/a", 6, m) == SW_REFUSE_MAC);
     CHECK(AUTH(100001, key, "GET", "/a", 5, "") == SW_REFUSE_MAC && AUTH(100001, key, "GET", "/a", 5, NULL) == SW_REFUSE_MAC);
+    /* the cnonce: another one, or none, or a malformed one */
+    CHECK(sw_auth_check(&s, 100001, key, "GET", "/a", n, "0123456789abcdef0123456789abcdee", 5, sha, m) == SW_REFUSE_MAC);
+    static const char *const odd[] = {NULL, "", "0123456789abcdef0123456789abcde", CN "0", "0123456789ABCDEF0123456789ABCDEF"};
+    for (size_t i = 0; i < sizeof odd / sizeof odd[0]; i++)
+        CHECK(sw_auth_check(&s, 100001, key, "GET", "/a", n, odd[i], 5, sha, m) == SW_REFUSE_MALFORMED);
     for (int i = 0; i < 64; i++) CHECK(s.used[i].nonce[0] == 0); /* nothing refused was used up */
     CHECK(AUTH(100001, key, "GET", "/a", 5, m) == SW_REFUSE_NONE);
     CHECK(AUTH(100001, key, "GET", "/a", 5, m) == SW_REFUSE_USED);
     for (int i = 1; i < 64; i++) {
         rnd[1] = (uint8_t)i;
         sw_nonce_issue(&s, 100000, rnd, n);
-        CHECK(sw_request_mac(test_hmac, key, "GET", "/a", n, 5, sha, m) && AUTH(100001, key, "GET", "/a", 5, m) == SW_REFUSE_NONE);
+        CHECK(sw_request_mac(test_hmac, key, "GET", "/a", n, CN, 5, sha, m) && AUTH(100001, key, "GET", "/a", 5, m) == SW_REFUSE_NONE);
     }
     rnd[2] = 1;
     sw_nonce_issue(&s, 100000, rnd, n);
-    CHECK(sw_request_mac(test_hmac, key, "GET", "/a", n, 5, sha, m) && AUTH(100001, key, "GET", "/a", 5, m) == SW_REFUSE_FULL);
+    CHECK(sw_request_mac(test_hmac, key, "GET", "/a", n, CN, 5, sha, m) && AUTH(100001, key, "GET", "/a", 5, m) == SW_REFUSE_FULL);
     s.hmac = broken_hmac; /* matches nothing */
     CHECK(AUTH(100001, key, "GET", "/a", 5, m) == SW_REFUSE_NOT_AUTHENTIC);
 
@@ -665,6 +710,21 @@ static void test_command(void) {
 }
 
 static void test_http_wifi_helpers(void) {
+    static const char h[] = "Host: a\0\0X-SW-CNonce: X-SW-Nonce: 1\0\0x-sw-cnonce:2\0\0X-SW-Nonce: 3\0\0X-SW-CNonce2: 4\0\0";
+    CHECK(sw_count_header(h, sizeof h, 5, "X-SW-CNonce") == 2);
+    CHECK(sw_count_header(h, sizeof h, 5, "X-SW-Nonce") == 1);
+    CHECK(sw_count_header(h, sizeof h, 5, "X-SW") == 0 && sw_count_header(h, sizeof h, 5, "host") == 1);
+    CHECK(sw_count_header(h, sizeof h, 2, "X-SW-CNonce") == 1); /* only as many as were counted */
+    CHECK(sw_count_header(h, sizeof h, 99, "X-SW-CNonce") == 2); /* never past the end */
+    char *exact = malloc(4); /* no NUL at the end, and ASan guards it */
+    if (exact) {
+        memcpy(exact, "A: b", 4);
+        CHECK(sw_count_header(exact, 4, 1, "A") == 1 && sw_count_header(exact, 4, 9, "A") == 1);
+        CHECK(sw_count_header(exact, 4, 1, "X-SW-CNonce") == 0);
+        free(exact);
+    }
+    CHECK(sw_count_header("A", 1, 1, "A") == 0 && sw_count_header(h, 0, 5, "Host") == 0);
+    CHECK(sw_count_header(NULL, 0, 5, "Host") == 0 && sw_count_header(h, sizeof h, 5, NULL) == 0);
     uint32_t v = 7;
     CHECK(sw_parse_length("0", &v) && v == 0);
     CHECK(sw_parse_length("1572864", &v) && v == 1572864);
@@ -694,6 +754,7 @@ static void test_http_wifi_helpers(void) {
 int main(void) {
     test_vectors();
     test_mac_inputs();
+    test_reply_is_bound();
     test_token();
     test_eq();
     test_nonce();

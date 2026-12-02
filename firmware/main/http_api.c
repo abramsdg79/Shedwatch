@@ -6,6 +6,7 @@
 
 #include "esp_app_desc.h"
 #include "esp_http_server.h"
+#include "esp_httpd_priv.h" // for count_header()
 #include "esp_log.h"
 #include "esp_mac.h"
 #include "esp_random.h"
@@ -111,6 +112,8 @@ static esp_err_t on_open(httpd_handle_t server, int fd)
 typedef struct {
     uint8_t key[32];
     char nonce[65];
+    char cnonce[33];
+    char mac[65]; // the request's X-SW-Auth, which the reply's MAC covers
     char body_sha[65];
     uint32_t len;
 } auth;
@@ -173,7 +176,7 @@ static bool sign(const auth *a, int status, const char *json, char mac[65])
         snprintf(sha + 2 * i, 3, "%02x", digest[i]);
     }
     hmac_begin();
-    bool ok = sw_response_mac(hmac, a->key, a->nonce, status, sha, mac);
+    bool ok = sw_response_mac(hmac, a->key, a->nonce, a->mac, status, sha, mac);
     return hmac_end() && ok;
 }
 
@@ -210,31 +213,42 @@ static esp_err_t error(httpd_req_t *req, const auth *a, int status, const char *
 
 // --- authentication ---
 
-static bool is_hex64(const char *s)
+/* ESP-IDF has no public way to see that a header was sent twice: it would use
+ * the first. Same layout as httpd_req_get_hdr_value_len() reads (v5.5.1). */
+static size_t count_header(httpd_req_t *req, const char *name)
 {
-    return strlen(s) == 64 && strspn(s, "0123456789abcdef") == 64;
+    const struct httpd_req_aux *aux = req->aux;
+    return sw_count_header(aux->scratch, aux->scratch_cur_size, aux->req_hdrs_count, name);
+}
+
+static bool get_hex(httpd_req_t *req, const char *name, char *out, size_t digits)
+{
+    return httpd_req_get_hdr_value_str(req, name, out, digits + 1) == ESP_OK && strlen(out) == digits &&
+           strspn(out, "0123456789abcdef") == digits;
 }
 
 /* Headers, then nonce, then MAC, and only then is the nonce used up. */
 static sw_refusal check(httpd_req_t *req, const char *method, bool need_length, auth *a)
 {
-    char given[65], length[16];
+    char length[16];
     uint32_t len = 0;
 
     nvs_result token = nvs_store_get_key(a->key);
     if (token != NVS_FOUND) {
         return token == NVS_NONE ? SW_REFUSE_NO_TOKEN : SW_REFUSE_STORAGE;
     }
-    size_t n = httpd_req_get_hdr_value_len(req, "X-SW-Nonce");
-    size_t b = httpd_req_get_hdr_value_len(req, "X-SW-Body-SHA256");
-    size_t m = httpd_req_get_hdr_value_len(req, "X-SW-Auth");
-    if (n == 0 && b == 0 && m == 0) {
+    size_t n = count_header(req, "X-SW-Nonce");
+    size_t c = count_header(req, "X-SW-CNonce");
+    size_t b = count_header(req, "X-SW-Body-SHA256");
+    size_t m = count_header(req, "X-SW-Auth");
+    if (n == 0 && c == 0 && b == 0 && m == 0) {
         return SW_REFUSE_NO_HEADERS;
     }
-    if (httpd_req_get_hdr_value_str(req, "X-SW-Nonce", a->nonce, sizeof a->nonce) != ESP_OK || !is_hex64(a->nonce) ||
-        httpd_req_get_hdr_value_str(req, "X-SW-Body-SHA256", a->body_sha, sizeof a->body_sha) != ESP_OK ||
-        !is_hex64(a->body_sha) ||
-        httpd_req_get_hdr_value_str(req, "X-SW-Auth", given, sizeof given) != ESP_OK || !is_hex64(given)) {
+    if (n != 1 || c != 1 || b != 1 || m != 1) {
+        return SW_REFUSE_MALFORMED;
+    }
+    if (!get_hex(req, "X-SW-Nonce", a->nonce, 64) || !get_hex(req, "X-SW-CNonce", a->cnonce, 32) ||
+        !get_hex(req, "X-SW-Body-SHA256", a->body_sha, 64) || !get_hex(req, "X-SW-Auth", a->mac, 64)) {
         return SW_REFUSE_MALFORMED;
     }
     if (httpd_req_get_hdr_value_len(req, "Transfer-Encoding") != 0) {
@@ -254,7 +268,8 @@ static sw_refusal check(httpd_req_t *req, const char *method, bool need_length, 
     a->len = len;
 
     hmac_begin();
-    sw_refusal r = sw_auth_check(&s_nonces, now_ms(), a->key, method, req->uri, a->nonce, len, a->body_sha, given);
+    sw_refusal r = sw_auth_check(&s_nonces, now_ms(), a->key, method, req->uri, a->nonce, a->cnonce, len, a->body_sha,
+                                 a->mac);
     return hmac_end() ? r : SW_REFUSE_HMAC;
 }
 

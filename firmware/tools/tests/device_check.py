@@ -47,7 +47,8 @@ class Device:
         c = self.connect()
         try:
             c.putrequest(method, path, skip_accept_encoding=True)
-            for k, v in (headers or {}).items():
+            # a dict, or pairs where a header may come twice
+            for k, v in headers.items() if isinstance(headers, dict) else headers or ():
                 c.putheader(k, v)
             try:
                 c.endheaders()
@@ -67,16 +68,21 @@ class Device:
         assert re.fullmatch(r"[0-9a-f]{64}", nonce), nonce
         return nonce
 
-    def headers(self, method, path, nonce, signed, length=None, key=None):
+    def headers(self, method, path, nonce, signed, length=None, key=None, cnonce=None):
         """For a body whose hash is that of `signed`."""
         sha = hashlib.sha256(signed).hexdigest()
         length = len(signed) if length is None else length
+        cnonce = cnonce or os.urandom(16).hex()
         return {
             "Content-Length": str(length),
             "X-SW-Nonce": nonce,
+            "X-SW-CNonce": cnonce,
             "X-SW-Body-SHA256": sha,
-            "X-SW-Auth": self.mac(f"SW1\n{method}\n{path}\n{nonce}\n{length}\n{sha}", key),
+            "X-SW-Auth": self.mac(f"SW1\n{method}\n{path}\n{nonce}\n{cnonce}\n{length}\n{sha}", key),
         }
+
+    def reply_mac(self, nonce, request_auth, status, body_sha):
+        return self.mac(f"SW1R\n{nonce}\n{request_auth}\n{status}\n{body_sha}")
 
     def call(self, method, path, body=b"", signed=None, length=None):
         """An authenticated request whose response must be signed. `signed` is the
@@ -85,7 +91,7 @@ class Device:
         h = self.headers(method, path, nonce, body if signed is None else signed, length)
         status, headers, reply = self.raw(method, path, body, h)
         sha = hashlib.sha256(reply).hexdigest()
-        want = self.mac(f"SW1R\n{nonce}\n{status}\n{sha}")
+        want = self.reply_mac(nonce, h["X-SW-Auth"], status, sha)
         assert hmac.compare_digest(headers.get("X-SW-Auth", ""), want), f"{status} {reply!r}: bad response MAC"
         return status, json.loads(reply)
 
@@ -133,15 +139,24 @@ def check_request_is_bound(d):
     unsigned(d.raw("POST", FIRMWARE, body, h), 401, "unauthorized")
     unsigned(d.raw("POST", "/api/v1/reboot", body, h), 401, "unauthorized")
     unsigned(d.raw("POST", DRY_RUN, body[:99], {**h, "Content-Length": "99"}), 401, "unauthorized")
+    for cnonce in (os.urandom(16).hex(), "0" * 32):
+        unsigned(d.raw("POST", DRY_RUN, body, {**h, "X-SW-CNonce": cnonce}), 401, "unauthorized")
     # unused, so the original still works
     assert d.raw("POST", DRY_RUN, body, h)[0] == 200
 
 
 def check_malformed(d):
     h = d.headers("POST", DRY_RUN, d.nonce(), b"x")
-    for name in ("X-SW-Nonce", "X-SW-Body-SHA256", "X-SW-Auth"):
+    for name in ("X-SW-Nonce", "X-SW-CNonce", "X-SW-Body-SHA256", "X-SW-Auth"):
         unsigned(d.raw("POST", DRY_RUN, b"x", {**h, name: h[name].upper() + "0"}), 400, "bad_request")
         unsigned(d.raw("POST", DRY_RUN, b"x", {k: v for k, v in h.items() if k != name}), 400, "bad_request")
+        for second in (h[name], "0" * len(h[name])):
+            for twice in ([(name, second), *h.items()], [*h.items(), (name.lower(), second)]):
+                unsigned(d.raw("POST", DRY_RUN, b"x", twice), 400, "bad_request")
+    unsigned(d.raw("POST", DRY_RUN, b"x", {**h, "X-SW-CNonce": h["X-SW-CNonce"][:-1]}), 400, "bad_request")
+    old = {k: v for k, v in h.items() if k != "X-SW-CNonce"}  # the first version of the protocol
+    old["X-SW-Auth"] = d.mac(f"SW1\nPOST\n{DRY_RUN}\n{h['X-SW-Nonce']}\n1\n{h['X-SW-Body-SHA256']}")
+    unsigned(d.raw("POST", DRY_RUN, b"x", old), 400, "bad_request")
     no_length = {k: v for k, v in h.items() if k != "Content-Length"}
     unsigned(d.raw("POST", DRY_RUN, b"", no_length), 400, "bad_request")
     unsigned(d.raw("POST", DRY_RUN, b"1\r\nx\r\n0\r\n\r\n", {**no_length, "Transfer-Encoding": "chunked"}),

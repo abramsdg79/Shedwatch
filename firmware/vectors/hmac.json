@@ -6,10 +6,11 @@
     "method": "GET",
     "path": "/api/v1/status",
     "nonce": "0000000000001f40a1b2c3d4e5f6071800112233445566778899aabbccddeeff",
+    "cnonce": "101112131415161718191a1b1c1d1e1f",
     "content_length": 0,
     "body_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-    "canonical": "SW1\nGET\n/api/v1/status\n0000000000001f40a1b2c3d4e5f6071800112233445566778899aabbccddeeff\n0\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-    "mac": "d39a6f4ec10dec7ad1fc9084fa8091014920dedfc698bea8ac1f5fb65a3920f1"
+    "canonical": "SW1\nGET\n/api/v1/status\n0000000000001f40a1b2c3d4e5f6071800112233445566778899aabbccddeeff\n101112131415161718191a1b1c1d1e1f\n0\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "mac": "b9b8605ef3a8dc547f79f6463678781efa46ff69f1dd436d9d514a9d5fd94334"
   },
   {
     "description": "POST firmware with a 5-byte body",
@@ -18,10 +19,11 @@
     "method": "POST",
     "path": "/api/v1/firmware",
     "nonce": "0000000000abcdef0807060504030201ffeeddccbbaa99887766554433221100",
+    "cnonce": "f0e1d2c3b4a5968778695a4b3c2d1e0f",
     "content_length": 5,
     "body_sha256": "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
-    "canonical": "SW1\nPOST\n/api/v1/firmware\n0000000000abcdef0807060504030201ffeeddccbbaa99887766554433221100\n5\n2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
-    "mac": "cdde108304788af2c1804f010e44d71a1976d53b1615f10fca9df418875d7ab8"
+    "canonical": "SW1\nPOST\n/api/v1/firmware\n0000000000abcdef0807060504030201ffeeddccbbaa99887766554433221100\nf0e1d2c3b4a5968778695a4b3c2d1e0f\n5\n2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
+    "mac": "206e5948a454704d7eddcd5e32adc57933f31f0cf98628510ec27885ad3d20f1"
   },
   {
     "description": "query string is part of the path",
@@ -30,10 +32,11 @@
     "method": "POST",
     "path": "/api/v1/firmware?dry_run=1",
     "nonce": "0000000000001f40a1b2c3d4e5f6071800112233445566778899aabbccddeeff",
+    "cnonce": "101112131415161718191a1b1c1d1e1f",
     "content_length": 5,
     "body_sha256": "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
-    "canonical": "SW1\nPOST\n/api/v1/firmware?dry_run=1\n0000000000001f40a1b2c3d4e5f6071800112233445566778899aabbccddeeff\n5\n2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
-    "mac": "00250bc9d4ae28bb91607ded2cf46fb21bd1a400936d383847028ea0c436f9d0"
+    "canonical": "SW1\nPOST\n/api/v1/firmware?dry_run=1\n0000000000001f40a1b2c3d4e5f6071800112233445566778899aabbccddeeff\n101112131415161718191a1b1c1d1e1f\n5\n2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
+    "mac": "003cedf4fe3069848011f750d2e14c660dd2849c6db0a70377dc070ff9e3f5f5"
   },
   {
     "description": "same inputs as the first case, different token",
@@ -42,29 +45,67 @@
     "method": "GET",
     "path": "/api/v1/status",
     "nonce": "0000000000001f40a1b2c3d4e5f6071800112233445566778899aabbccddeeff",
+    "cnonce": "101112131415161718191a1b1c1d1e1f",
     "content_length": 0,
     "body_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-    "canonical": "SW1\nGET\n/api/v1/status\n0000000000001f40a1b2c3d4e5f6071800112233445566778899aabbccddeeff\n0\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-    "mac": "2cdef47c91cc3b967b948cd87e6c837ae0855158f52e90927d388d3ce19157d1"
+    "canonical": "SW1\nGET\n/api/v1/status\n0000000000001f40a1b2c3d4e5f6071800112233445566778899aabbccddeeff\n101112131415161718191a1b1c1d1e1f\n0\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "mac": "1395e26d77a1ff6e993bb56b1b4310aa65424c2c35a8d2e564465c42053437b5"
+  },
+  {
+    "description": "same inputs as the first case, different cnonce",
+    "kind": "request",
+    "token": "sw1_030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dc",
+    "method": "GET",
+    "path": "/api/v1/status",
+    "nonce": "0000000000001f40a1b2c3d4e5f6071800112233445566778899aabbccddeeff",
+    "cnonce": "f0e1d2c3b4a5968778695a4b3c2d1e0f",
+    "content_length": 0,
+    "body_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "canonical": "SW1\nGET\n/api/v1/status\n0000000000001f40a1b2c3d4e5f6071800112233445566778899aabbccddeeff\nf0e1d2c3b4a5968778695a4b3c2d1e0f\n0\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "mac": "510e968ee886aea016c7927521aad9deab3a56c6b7c5a3eee9fbe61e7a4433d4"
   },
   {
     "description": "200 response to the first case",
     "kind": "response",
     "token": "sw1_030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dc",
     "nonce": "0000000000001f40a1b2c3d4e5f6071800112233445566778899aabbccddeeff",
+    "request_auth": "b9b8605ef3a8dc547f79f6463678781efa46ff69f1dd436d9d514a9d5fd94334",
     "status": 200,
     "body_sha256": "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
-    "canonical": "SW1R\n0000000000001f40a1b2c3d4e5f6071800112233445566778899aabbccddeeff\n200\n2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
-    "mac": "4915aa40eb5a2e13c2f7af5b83bb90c2d09d17b307b4537d6c25ba5d585305e9"
+    "canonical": "SW1R\n0000000000001f40a1b2c3d4e5f6071800112233445566778899aabbccddeeff\nb9b8605ef3a8dc547f79f6463678781efa46ff69f1dd436d9d514a9d5fd94334\n200\n2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
+    "mac": "396718429a99ac065cdf8b5bb14af6613fa4c078a5372cba6a3c43e44c0bf0ce"
   },
   {
     "description": "409 response, empty body",
     "kind": "response",
     "token": "sw1_030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dc",
     "nonce": "0000000000abcdef0807060504030201ffeeddccbbaa99887766554433221100",
+    "request_auth": "206e5948a454704d7eddcd5e32adc57933f31f0cf98628510ec27885ad3d20f1",
     "status": 409,
     "body_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-    "canonical": "SW1R\n0000000000abcdef0807060504030201ffeeddccbbaa99887766554433221100\n409\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-    "mac": "9f575e8cfd4e5fb1e4898142a1a9317acf5708c359de3c71ca7b482dcb9c4df2"
+    "canonical": "SW1R\n0000000000abcdef0807060504030201ffeeddccbbaa99887766554433221100\n206e5948a454704d7eddcd5e32adc57933f31f0cf98628510ec27885ad3d20f1\n409\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "mac": "3bf896d44788033b903c05e747c99007e122f1392930fa4c32dcb73073ad9941"
+  },
+  {
+    "description": "same response, but to the dry run",
+    "kind": "response",
+    "token": "sw1_030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dc",
+    "nonce": "0000000000001f40a1b2c3d4e5f6071800112233445566778899aabbccddeeff",
+    "request_auth": "003cedf4fe3069848011f750d2e14c660dd2849c6db0a70377dc070ff9e3f5f5",
+    "status": 200,
+    "body_sha256": "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
+    "canonical": "SW1R\n0000000000001f40a1b2c3d4e5f6071800112233445566778899aabbccddeeff\n003cedf4fe3069848011f750d2e14c660dd2849c6db0a70377dc070ff9e3f5f5\n200\n2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
+    "mac": "d4c6a26bdfa2fa3bd7f1fd8712ceec0b7076b05ec9ec7cecd075cf8cd89a7e94"
+  },
+  {
+    "description": "same response, but to the request with another cnonce",
+    "kind": "response",
+    "token": "sw1_030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dc",
+    "nonce": "0000000000001f40a1b2c3d4e5f6071800112233445566778899aabbccddeeff",
+    "request_auth": "510e968ee886aea016c7927521aad9deab3a56c6b7c5a3eee9fbe61e7a4433d4",
+    "status": 200,
+    "body_sha256": "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
+    "canonical": "SW1R\n0000000000001f40a1b2c3d4e5f6071800112233445566778899aabbccddeeff\n510e968ee886aea016c7927521aad9deab3a56c6b7c5a3eee9fbe61e7a4433d4\n200\n2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
+    "mac": "be2a83c701b9baa693d1c3600c394a1a406a4c2b2b3e85afcdc974bf24fb8ea9"
   }
 ]

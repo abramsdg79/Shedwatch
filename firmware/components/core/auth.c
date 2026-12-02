@@ -1,4 +1,5 @@
 #include "sw_core.h"
+#include "internal.h"
 #include <string.h>
 
 const char *sw_refusal_name(sw_refusal r) {
@@ -36,11 +37,13 @@ int sw_refusal_status(sw_refusal r) {
 }
 
 sw_refusal sw_auth_check(sw_nonces *s, uint64_t now_ms, const uint8_t key[32], const char *method, const char *path,
-                         const char *nonce, uint32_t len, const char *body_sha, const char *given_mac) {
+                         const char *nonce, const char *cnonce, uint32_t len, const char *body_sha,
+                         const char *given_mac) {
+    if (!sw_is_hex_exact(cnonce, 32)) return SW_REFUSE_MALFORMED;
     sw_refusal r = sw_nonce_inspect(s, now_ms, nonce);
     if (r != SW_REFUSE_NONE) return r;
     char want[65];
-    bool ok = sw_request_mac(s->hmac, key, method, path, nonce, len, body_sha, want) &&
+    bool ok = sw_request_mac(s->hmac, key, method, path, nonce, cnonce, len, body_sha, want) &&
               sw_hex_eq_ct(given_mac, want, 64);
     for (volatile char *p = want; p < want + sizeof want; p++) *p = 0;
     if (!ok) return SW_REFUSE_MAC;

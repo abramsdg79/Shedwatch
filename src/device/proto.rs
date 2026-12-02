@@ -2,6 +2,7 @@
 //! the status the device reports. See `firmware/vectors/hmac.json` for the
 //! vectors shared with the firmware.
 
+use argon2::password_hash::rand_core::{OsRng, RngCore};
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -65,44 +66,72 @@ pub(crate) fn is_hex64(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-/// Lowercase hex HMAC of the lines `SW1`, method, path, nonce, length and body hash, joined by newlines.
-pub fn request_mac(t: &Token, method: &str, path: &str, nonce: &str, len: usize, body_sha: &str) -> String {
+/// A request's cnonce: 16 fresh bytes from the operating system, as 32 hex
+/// digits. It makes each request, and so the reply to it, different from every
+/// earlier one, whoever chose the nonce.
+pub fn new_cnonce() -> String {
+    let mut b = [0u8; 16];
+    OsRng.fill_bytes(&mut b);
+    hex(&b)
+}
+
+/// Lowercase hex HMAC of the lines `SW1`, method, path, nonce, cnonce, length and
+/// body hash, joined by newlines.
+pub fn request_mac(
+    t: &Token,
+    method: &str,
+    path: &str,
+    nonce: &str,
+    cnonce: &str,
+    len: usize,
+    body_sha: &str,
+) -> String {
     let mut m = t.mac();
     m.update(format!("SW1
 {method}
 {path}
 {nonce}
+{cnonce}
 {len}
 {body_sha}").as_bytes());
     hex(&m.finalize().into_bytes())
 }
 
-pub(crate) fn response_mac_for_hash(t: &Token, nonce: &str, status: u16, body_sha: &str) -> String {
-    hex(&response_mac_raw(t, nonce, status, body_sha).finalize().into_bytes())
+pub(crate) fn response_mac_for_hash(t: &Token, nonce: &str, request_auth: &str, status: u16, body_sha: &str) -> String {
+    hex(&response_mac_raw(t, nonce, request_auth, status, body_sha).finalize().into_bytes())
 }
 
-fn response_mac_raw(t: &Token, nonce: &str, status: u16, body_sha: &str) -> Hmac<Sha256> {
+fn response_mac_raw(t: &Token, nonce: &str, request_auth: &str, status: u16, body_sha: &str) -> Hmac<Sha256> {
     let mut m = t.mac();
     m.update(format!("SW1R
 {nonce}
+{request_auth}
 {status}
 {body_sha}").as_bytes());
     m
 }
 
-/// What the device sends for a response: HMAC of the lines `SW1R`, request nonce, status and body hash, joined by newlines.
-pub fn response_mac(t: &Token, nonce: &str, status: u16, body: &[u8]) -> String {
-    response_mac_for_hash(t, nonce, status, &sha256_hex(body))
+/// What the device sends for a response: HMAC of the lines `SW1R`, the request's
+/// nonce and `X-SW-Auth`, the status and the body hash, joined by newlines.
+pub fn response_mac(t: &Token, nonce: &str, request_auth: &str, status: u16, body: &[u8]) -> String {
+    response_mac_for_hash(t, nonce, request_auth, status, &sha256_hex(body))
 }
 
 /// True only for a lowercase 64-digit hex MAC that matches, compared in
 /// constant time.
-pub fn verify_response(t: &Token, nonce: &str, status: u16, body: &[u8], mac_hex: &str) -> bool {
+pub fn verify_response(
+    t: &Token,
+    nonce: &str,
+    request_auth: &str,
+    status: u16,
+    body: &[u8],
+    mac_hex: &str,
+) -> bool {
     let mut given = [0u8; 32];
     if decode_hex_lower(mac_hex, &mut given).is_none() {
         return false;
     }
-    response_mac_raw(t, nonce, status, &sha256_hex(body)).verify_slice(&given).is_ok()
+    response_mac_raw(t, nonce, request_auth, status, &sha256_hex(body)).verify_slice(&given).is_ok()
 }
 
 /// The running image's state. `Unknown` stands for a value this build doesn't
@@ -168,7 +197,7 @@ mod tests {
     #[test]
     fn vectors_match() {
         let all = vectors();
-        assert!(all.len() >= 6);
+        assert!(all.len() >= 9);
         for v in all {
             let s = |k: &str| v[k].as_str().unwrap().to_string();
             let token = Token::parse(&s("token")).expect("vector token");
@@ -179,6 +208,7 @@ mod tests {
                     &s("method"),
                     &s("path"),
                     &s("nonce"),
+                    &s("cnonce"),
                     v["content_length"].as_u64().unwrap() as usize,
                     &s("body_sha256"),
                 );
@@ -186,26 +216,54 @@ mod tests {
             } else {
                 // The vectors give the body's hash, not the body, so check the
                 // canonical text through the hash-taking helper.
-                let got = response_mac_for_hash(&token, &s("nonce"), v["status"].as_u64().unwrap() as u16, &s("body_sha256"));
+                let status = v["status"].as_u64().unwrap() as u16;
+                let got = response_mac_for_hash(&token, &s("nonce"), &s("request_auth"), status, &s("body_sha256"));
                 assert_eq!(got, mac, "{}", s("description"));
             }
         }
     }
 
     #[test]
-    fn verify_response_checks_body_status_nonce_and_token() {
+    fn verify_response_checks_body_status_nonce_request_and_token() {
         let t = Token::parse(&format!("sw1_{}", "ab".repeat(32))).unwrap();
         let other = Token::parse(&format!("sw1_{}", "cd".repeat(32))).unwrap();
         let nonce = "0".repeat(64);
-        let mac = response_mac(&t, &nonce, 200, b"hello");
-        assert!(verify_response(&t, &nonce, 200, b"hello", &mac));
-        assert!(!verify_response(&t, &nonce, 200, b"hellp", &mac));
-        assert!(!verify_response(&t, &nonce, 201, b"hello", &mac));
-        assert!(!verify_response(&t, &"1".repeat(64), 200, b"hello", &mac));
-        assert!(!verify_response(&other, &nonce, 200, b"hello", &mac));
-        assert!(!verify_response(&t, &nonce, 200, b"hello", ""));
-        assert!(!verify_response(&t, &nonce, 200, b"hello", &mac[..63]));
-        assert!(!verify_response(&t, &nonce, 200, b"hello", &mac.to_uppercase()));
+        const AUTH: &str = "d39a6f4ec10dec7ad1fc9084fa8091014920dedfc698bea8ac1f5fb65a3920f1";
+        const OTHER: &str = "39a6f4ec10dec7ad1fc9084fa8091014920dedfc698bea8ac1f5fb65a3920f10";
+        let mac = response_mac(&t, &nonce, AUTH, 200, b"hello");
+        assert!(verify_response(&t, &nonce, AUTH, 200, b"hello", &mac));
+        assert!(!verify_response(&t, &nonce, AUTH, 200, b"hellp", &mac));
+        assert!(!verify_response(&t, &nonce, AUTH, 201, b"hello", &mac));
+        assert!(!verify_response(&t, &"1".repeat(64), AUTH, 200, b"hello", &mac));
+        assert!(!verify_response(&t, &nonce, OTHER, 200, b"hello", &mac), "the reply to another request");
+        assert!(!verify_response(&other, &nonce, AUTH, 200, b"hello", &mac));
+        assert!(!verify_response(&t, &nonce, AUTH, 200, b"hello", ""));
+        assert!(!verify_response(&t, &nonce, AUTH, 200, b"hello", &mac[..63]));
+        assert!(!verify_response(&t, &nonce, AUTH, 200, b"hello", &mac.to_uppercase()));
+    }
+
+    #[test]
+    fn every_input_changes_the_request_mac() {
+        let t = Token::parse(&format!("sw1_{}", "ab".repeat(32))).unwrap();
+        let (n, c, sha) = ("0".repeat(64), "1".repeat(32), "2".repeat(64));
+        let macs = [
+            request_mac(&t, "GET", "/a", &n, &c, 0, &sha),
+            request_mac(&t, "POST", "/a", &n, &c, 0, &sha),
+            request_mac(&t, "GET", "/b", &n, &c, 0, &sha),
+            request_mac(&t, "GET", "/a", &"3".repeat(64), &c, 0, &sha),
+            request_mac(&t, "GET", "/a", &n, &"3".repeat(32), 0, &sha),
+            request_mac(&t, "GET", "/a", &n, &c, 1, &sha),
+            request_mac(&t, "GET", "/a", &n, &c, 0, &"3".repeat(64)),
+        ];
+        assert_eq!(macs.iter().collect::<std::collections::HashSet<_>>().len(), macs.len());
+    }
+
+    #[test]
+    fn cnonces_are_32_lowercase_hex_digits_and_all_different() {
+        let made: std::collections::HashSet<String> = (0..1000).map(|_| new_cnonce()).collect();
+        assert_eq!(made.len(), 1000);
+        let hex = |s: &String| s.len() == 32 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+        assert!(made.iter().all(hex));
     }
 
     #[test]

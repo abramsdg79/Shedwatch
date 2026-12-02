@@ -2,8 +2,11 @@
 //! authenticated, and every reply is checked before anything in it is believed.
 //!
 //! Trust rules, in the order they are applied to a reply:
-//! - 401 is never signed. One 401 is retried once with a fresh nonce; a second
-//!   is [`DeviceError::Unauthorized`].
+//! - 401 is never signed. One 401 is retried once with a fresh nonce and cnonce;
+//!   a second is [`DeviceError::Unauthorized`].
+//! - A signature covers the request it answers, which holds this client's own
+//!   random cnonce. So a reply recorded earlier, or given to another request, is
+//!   not a valid one, even from a responder that also chose the nonce.
 //! - A 2xx must carry a valid `X-SW-Auth`, else [`DeviceError::NotGenuine`].
 //! - A non-2xx with a valid MAC is the device's own refusal:
 //!   [`DeviceError::Device`] with its error code (length- and charset-limited).
@@ -19,7 +22,7 @@ use std::time::Duration;
 use reqwest::Method;
 use serde::Deserialize;
 
-use super::proto::{DeviceStatus, Token, is_hex64, request_mac, sha256_hex, verify_response};
+use super::proto::{DeviceStatus, Token, is_hex64, new_cnonce, request_mac, sha256_hex, verify_response};
 
 /// The most of any reply that is read: 64 KiB.
 const MAX_BODY: usize = 64 * 1024;
@@ -259,14 +262,16 @@ impl DeviceClient {
         let body_sha = sha256_hex(body);
         for attempt in 0..2 {
             let nonce = self.nonce().await?;
-            let mac = request_mac(&self.token, method.as_str(), path, &nonce, body.len(), &body_sha);
+            let cnonce = new_cnonce();
+            let mac = request_mac(&self.token, method.as_str(), path, &nonce, &cnonce, body.len(), &body_sha);
             let mut req = self
                 .http
                 .request(method.clone(), format!("{}{path}", self.base))
                 .timeout(timeout)
                 .header("X-SW-Nonce", &nonce)
+                .header("X-SW-CNonce", &cnonce)
                 .header("X-SW-Body-SHA256", &body_sha)
-                .header("X-SW-Auth", mac);
+                .header("X-SW-Auth", &mac);
             if method == Method::POST {
                 req = req.header("Content-Type", "application/octet-stream").body(body.to_vec());
             }
@@ -274,6 +279,7 @@ impl DeviceClient {
             let status = resp.status().as_u16();
             if status == 401 {
                 if attempt == 0 {
+                    tracing::warn!(path, "the device answered 401; trying once more with a fresh nonce");
                     continue;
                 }
                 return Err(DeviceError::Unauthorized);
@@ -285,7 +291,7 @@ impl DeviceClient {
             let reply = read_capped(resp).await?;
             let success = (200..300).contains(&status);
             return match given {
-                Some(m) if verify_response(&self.token, &nonce, status, &reply, &m) => {
+                Some(m) if verify_response(&self.token, &nonce, &mac, status, &reply, &m) => {
                     if success { Ok(reply) } else { Err(DeviceError::Device(error_code(&reply))) }
                 }
                 Some(_) => Err(DeviceError::NotGenuine),
@@ -338,17 +344,20 @@ mod tests {
                 Some(q) => format!("{}?{q}", req.url.path()),
                 None => req.url.path().to_string(),
             };
-            let nonce = h("x-sw-nonce");
+            let (nonce, cnonce, auth) = (h("x-sw-nonce"), h("x-sw-cnonce"), h("x-sw-auth"));
             let sha = sha256_hex(&req.body);
             assert_eq!(h("x-sw-body-sha256"), sha);
-            if request_mac(&t, req.method.as_str(), &p, &nonce, req.body.len(), &sha) != h("x-sw-auth") {
+            if cnonce.len() != 32 || !cnonce.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+                return ResponseTemplate::new(400).set_body_string(r#"{"error":"bad_request"}"#);
+            }
+            if request_mac(&t, req.method.as_str(), &p, &nonce, &cnonce, req.body.len(), &sha) != auth {
                 return ResponseTemplate::new(401).set_body_string(r#"{"error":"unauthorized"}"#);
             }
             self.authed.fetch_add(1, Ordering::SeqCst);
             let mut r = ResponseTemplate::new(self.status).set_body_string(self.body.clone());
             let key = if self.sign == Sign::WrongToken { OTHER } else { TOKEN };
             if self.sign != Sign::Missing {
-                let mac = response_mac(&Token::parse(key).unwrap(), &nonce, self.status, self.body.as_bytes());
+                let mac = response_mac(&Token::parse(key).unwrap(), &nonce, &auth, self.status, self.body.as_bytes());
                 r = r.insert_header("X-SW-Auth", mac.as_str());
             }
             r
@@ -471,7 +480,8 @@ mod tests {
                     let j = format!(r#"{{"nonce":"{NONCE}"}}"#);
                     format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{j}", j.len())
                 } else {
-                    let mac = response_mac(&Token::parse(TOKEN).unwrap(), NONCE, 200, status_body.as_bytes());
+                    let auth = text.lines().find_map(|l| l.strip_prefix("x-sw-auth: ")).unwrap_or("");
+                    let mac = response_mac(&Token::parse(TOKEN).unwrap(), NONCE, auth, 200, status_body.as_bytes());
                     format!("HTTP/1.1 200 OK\r\nX-SW-Auth: {mac}\r\nConnection: close\r\n\r\n{status_body}")
                 };
                 let _ = c.write_all(out.as_bytes());
@@ -663,7 +673,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn one_401_is_retried_with_a_fresh_nonce() {
+    async fn one_401_is_retried_with_a_fresh_nonce_and_cnonce() {
         let s = MockServer::start().await;
         Mock::given(path("/api/v1/nonce")).respond_with(CountingNonces(AtomicUsize::new(0))).mount(&s).await;
         Mock::given(path("/api/v1/status"))
@@ -679,11 +689,160 @@ mod tests {
         assert_eq!(count(&s, "/api/v1/nonce").await, 2);
         let h = |r: &Request, n: &str| r.headers.get(n).unwrap().to_str().unwrap().to_string();
         assert_ne!(h(tries[0], "x-sw-nonce"), h(tries[1], "x-sw-nonce"));
+        assert_ne!(h(tries[0], "x-sw-cnonce"), h(tries[1], "x-sw-cnonce"));
         let t = Token::parse(TOKEN).unwrap();
         for r in tries {
             let sha = sha256_hex(&r.body);
-            let mac = request_mac(&t, "GET", "/api/v1/status", &h(r, "x-sw-nonce"), 0, &sha);
-            assert_eq!(h(r, "x-sw-auth"), mac, "each MAC covers its own nonce");
+            let mac = request_mac(&t, "GET", "/api/v1/status", &h(r, "x-sw-nonce"), &h(r, "x-sw-cnonce"), 0, &sha);
+            assert_eq!(h(r, "x-sw-auth"), mac, "each MAC covers its own nonce and cnonce");
+        }
+    }
+
+    /// Keeps the replies it passes on.
+    struct Recorder(Dev, Arc<std::sync::Mutex<Vec<ResponseTemplate>>>);
+
+    impl Respond for Recorder {
+        fn respond(&self, req: &Request) -> ResponseTemplate {
+            let r = self.0.respond(req);
+            self.1.lock().unwrap().push(r.clone());
+            r
+        }
+    }
+
+    const STATUS_AND_BUILD: &str = r#"{"device_id":"02005e10a1c4","version":"0.1.0","build_id":"0101010101010101010101010101010101010101010101010101010101010101","git":"abc1234","slot":"ota_0","state":"confirmed","trial_remaining_s":0,"dry_run_ok":true,"dry_run":true,"update":{"build_id":"","result":"none"},"uptime_s":1,"reset_reason":"poweron","rssi":-61,"heap_free":100000}"#;
+
+    /// A genuine reply of the device to a status request, and one to an upload.
+    /// Both bodies would do for either (and for a dry run).
+    async fn recorded() -> [ResponseTemplate; 2] {
+        let seen: Arc<std::sync::Mutex<Vec<ResponseTemplate>>> = Default::default();
+        let s = MockServer::start().await;
+        nonce_mock(&s).await;
+        for p in ["/api/v1/status", "/api/v1/firmware"] {
+            let r = Recorder(dev(200, STATUS_AND_BUILD, Sign::Good), seen.clone());
+            Mock::given(path(p)).respond_with(r).mount(&s).await;
+        }
+        client(&s).status().await.unwrap();
+        client(&s).upload(b"image".to_vec()).await.unwrap();
+        let got = seen.lock().unwrap().clone();
+        got.try_into().expect("two replies")
+    }
+
+    /// Knows no token; repeats the recorded nonce, and one reply to everything.
+    async fn replayer(reply: ResponseTemplate) -> MockServer {
+        let s = MockServer::start().await;
+        nonce_mock(&s).await;
+        for p in ["/api/v1/status", "/api/v1/firmware"] {
+            Mock::given(path(p)).respond_with(reply.clone()).mount(&s).await;
+        }
+        s
+    }
+
+    #[tokio::test]
+    async fn a_recorded_reply_is_not_accepted_for_the_same_request_again() {
+        let [status, upload] = recorded().await;
+        let e = client(&replayer(status).await).status().await.unwrap_err();
+        assert_eq!(e, DeviceError::NotGenuine);
+        let e = client(&replayer(upload).await).upload(b"image".to_vec()).await.unwrap_err();
+        assert_eq!(e, DeviceError::NotGenuine);
+        assert!(!e.is_definite_refusal());
+    }
+
+    #[tokio::test]
+    async fn a_reply_to_one_request_is_not_accepted_for_another() {
+        let [status, upload] = recorded().await;
+        let s = replayer(status).await;
+        assert_eq!(client(&s).upload(b"image".to_vec()).await, Err(DeviceError::NotGenuine));
+        assert_eq!(client(&s).dry_run().await, Err(DeviceError::NotGenuine));
+        let s = replayer(upload).await;
+        assert_eq!(client(&s).status().await, Err(DeviceError::NotGenuine));
+        assert_eq!(client(&s).dry_run().await, Err(DeviceError::NotGenuine));
+    }
+
+    #[tokio::test]
+    async fn a_recorded_refusal_is_not_accepted_either() {
+        let seen: Arc<std::sync::Mutex<Vec<ResponseTemplate>>> = Default::default();
+        let s = MockServer::start().await;
+        nonce_mock(&s).await;
+        let r = Recorder(dev(409, r#"{"error":"on_trial"}"#, Sign::Good), seen.clone());
+        Mock::given(path("/api/v1/firmware")).respond_with(r).mount(&s).await;
+        let e = client(&s).upload(b"image".to_vec()).await.unwrap_err();
+        assert_eq!(e, DeviceError::Device("on_trial".into()));
+        let reply = seen.lock().unwrap().remove(0);
+        let e = client(&replayer(reply).await).upload(b"image".to_vec()).await.unwrap_err();
+        assert_eq!(e, DeviceError::NotGenuine);
+        assert!(!e.is_definite_refusal());
+    }
+
+    #[tokio::test]
+    async fn no_two_requests_have_the_same_cnonce() {
+        let s = MockServer::start().await;
+        nonce_mock(&s).await;
+        let refused = ResponseTemplate::new(401);
+        for p in ["/api/v1/status", "/api/v1/firmware"] {
+            // The first of each is refused, so it is tried again.
+            Mock::given(path(p)).respond_with(refused.clone()).up_to_n_times(1).mount(&s).await;
+            Mock::given(path(p)).respond_with(dev(200, STATUS_AND_BUILD, Sign::Good)).mount(&s).await;
+        }
+        let c = client(&s);
+        for _ in 0..5 {
+            c.status().await.unwrap();
+            c.upload(b"image".to_vec()).await.unwrap();
+            c.dry_run().await.unwrap();
+            client(&s).status().await.unwrap();
+        }
+        let reqs = s.received_requests().await.unwrap();
+        let mut seen = std::collections::HashSet::new();
+        let mut signed = 0;
+        for r in &reqs {
+            let Some(v) = r.headers.get("x-sw-cnonce") else {
+                assert_eq!(r.url.path(), "/api/v1/nonce");
+                continue;
+            };
+            signed += 1;
+            assert_eq!(r.headers.get_all("x-sw-cnonce").iter().count(), 1);
+            let v = v.to_str().unwrap();
+            assert!(v.len() == 32 && v.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')), "{v}");
+            assert!(seen.insert(v.to_string()), "{v} was used twice");
+        }
+        assert_eq!(signed, 22, "20 calls and 2 retries");
+    }
+
+    #[derive(Clone, Default)]
+    struct LogBuf(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogBuf {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn the_first_401_is_logged_with_the_path_and_no_secrets() {
+        let log = LogBuf::default();
+        let writer = log.clone();
+        let sub = tracing_subscriber::fmt().with_ansi(false).with_writer(move || writer.clone()).finish();
+        // A second one, so that another test's thread can't switch the event off.
+        let _second = tracing::Dispatch::new(tracing_subscriber::fmt().with_writer(std::io::sink).finish());
+        let _g = tracing::subscriber::set_default(sub);
+        let s = MockServer::start().await;
+        nonce_mock(&s).await;
+        Mock::given(path("/api/v1/firmware")).respond_with(ResponseTemplate::new(401)).mount(&s).await;
+        assert_eq!(client(&s).dry_run().await, Err(DeviceError::Unauthorized));
+        let text = String::from_utf8_lossy(&log.0.lock().unwrap()).into_owned();
+        let lines: Vec<&str> = text.lines().filter(|l| l.contains("401")).collect();
+        assert_eq!(lines.len(), 1, "only the one that is tried again: {text}");
+        assert!(lines[0].contains("WARN") && lines[0].contains("/api/v1/firmware?dry_run=1"), "{text}");
+        assert!(!text.contains(&TOKEN[4..]) && !text.contains(NONCE), "{text}");
+        for r in s.received_requests().await.unwrap() {
+            for name in ["x-sw-auth", "x-sw-cnonce"] {
+                if let Some(v) = r.headers.get(name) {
+                    assert!(!text.contains(v.to_str().unwrap()), "{name}: {text}");
+                }
+            }
         }
     }
 

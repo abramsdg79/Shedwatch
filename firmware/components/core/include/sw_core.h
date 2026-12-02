@@ -16,13 +16,15 @@ typedef void (*sw_hmac_fn)(const uint8_t *key, size_t klen, const uint8_t *msg, 
 /* "sw1_" + 64 lowercase hex, nothing else. key is untouched on failure. */
 bool sw_token_decode(const char *text, uint8_t key[32]);
 
-/* nonce and body_sha must be exactly 64 lowercase hex; method and path must be
- * non-empty without control characters (path at most 1024 bytes, method 16);
- * status 100..599. Any violation returns false and leaves out_hex empty. */
+/* nonce, body_sha and request_auth must be exactly 64 lowercase hex, cnonce 32;
+ * method and path must be non-empty printable ASCII without spaces (path at most
+ * 1024 bytes, method 16); status 100..599. Any violation returns false and leaves
+ * out_hex empty. request_auth is the request's X-SW-Auth: a reply counts only for
+ * that request, and its cnonce makes every request of an honest client new. */
 bool sw_request_mac(sw_hmac_fn, const uint8_t key[32], const char *method, const char *path, const char *nonce,
-                    uint32_t len, const char *body_sha, char out_hex[65]);
-bool sw_response_mac(sw_hmac_fn, const uint8_t key[32], const char *nonce, int status, const char *body_sha,
-                     char out_hex[65]);
+                    const char *cnonce, uint32_t len, const char *body_sha, char out_hex[65]);
+bool sw_response_mac(sw_hmac_fn, const uint8_t key[32], const char *nonce, const char *request_auth, int status,
+                     const char *body_sha, char out_hex[65]);
 
 /* True only if a and b are both NUL-terminated after exactly n bytes and equal.
  * Always examines n bytes (never past a NUL), with no early exit. */
@@ -71,9 +73,10 @@ const char *sw_refusal_name(sw_refusal);
 int sw_refusal_status(sw_refusal); /* HTTP status; 0 for NONE */
 /* What is wrong with a nonce, whether or not it has been used. Writes no state. */
 sw_refusal sw_nonce_inspect(const sw_nonces *, uint64_t now_ms, const char *nonce);
-/* Nonce, then MAC, and only then uses the nonce up. */
+/* The cnonce's form, the nonce, the MAC, and only then uses the nonce up. */
 sw_refusal sw_auth_check(sw_nonces *, uint64_t now_ms, const uint8_t key[32], const char *method, const char *path,
-                         const char *nonce, uint32_t len, const char *body_sha, const char *given_mac);
+                         const char *nonce, const char *cnonce, uint32_t len, const char *body_sha,
+                         const char *given_mac);
 
 /* At most one log line per reason in 10 s. Fixed size. */
 #define SW_LOG_INTERVAL_MS 10000u
@@ -194,6 +197,10 @@ sw_cmd_type sw_cmd_parse(char *json, size_t len, sw_cmd *);
 
 /* A Content-Length value: 1..10 digits only, at most UINT32_MAX. */
 bool sw_parse_length(const char *, uint32_t *);
+/* How many of the count headers in buf have this name, in any case. They are
+ * "Name: value" strings, one or more NULs apart, all within size bytes (as
+ * ESP-IDF's server keeps them). */
+size_t sw_count_header(const char *buf, size_t size, size_t count, const char *name);
 
 typedef enum {
     SW_WIFI_UNCONFIGURED,
