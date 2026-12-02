@@ -65,5 +65,5 @@ if (-not (Test-Path -LiteralPath $key)) {
     Write-Output "Back up $key. Without it, devices flashed with this key can only be updated over USB."
 }
 Invoke-Step ro pubkey
-Invoke-Step none build
+Invoke-Step none 'build', '--git', $git
 Invoke-Step ro 'sign', '--git', $git

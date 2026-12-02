@@ -1,6 +1,10 @@
-idf_component_register(SRCS "main.c"
-                       PRIV_REQUIRES app_update esp_app_format esp_partition core)
+idf_component_register(SRCS "main.c" "wifi.c" "console.c" "http_api.c" "ota.c" "trial_task.c" "nvs_store.c"
+                       PRIV_REQUIRES app_update bootloader_support core esp_app_format esp_driver_uart esp_event
+                                     esp_http_server esp_hw_support esp_netif esp_partition esp_system esp_timer
+                                     esp_wifi lwip mbedtls nvs_flash)
 
-# Nothing calls the update code yet, so the linker would drop it along with the
-# signature check and public key. Remove once the firmware handles updates.
-target_link_libraries(${COMPONENT_LIB} INTERFACE "-u esp_ota_end")
+# The git commit, set by build.py; only a label shown in /status.
+if(NOT DEFINED SW_GIT)
+    set(SW_GIT "unknown")
+endif()
+set_source_files_properties("http_api.c" PROPERTIES COMPILE_DEFINITIONS "SW_GIT=\"${SW_GIT}\"")

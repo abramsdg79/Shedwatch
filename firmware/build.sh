@@ -61,5 +61,5 @@ if [ ! -e "$key" ]; then
   echo "Back up $key. Without it, devices flashed with this key can only be updated over USB."
 fi
 step ro pubkey
-step none build
+step none build --git "$git"
 step ro sign --git "$git"

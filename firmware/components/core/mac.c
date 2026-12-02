@@ -65,3 +65,16 @@ bool sw_response_mac(sw_hmac_fn hmac, const uint8_t key[32], const char *nonce, 
     put_u32(&c, (uint32_t)status); put(&c, "\n"); put(&c, body_sha);
     return finish(hmac, key, &c, out_hex);
 }
+
+bool sw_parse_length(const char *s, uint32_t *out) {
+    if (!s || !out) return false;
+    uint64_t v = 0;
+    size_t n = 0;
+    for (; s[n]; n++) {
+        if (n == 10 || s[n] < '0' || s[n] > '9') return false;
+        v = v * 10 + (uint64_t)(s[n] - '0');
+    }
+    if (n == 0 || v > UINT32_MAX) return false;
+    *out = (uint32_t)v;
+    return true;
+}

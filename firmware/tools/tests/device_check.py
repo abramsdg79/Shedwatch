@@ -1,0 +1,276 @@
+"""Checks a real device's HTTP API: device_check.py IP[:PORT]
+
+The token comes from the environment variable SW_TOKEN and is never printed.
+Needs a confirmed (not on trial) device, the built image in firmware/dist, and
+Python's `cryptography` package (installed with esptool).
+
+It doesn't change the running firmware, but the refused uploads erase the spare
+slot, so the crash fallback has nothing to fall back to until the next update.
+Takes about four minutes.
+"""
+
+import argparse
+import hashlib
+import hmac
+import http.client
+import json
+import os
+import re
+import socket
+import sys
+import time
+from pathlib import Path
+
+SLOT_SIZE = 0x180000
+SIGNATURE_LEN = 68
+IMAGE = Path(__file__).resolve().parents[2] / "dist" / "shedwatch-esp32.bin"
+FIRMWARE = "/api/v1/firmware"
+DRY_RUN = FIRMWARE + "?dry_run=1"
+
+
+class Device:
+    def __init__(self, address, key):
+        self.host, _, port = address.partition(":")
+        self.port = int(port or 80)
+        self.key = key
+
+    def mac(self, text, key=None):
+        return hmac.new(key or self.key, text.encode(), hashlib.sha256).hexdigest()
+
+    def connect(self, timeout=130):
+        return http.client.HTTPConnection(self.host, self.port, timeout=timeout)
+
+    def raw(self, method, path, body=b"", headers=None):
+        """(status, headers, body). Only the first response is read, even if the
+        device answers before the whole body is sent."""
+        c = self.connect()
+        try:
+            c.putrequest(method, path, skip_accept_encoding=True)
+            for k, v in (headers or {}).items():
+                c.putheader(k, v)
+            try:
+                c.endheaders()
+                for i in range(0, len(body), 4096):
+                    c.send(body[i:i + 4096])
+            except (ConnectionError, TimeoutError):
+                pass  # it may have answered and closed
+            r = c.getresponse()
+            return r.status, r.headers, r.read()
+        finally:
+            c.close()
+
+    def nonce(self):
+        status, headers, body = self.raw("GET", "/api/v1/nonce")
+        assert status == 200 and "X-SW-Auth" not in headers, (status, body)
+        nonce = json.loads(body)["nonce"]
+        assert re.fullmatch(r"[0-9a-f]{64}", nonce), nonce
+        return nonce
+
+    def headers(self, method, path, nonce, signed, length=None, key=None):
+        """For a body whose hash is that of `signed`."""
+        sha = hashlib.sha256(signed).hexdigest()
+        length = len(signed) if length is None else length
+        return {
+            "Content-Length": str(length),
+            "X-SW-Nonce": nonce,
+            "X-SW-Body-SHA256": sha,
+            "X-SW-Auth": self.mac(f"SW1\n{method}\n{path}\n{nonce}\n{length}\n{sha}", key),
+        }
+
+    def call(self, method, path, body=b"", signed=None, length=None):
+        """An authenticated request whose response must be signed. `signed` is the
+        body the signature covers, if not the one sent."""
+        nonce = self.nonce()
+        h = self.headers(method, path, nonce, body if signed is None else signed, length)
+        status, headers, reply = self.raw(method, path, body, h)
+        sha = hashlib.sha256(reply).hexdigest()
+        want = self.mac(f"SW1R\n{nonce}\n{status}\n{sha}")
+        assert hmac.compare_digest(headers.get("X-SW-Auth", ""), want), f"{status} {reply!r}: bad response MAC"
+        return status, json.loads(reply)
+
+    def status(self):
+        status, body = self.call("GET", "/api/v1/status")
+        assert status == 200, (status, body)
+        return body
+
+
+def refused(got, status, code):
+    assert got == (status, {"error": code}), f"expected {status} {code}, got {got}"
+
+
+def unsigned(got, status, code):
+    assert got[0] == status and "X-SW-Auth" not in got[1] and json.loads(got[2]) == {"error": code}, \
+        f"expected unsigned {status} {code}, got {got[0]} {got[2]!r}"
+
+
+def check_status(d):
+    s = d.status()
+    assert set(s) == {"device_id", "version", "build_id", "git", "slot", "state", "trial_remaining_s", "dry_run_ok",
+                      "update", "uptime_s", "reset_reason", "rssi", "heap_free"}, sorted(s)
+    assert s["state"] == "confirmed", "the device is on trial"
+    print("   ", s)
+
+
+def check_wrong_token(d):
+    n = d.nonce()
+    unsigned(d.raw("GET", "/api/v1/status", headers=d.headers("GET", "/api/v1/status", n, b"", key=os.urandom(32))),
+             401, "unauthorized")
+    unsigned(d.raw("GET", "/api/v1/status"), 401, "unauthorized")
+    unsigned(d.raw("POST", FIRMWARE, b"x" * 5000, {"Content-Length": "5000"}), 401, "unauthorized")
+
+
+def check_replay(d):
+    h = d.headers("GET", "/api/v1/status", d.nonce(), b"")
+    assert d.raw("GET", "/api/v1/status", headers=h)[0] == 200
+    unsigned(d.raw("GET", "/api/v1/status", headers=h), 401, "unauthorized")
+
+
+def check_request_is_bound(d):
+    """The MAC covers the method, path, query and length."""
+    body = b"x" * 100
+    h = d.headers("POST", DRY_RUN, d.nonce(), body)
+    unsigned(d.raw("POST", FIRMWARE, body, h), 401, "unauthorized")
+    unsigned(d.raw("POST", "/api/v1/reboot", body, h), 401, "unauthorized")
+    unsigned(d.raw("POST", DRY_RUN, body[:99], {**h, "Content-Length": "99"}), 401, "unauthorized")
+    # unused, so the original still works
+    assert d.raw("POST", DRY_RUN, body, h)[0] == 200
+
+
+def check_malformed(d):
+    h = d.headers("POST", DRY_RUN, d.nonce(), b"x")
+    for name in ("X-SW-Nonce", "X-SW-Body-SHA256", "X-SW-Auth"):
+        unsigned(d.raw("POST", DRY_RUN, b"x", {**h, name: h[name].upper() + "0"}), 400, "bad_request")
+        unsigned(d.raw("POST", DRY_RUN, b"x", {k: v for k, v in h.items() if k != name}), 400, "bad_request")
+    no_length = {k: v for k, v in h.items() if k != "Content-Length"}
+    unsigned(d.raw("POST", DRY_RUN, b"", no_length), 400, "bad_request")
+    unsigned(d.raw("POST", DRY_RUN, b"1\r\nx\r\n0\r\n\r\n", {**no_length, "Transfer-Encoding": "chunked"}),
+             400, "bad_request")
+    for path in (FIRMWARE + "?dry_run=0", FIRMWARE + "?", DRY_RUN + "&x=1", "/api/v1/status?x"):
+        refused(d.call("GET" if "status" in path else "POST", path), 400, "bad_request")
+    refused(d.call("POST", "/api/v1/reboot", b"x"), 400, "bad_request")
+    assert d.raw("GET", "/")[0] == 404
+    assert d.raw("GET", FIRMWARE)[0] == 405
+
+
+def check_altered(d):
+    body = os.urandom(20000)
+    refused(d.call("POST", DRY_RUN, body, signed=body[:-1] + bytes([body[-1] ^ 1])), 422, "bad_hash")
+    image = IMAGE.read_bytes()
+    altered = bytearray(image)
+    altered[len(image) // 2] ^= 1
+    refused(d.call("POST", FIRMWARE, bytes(altered), signed=image), 422, "bad_hash")
+
+
+def check_oversized(d):
+    body = bytes(SLOT_SIZE + 1)
+    refused(d.call("POST", FIRMWARE, body), 413, "too_large")
+    refused(d.call("POST", DRY_RUN, body), 413, "too_large")
+
+
+def check_bad_images(d):
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.asymmetric import ec, utils
+
+    image = IMAGE.read_bytes()
+    content = image[:-SIGNATURE_LEN]
+    r, s = utils.decode_dss_signature(
+        ec.generate_private_key(ec.SECP256R1()).sign(content, ec.ECDSA(hashes.SHA256())))
+    wrong_key = content + bytes(4) + r.to_bytes(32, "big") + s.to_bytes(32, "big")
+    tampered = bytearray(image)
+    tampered[len(image) // 2] ^= 1
+    refused(d.call("POST", FIRMWARE, wrong_key), 422, "bad_signature")
+    refused(d.call("POST", FIRMWARE, content), 422, "bad_image")  # unsigned
+    refused(d.call("POST", FIRMWARE, image[:-4096]), 422, "bad_image")
+    refused(d.call("POST", FIRMWARE, image[:len(image) // 2]), 422, "bad_image")
+    refused(d.call("POST", FIRMWARE, image + b"\0"), 422, "bad_image")
+    refused(d.call("POST", FIRMWARE, bytes(tampered)), 422, "bad_image")
+    refused(d.call("POST", FIRMWARE, b"not an image" * 1000), 422, "bad_image")
+    refused(d.call("POST", FIRMWARE, b""), 422, "bad_image")
+
+
+def check_stalled(d):
+    image = IMAGE.read_bytes()
+    h = d.headers("POST", FIRMWARE, d.nonce(), image)
+    c = d.connect()
+    c.putrequest("POST", FIRMWARE, skip_accept_encoding=True)
+    for k, v in h.items():
+        c.putheader(k, v)
+    c.endheaders()
+    c.send(image[:len(image) // 2])
+    began = time.monotonic()
+    d.status()  # waits for the stalled upload to be dropped
+    took = time.monotonic() - began
+    c.close()
+    assert took < 20, f"a stalled upload held the device for {took:.0f} s"
+
+
+def check_slow_headers(d):
+    """A header byte every 2 s must not hold the device."""
+    s = socket.create_connection((d.host, d.port), timeout=5)
+    s.sendall(b"GET /api/v1/nonce HTTP/1.1\r\n")
+    began = time.monotonic()
+    try:
+        for _ in range(20):
+            time.sleep(2)
+            s.sendall(b"X")
+            if s.recv(1) is not None:  # a 408, or the end
+                break
+    except socket.timeout:
+        pass
+    except ConnectionError:
+        pass
+    finally:
+        s.close()
+    d.status()
+    took = time.monotonic() - began
+    assert took < 25, f"slow headers held the device for {took:.0f} s"
+
+
+def check_dry_run(d):
+    assert d.call("POST", DRY_RUN, os.urandom(SLOT_SIZE)) == (200, {"dry_run": True})
+
+
+def check_nonces(d):
+    assert len({d.nonce() for _ in range(200)}) == 200
+    d.status()
+
+
+def check_soak(d):
+    """Every valid request is accepted (the device allows 64 a minute)."""
+    for _ in range(100):
+        d.status()
+        time.sleep(1.1)
+
+
+def main():
+    p = argparse.ArgumentParser(description="Checks a device's HTTP API. The token comes from SW_TOKEN.")
+    p.add_argument("ip", help="address, optionally with a port")
+    args = p.parse_args()
+    token = os.environ.get("SW_TOKEN", "")
+    if not re.fullmatch(r"sw1_[0-9a-f]{64}", token):
+        sys.exit("SW_TOKEN is not set to a device token.")
+    if not IMAGE.exists():
+        sys.exit(f"No image at {IMAGE}; build the firmware first.")
+    d = Device(args.ip, bytes.fromhex(token[4:]))
+
+    before = d.status()["build_id"]
+    failed = 0
+    for check in (check_status, check_wrong_token, check_replay, check_request_is_bound, check_malformed,
+                  check_altered, check_oversized, check_bad_images, check_stalled, check_dry_run,
+                  check_slow_headers, check_nonces, check_soak):
+        try:
+            check(d)
+            print("pass", check.__name__)
+        except (AssertionError, OSError, http.client.HTTPException, ValueError) as e:
+            failed += 1
+            print("FAIL", check.__name__, f"{type(e).__name__}: {e}")
+    after = d.status()
+    if after["build_id"] != before or after["uptime_s"] < 20:
+        failed += 1
+        print("FAIL the device restarted or changed firmware")
+    print(f"{failed} failed" if failed else "all passed")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

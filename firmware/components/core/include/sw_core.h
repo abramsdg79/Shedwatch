@@ -97,6 +97,63 @@ void sw_line_init(sw_line *);
  * are the text after "@SW ". */
 sw_line_event sw_line_feed(sw_line *, uint8_t byte, const char **payload, size_t *len);
 
+/* --- Boot decisions --- */
+
+typedef enum { SW_UPD_NONE, SW_UPD_PENDING, SW_UPD_CONFIRMED, SW_UPD_ROLLED_BACK, SW_UPD_FAILED } sw_upd;
+const char *sw_upd_name(sw_upd); /* unknown values are "none" */
+
+typedef struct {
+    bool pending_verify;   /* the running image is PENDING_VERIFY */
+    const char *build;     /* running build ID */
+    const char *go;        /* crash_go, or "" */
+    const char *upd_build; /* last attempted update, or "" */
+    bool upd_slot_matches; /* the last update was written to the running slot */
+    sw_upd upd;
+} sw_boot_in;
+typedef struct {
+    bool trial;          /* run the update trial */
+    bool mark_valid;     /* confirm the image now: the crash fallback chose it */
+    bool switched;       /* record that the crash fallback happened */
+    bool clear_go;       /* crash_go must be erased, whoever it was for */
+    bool clear_switched; /* a confirmation was interrupted: finish it */
+    sw_upd upd;          /* new last-update result */
+} sw_boot_out;
+sw_boot_out sw_boot_decide(const sw_boot_in *);
+
+/* The other slot may be switched to without a trial: it was running before
+ * (VALID), and isn't the image of an update that was never confirmed. */
+bool sw_crash_target_ok(bool other_valid, const char *other_build, const char *upd_build, sw_upd upd);
+
+/* --- Serial commands --- */
+
+typedef enum { SW_CMD_BAD, SW_CMD_STATUS, SW_CMD_SET_WIFI, SW_CMD_SET_TOKEN } sw_cmd_type;
+typedef struct {
+    const char *ssid, *password, *token; /* point into json; NUL-terminated */
+    size_t ssid_len, password_len, token_len;
+} sw_cmd;
+/* Strict: one flat JSON object of strings with exactly the command's fields, in
+ * any order. Decodes in place, so json is overwritten; it needs json[len] == 0. */
+sw_cmd_type sw_cmd_parse(char *json, size_t len, sw_cmd *);
+
+/* --- HTTP and Wi-Fi helpers --- */
+
+/* A Content-Length value: 1..10 digits only, at most UINT32_MAX. */
+bool sw_parse_length(const char *, uint32_t *);
+
+typedef enum {
+    SW_WIFI_UNCONFIGURED,
+    SW_WIFI_CONNECTING,
+    SW_WIFI_CONNECTED,
+    SW_WIFI_AUTH_FAILED,
+    SW_WIFI_NOT_FOUND,
+    SW_WIFI_NO_IP
+} sw_wifi_state;
+const char *sw_wifi_state_name(sw_wifi_state);
+/* State after a disconnect with this ESP-IDF reason; reasons that say nothing
+ * about the cause keep a failure already shown, else give CONNECTING. */
+sw_wifi_state sw_wifi_failure(sw_wifi_state now, int reason);
+uint32_t sw_wifi_backoff_s(uint32_t previous); /* 0 -> 1, 2, 4, 8, 16, 30, 30 ... */
+
 #ifdef __cplusplus
 }
 #endif

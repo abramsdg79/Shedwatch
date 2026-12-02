@@ -2,6 +2,7 @@
 #include "sha256.h"
 #include "hmac_vectors.h"
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static int fails, checks;
@@ -434,6 +435,149 @@ static void test_line(void) {
     CHECK(frames == 2 && overlongs == 1);
 }
 
+static sw_boot_out boot(bool pending, const char *go, const char *upd_build, bool slot, sw_upd upd) {
+    sw_boot_in in = {pending, "B", go, upd_build, slot, upd};
+    return sw_boot_decide(&in);
+}
+
+static void test_boot(void) {
+    sw_boot_out o;
+    /* plain boot */
+    o = boot(false, "", "", false, SW_UPD_NONE);
+    CHECK(!o.trial && !o.mark_valid && !o.switched && !o.clear_go && !o.clear_switched && o.upd == SW_UPD_NONE);
+    /* new update: trial, still pending */
+    o = boot(true, "", "B", true, SW_UPD_PENDING);
+    CHECK(o.trial && !o.mark_valid && !o.clear_switched && o.upd == SW_UPD_PENDING);
+    /* rolled back to the old build; also a power cut before the boot partition was set */
+    o = boot(false, "", "N", false, SW_UPD_PENDING);
+    CHECK(!o.trial && o.upd == SW_UPD_ROLLED_BACK && !o.clear_switched);
+    /* the same build was uploaded again, and its trial failed */
+    o = boot(false, "", "B", false, SW_UPD_PENDING);
+    CHECK(!o.trial && o.upd == SW_UPD_ROLLED_BACK);
+    o = boot(false, "", "N", true, SW_UPD_PENDING);
+    CHECK(o.upd == SW_UPD_ROLLED_BACK);
+    /* power cut after the image was marked valid but before the result was saved */
+    o = boot(false, "", "B", true, SW_UPD_PENDING);
+    CHECK(!o.trial && o.upd == SW_UPD_CONFIRMED && o.clear_switched);
+    /* other results are left alone */
+    o = boot(false, "", "N", false, SW_UPD_FAILED);
+    CHECK(o.upd == SW_UPD_FAILED);
+    o = boot(false, "", "N", false, SW_UPD_ROLLED_BACK);
+    CHECK(o.upd == SW_UPD_ROLLED_BACK);
+    o = boot(false, "", "B", true, SW_UPD_CONFIRMED);
+    CHECK(o.upd == SW_UPD_CONFIRMED && !o.clear_switched);
+    /* crash fallback landed here: no trial, valid at once */
+    o = boot(true, "B", "A", false, SW_UPD_CONFIRMED);
+    CHECK(!o.trial && o.mark_valid && o.switched && o.clear_go && !o.clear_switched && o.upd == SW_UPD_ROLLED_BACK);
+    /* the same, resumed after a power cut */
+    o = boot(false, "B", "A", false, SW_UPD_CONFIRMED);
+    CHECK(!o.trial && !o.mark_valid && o.switched && o.clear_go && o.upd == SW_UPD_ROLLED_BACK);
+    /* fell back from a USB flash to the last confirmed update: that update wasn't rolled back */
+    o = boot(true, "B", "B", true, SW_UPD_CONFIRMED);
+    CHECK(o.mark_valid && o.switched && o.upd == SW_UPD_CONFIRMED);
+    /* crash_go for another build never skips a trial, and is always cleared */
+    o = boot(true, "A", "B", true, SW_UPD_PENDING);
+    CHECK(o.trial && !o.mark_valid && !o.switched && o.clear_go && o.upd == SW_UPD_PENDING);
+    o = boot(false, "A", "", false, SW_UPD_NONE);
+    CHECK(!o.trial && !o.mark_valid && !o.switched && o.clear_go);
+    o = boot(true, "", "", false, SW_UPD_NONE);
+    CHECK(o.trial);
+
+    CHECK(sw_crash_target_ok(true, "B", "A", SW_UPD_CONFIRMED));
+    CHECK(sw_crash_target_ok(true, "B", "", SW_UPD_NONE));
+    CHECK(sw_crash_target_ok(true, "B", "B", SW_UPD_CONFIRMED));
+    CHECK(!sw_crash_target_ok(true, "B", "B", SW_UPD_ROLLED_BACK));
+    CHECK(!sw_crash_target_ok(true, "B", "B", SW_UPD_PENDING));
+    CHECK(!sw_crash_target_ok(true, "B", "B", SW_UPD_FAILED));
+    CHECK(!sw_crash_target_ok(false, "B", "A", SW_UPD_CONFIRMED));
+    CHECK(!sw_crash_target_ok(true, "", "A", SW_UPD_CONFIRMED));
+    CHECK(!sw_crash_target_ok(true, NULL, "A", SW_UPD_CONFIRMED));
+
+    CHECK(!strcmp(sw_upd_name(SW_UPD_NONE), "none") && !strcmp(sw_upd_name(SW_UPD_PENDING), "pending"));
+    CHECK(!strcmp(sw_upd_name(SW_UPD_CONFIRMED), "confirmed") && !strcmp(sw_upd_name(SW_UPD_FAILED), "failed"));
+    CHECK(!strcmp(sw_upd_name(SW_UPD_ROLLED_BACK), "rolled_back") && !strcmp(sw_upd_name((sw_upd)99), "none"));
+}
+
+static char cmd_buf[600];
+static sw_cmd cmd;
+static sw_cmd_type parse(const char *s) {
+    memset(cmd_buf, 'Z', sizeof cmd_buf);
+    strcpy(cmd_buf, s);
+    return sw_cmd_parse(cmd_buf, strlen(s), &cmd);
+}
+
+static void test_command(void) {
+    CHECK(parse("{\"cmd\":\"status\"}") == SW_CMD_STATUS);
+    CHECK(parse(" { \"cmd\" :\t\"status\" } ") == SW_CMD_STATUS);
+    CHECK(parse("{\"cmd\":\"set_wifi\",\"ssid\":\"a b\",\"password\":\"p\\\"q\\\\r\\/\"}") == SW_CMD_SET_WIFI);
+    CHECK(!strcmp(cmd.ssid, "a b") && cmd.ssid_len == 3 && !strcmp(cmd.password, "p\"q\\r/") && cmd.password_len == 6);
+    CHECK(parse("{\"password\":\"\",\"ssid\":\"x\",\"cmd\":\"set_wifi\"}") == SW_CMD_SET_WIFI);
+    CHECK(cmd.password_len == 0 && !strcmp(cmd.ssid, "x"));
+    CHECK(parse("{\"cmd\":\"set_token\",\"token\":\"sw1_x\"}") == SW_CMD_SET_TOKEN);
+    CHECK(!strcmp(cmd.token, "sw1_x") && cmd.token_len == 5 && cmd.ssid == NULL);
+    /* Python's json.dumps escapes non-ASCII; raw UTF-8 passes through */
+    CHECK(parse("{\"cmd\":\"set_token\",\"token\":\"\\u00e9\\u20AC\\ud83d\\ude00\\u0041\\b\\f\\n\\r\\t\"}") == SW_CMD_SET_TOKEN);
+    CHECK(!strcmp(cmd.token, "\xc3\xa9\xe2\x82\xac\xf0\x9f\x98\x80" "A\b\f\n\r\t"));
+    CHECK(parse("{\"cmd\":\"set_token\",\"token\":\"\xc3\xa9\"}") == SW_CMD_SET_TOKEN && cmd.token_len == 2);
+    /* an escaped NUL is visible in the length */
+    CHECK(parse("{\"cmd\":\"set_token\",\"token\":\"a\\u0000b\"}") == SW_CMD_SET_TOKEN && cmd.token_len == 3);
+    CHECK(parse("{\"c\\u006dd\":\"status\"}") == SW_CMD_STATUS);
+    static const char *const bad[] = {
+        "", "{", "{}", "[]", "null", "\"x\"", "x", "{\"cmd\"}", "{\"cmd\":}", "{\"cmd\":\"status\"", "{\"cmd\":\"status\",}",
+        "{,\"cmd\":\"status\"}", "{\"cmd\":\"status\"}x", "{\"cmd\":\"status\"}{}", "{\"cmd\":\"Status\"}", "{\"cmd\":\"\"}",
+        "{\"cmd\":1}", "{\"cmd\":null}", "{\"cmd\":[\"status\"]}", "{\"cmd\":\"status\",\"cmd\":\"status\"}",
+        "{\"cmd\":\"status\",\"x\":\"y\"}", "{\"cmd\":\"status\",\"token\":\"y\"}", "{\"cmd\":\"set_token\"}",
+        "{\"cmd\":\"set_wifi\",\"ssid\":\"a\"}", "{\"cmd\":\"set_wifi\",\"password\":\"a\"}",
+        "{\"cmd\":\"set_wifi\",\"ssid\":\"a\",\"password\":\"\",\"token\":\"\"}", "{\"token\":\"x\"}",
+        "{\"cmd\":\"set_token\",\"token\":\"a\\u12\"}", "{\"cmd\":\"set_token\",\"token\":\"a\\uZZZZ\"}",
+        "{\"cmd\":\"set_token\",\"token\":\"\\ud83d\"}", "{\"cmd\":\"set_token\",\"token\":\"\\ud83dx\"}",
+        "{\"cmd\":\"set_token\",\"token\":\"\\ude00\"}", "{\"cmd\":\"set_token\",\"token\":\"\\ud83d\\u0041\"}",
+        "{\"cmd\":\"set_token\",\"token\":\"\\x\"}", "{\"cmd\":\"set_token\",\"token\":\"\t\"}", "{\"cmd\":\"set_token\",\"token\":\"a",
+        "{\"cmd\":\"set_token\",\"token\":\"a\\", "{\"cmd\":\"set_token\",\"token\":\"a\\u", "{\"cmd\":\"status\\u0000\"}",
+        "{\"cmd\\u0000\":\"status\"}", "{\"cmd\":\"status\" \"x\":\"y\"}", "{'cmd':'status'}", "{cmd:\"status\"}",
+    };
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) CHECK(parse(bad[i]) == SW_CMD_BAD);
+    /* every prefix of a valid command is refused; exact-size copies let ASan see overreads */
+    const char *full = "{\"cmd\":\"set_wifi\",\"ssid\":\"a\\u00e9\",\"password\":\"\\ud83d\\ude00abcd\"}";
+    for (size_t n = 0; n < strlen(full); n++) {
+        char *p = malloc(n + 1);
+        memcpy(p, full, n); p[n] = 0;
+        CHECK(sw_cmd_parse(p, n, &cmd) == SW_CMD_BAD);
+        free(p);
+    }
+    /* deep nesting is refused without recursion */
+    memset(cmd_buf, '[', 507); cmd_buf[507] = 0;
+    CHECK(sw_cmd_parse(cmd_buf, 507, &cmd) == SW_CMD_BAD);
+    CHECK(sw_cmd_parse(NULL, 0, &cmd) == SW_CMD_BAD);
+}
+
+static void test_http_wifi_helpers(void) {
+    uint32_t v = 7;
+    CHECK(sw_parse_length("0", &v) && v == 0);
+    CHECK(sw_parse_length("1572864", &v) && v == 1572864);
+    CHECK(sw_parse_length("4294967295", &v) && v == 4294967295u);
+    static const char *const bad[] = {"", "4294967296", "9999999999", "00000000001", "-1", "+1", " 1", "1 ", "0x10", "1,1", "1a"};
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) CHECK(!sw_parse_length(bad[i], &v));
+    CHECK(!sw_parse_length(NULL, &v) && v == 4294967295u);
+
+    CHECK(sw_wifi_failure(SW_WIFI_CONNECTING, 15) == SW_WIFI_AUTH_FAILED);
+    CHECK(sw_wifi_failure(SW_WIFI_CONNECTED, 204) == SW_WIFI_AUTH_FAILED);
+    CHECK(sw_wifi_failure(SW_WIFI_NOT_FOUND, 202) == SW_WIFI_AUTH_FAILED);
+    CHECK(sw_wifi_failure(SW_WIFI_CONNECTING, 2) == SW_WIFI_AUTH_FAILED);
+    CHECK(sw_wifi_failure(SW_WIFI_CONNECTING, 211) == SW_WIFI_AUTH_FAILED);
+    CHECK(sw_wifi_failure(SW_WIFI_AUTH_FAILED, 201) == SW_WIFI_NOT_FOUND);
+    CHECK(sw_wifi_failure(SW_WIFI_CONNECTED, 200) == SW_WIFI_CONNECTING);
+    CHECK(sw_wifi_failure(SW_WIFI_NO_IP, 8) == SW_WIFI_NO_IP);
+    CHECK(sw_wifi_failure(SW_WIFI_AUTH_FAILED, 205) == SW_WIFI_AUTH_FAILED);
+    CHECK(sw_wifi_failure(SW_WIFI_CONNECTING, 205) == SW_WIFI_CONNECTING);
+    static const uint32_t want[] = {1, 2, 4, 8, 16, 30, 30, 30};
+    uint32_t b = 0;
+    for (size_t i = 0; i < 8; i++) CHECK((b = sw_wifi_backoff_s(b)) == want[i]);
+    CHECK(!strcmp(sw_wifi_state_name(SW_WIFI_UNCONFIGURED), "unconfigured") && !strcmp(sw_wifi_state_name(SW_WIFI_CONNECTING), "connecting"));
+    CHECK(!strcmp(sw_wifi_state_name(SW_WIFI_CONNECTED), "connected") && !strcmp(sw_wifi_state_name(SW_WIFI_AUTH_FAILED), "auth_failed"));
+    CHECK(!strcmp(sw_wifi_state_name(SW_WIFI_NOT_FOUND), "not_found") && !strcmp(sw_wifi_state_name(SW_WIFI_NO_IP), "no_ip"));
+}
+
 int main(void) {
     test_vectors();
     test_mac_inputs();
@@ -445,6 +589,9 @@ int main(void) {
     test_crash();
     test_wifi();
     test_line();
+    test_boot();
+    test_command();
+    test_http_wifi_helpers();
     printf("%d checks, %d failed\n", checks, fails);
     return fails ? 1 : 0;
 }

@@ -19,6 +19,12 @@ CONFIG_SECURE_BOOT_VERIFICATION_KEY="build-key/public.bin"
 
 CONFIG_ESP_TASK_WDT_PANIC=y
 
+# A crash must restart the board, or a bad update would never roll back. Verbose
+# logs could contain the Wi-Fi password. (Core dumps aren't built in.)
+CONFIG_ESP_SYSTEM_PANIC_PRINT_REBOOT=y
+CONFIG_LOG_DEFAULT_LEVEL_INFO=y
+CONFIG_LOG_MAXIMUM_EQUALS_DEFAULT=y
+
 # UART0 at 115200
 CONFIG_ESP_CONSOLE_UART_DEFAULT=y
 CONFIG_ESP_CONSOLE_UART_BAUDRATE=115200

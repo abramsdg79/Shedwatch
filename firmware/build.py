@@ -78,6 +78,7 @@ def build(args):
     run(
         Path(os.environ["IDF_PATH"]) / "tools/idf.py",
         "-B", args.build_dir,
+        "-D", f"SW_GIT={args.git}",
         "-D", f"SDKCONFIG={sdkconfig.as_posix()}",
         "-D", f"SDKCONFIG_DEFAULTS={defaults.as_posix()};{extra.as_posix()}",
         "build",
@@ -145,6 +146,8 @@ def main():
     args = parser.parse_args()
 
     choices = re.findall(r"config SW_TEST_IMAGE_(\w+)", (ROOT / "main/Kconfig.projbuild").read_text())
+    if not re.fullmatch(r"[0-9a-z-]+", args.git):  # compiled in
+        sys.exit(f"Unexpected --git value {args.git!r}.")
     if args.test_image not in choices:
         sys.exit(f"Unknown test image {args.test_image}; choose from {', '.join(choices)}.")
     # Test images never share a directory with normal firmware.
