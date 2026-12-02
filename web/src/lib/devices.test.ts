@@ -6,8 +6,10 @@ import {
   deviceBody,
   deviceLine,
   firmwareLabel,
+  isRunning,
   isUnsettled,
   isWrongDevice,
+  pickedFirmware,
   MAX_FIRMWARE_BYTES,
   refreshMs,
   shortBuild,
@@ -133,6 +135,28 @@ describe('refreshMs', () => {
   it('is 5 s while any is unsettled', () => expect(refreshMs([device(), pending('uploading')])).toBe(5000))
 })
 
+describe('refreshMs while an update was just started', () => {
+  it('is 5 s though no list shows it', () => expect(refreshMs([device()], true)).toBe(5000))
+})
+
+describe('pickedFirmware', () => {
+  const fws = [BUILD, 'c'.repeat(64)].map((build_id) => ({ build_id, version: '0.1.1', size: 1, uploaded_ms: 1 }))
+  it('finds the picked build', () => expect(pickedFirmware(device(), fws, fws[1].build_id)).toBe(fws[1]))
+  it('is nothing unpicked or deleted', () => {
+    expect(pickedFirmware(device(), fws, undefined)).toBeUndefined()
+    expect(pickedFirmware(device(), fws, '')).toBeUndefined()
+    expect(pickedFirmware(device(), [], BUILD)).toBeUndefined()
+  })
+  it('is not what the device now runs', () => {
+    const d = device({ status: status({ build_id: BUILD }) })
+    expect(isRunning(d, fws[0])).toBe(true)
+    expect(isRunning(d, fws[1])).toBe(false)
+    expect(isRunning(device({ status: null }), fws[0])).toBe(false)
+    expect(pickedFirmware(d, fws, BUILD)).toBeUndefined()
+    expect(pickedFirmware(d, fws, fws[1].build_id)).toBe(fws[1])
+  })
+})
+
 describe('firmware texts', () => {
   const fw: FirmwareFile = { build_id: BUILD, version: '0.1.1', size: 1000, uploaded_ms: now }
   it('shortens the build to 7', () => expect(shortBuild(BUILD)).toBe('3f9a2c1'))
@@ -208,6 +232,27 @@ describe('devicesApi', () => {
     f = stubFetch(200, { firmware: [] })
     expect(await devicesApi.firmware()).toEqual([])
     expect(sent(f)).toMatchObject({ url: '/api/firmware', init: { method: 'GET' } })
+  })
+  it('gives up its two reads after 15 s, and nothing else', async () => {
+    const signal = new AbortController().signal
+    const timeout = vi.spyOn(AbortSignal, 'timeout').mockReturnValue(signal)
+    try {
+      let f = stubFetch(200, { devices: [] })
+      await devicesApi.list()
+      expect(sent(f).init.signal).toBe(signal)
+      f = stubFetch(200, { firmware: [] })
+      await devicesApi.firmware()
+      expect(sent(f).init.signal).toBe(signal)
+      expect(timeout.mock.calls).toEqual([[15_000], [15_000]])
+      for (const run of [() => devicesApi.add(body), () => devicesApi.update(7, BUILD), () => devicesApi.upload(new Blob()), () => settingsApi.status()]) {
+        f = stubFetch(200, {})
+        await run()
+        expect(sent(f).init.signal).toBeUndefined()
+      }
+      expect(timeout).toHaveBeenCalledTimes(2)
+    } finally {
+      timeout.mockRestore()
+    }
   })
   it('refuses a list reply without a list', async () => {
     stubFetch(200, {})

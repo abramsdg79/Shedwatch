@@ -47,6 +47,11 @@ export interface DeviceBody {
   save_offline?: boolean
 }
 
+/** A refresh that takes longer is given up, so that the next one can start. */
+const READ_TIMEOUT_MS = 15_000
+
+const get = <T>(url: string) => call<T | null>('GET', url, undefined, AbortSignal.timeout(READ_TIMEOUT_MS))
+
 function array<T>(v: unknown): T[] {
   if (!Array.isArray(v)) throw new Error('unexpected reply from the server')
   return v as T[]
@@ -54,12 +59,12 @@ function array<T>(v: unknown): T[] {
 
 /** Calls for the Devices section; all are Admin only. */
 export const devicesApi = {
-  list: async () => array<DeviceView>((await call<{ devices?: unknown } | null>('GET', '/api/devices'))?.devices),
+  list: async () => array<DeviceView>((await get<{ devices?: unknown }>('/api/devices'))?.devices),
   add: (body: DeviceBody) => call<{ id: number }>('POST', '/api/devices', body),
   edit: (id: number, body: DeviceBody) => call<{ ok: true }>('PUT', `/api/devices/${id}`, body),
   remove: (id: number) => call<{ ok: true }>('DELETE', `/api/devices/${id}`),
   update: (id: number, buildId: string) => call<{ ok: true }>('POST', `/api/devices/${id}/update`, { build_id: buildId }),
-  firmware: async () => array<FirmwareFile>((await call<{ firmware?: unknown } | null>('GET', '/api/firmware'))?.firmware),
+  firmware: async () => array<FirmwareFile>((await get<{ firmware?: unknown }>('/api/firmware'))?.firmware),
   upload: (file: Blob) => call<FirmwareFile>('POST', '/api/firmware', file),
   removeFirmware: (buildId: string) => call<{ ok: true }>('DELETE', `/api/firmware/${buildId}`),
 }

@@ -15,7 +15,7 @@ export class ApiError extends Error {
 /** Calls for the Settings tab. Writes carry JSON (or a file as it is) and
  *  X-Shedwatch, which the server requires (it blocks cross-site requests that
  *  way). */
-export async function call<T>(method: string, url: string, body?: unknown): Promise<T> {
+export async function call<T>(method: string, url: string, body?: unknown, signal?: AbortSignal): Promise<T> {
   const write = method !== 'GET'
   const file = body instanceof Blob
   const res = await fetch(url, {
@@ -25,6 +25,7 @@ export async function call<T>(method: string, url: string, body?: unknown): Prom
       ? { 'Content-Type': file ? 'application/octet-stream' : 'application/json', 'X-Shedwatch': '1' }
       : undefined,
     body: write ? (file ? body : JSON.stringify(body ?? {})) : undefined,
+    signal,
   })
   const data = await res.json().catch(() => null)
   if (!res.ok) throw new ApiError((data as { error?: string } | null)?.error ?? `HTTP ${res.status}`, res.status, data)

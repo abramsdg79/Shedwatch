@@ -1,12 +1,16 @@
 <script lang="ts">
   import { onMount, tick } from 'svelte'
+  import { coalesce } from '../../lib/coalesce'
   import {
     canSaveOffline,
     canUpdate,
     deviceBody,
     deviceLine,
     firmwareLabel,
+    isRunning,
     isUnsettled,
+    isWrongDevice,
+    pickedFirmware,
     refreshMs,
     startRefresh,
     tooLargeText,
@@ -29,12 +33,15 @@
   interface Message {
     error?: string
     note?: string
+    /** The note says that this device's update started. */
+    started?: number
   }
 
   let devices = $state<DeviceView[] | null>(null)
   let firmware = $state<FirmwareFile[] | null>(null)
   let now = $state(Date.now())
   let loadError = $state<string | null>(null)
+  let firmwareError = $state<string | null>(null)
   let form = $state<Form | null>(null)
   /** The open form's fields. The token is cleared when the form closes. */
   let fields = $state({ name: '', address: '', token: '' })
@@ -42,42 +49,63 @@
   let uploading = $state(false)
   /** Rows with a request running: device IDs and firmware builds. */
   let busy = $state<Record<string, boolean>>({})
+  /** Devices whose update was started and that no list has shown since. */
+  let waiting = $state<Record<number, boolean>>({})
   /** The build picked for each device. */
   let picked = $state<Record<number, string>>({})
   let deviceMsg = $state<Message>({})
   let firmwareMsg = $state<Message>({})
   let nameInput = $state<HTMLInputElement>()
   let fileInput = $state<HTMLInputElement>()
+  let section = $state<HTMLElement>()
+  let addButton = $state<HTMLButtonElement>()
+  let uploadButton = $state<HTMLButtonElement>()
 
   /** Cleared when the section goes: late replies then do nothing. */
   let alive = true
-  // The server reads every stored file to list them, so this isn't polled.
-  let firmwareStale = true
-
   function text(e: unknown): string {
     if (e instanceof ApiError && (e.status === 401 || e.status === 403)) unauthorized()
+    if (e instanceof DOMException && e.name === 'TimeoutError') return 'the server did not answer in time'
     return e instanceof Error ? e.message : String(e)
   }
 
   async function load() {
-    const withFirmware = firmwareStale
-    firmwareStale = false
-    const [d, f] = await Promise.allSettled([devicesApi.list(), withFirmware ? devicesApi.firmware() : null])
-    if (!alive) return
-    now = Date.now()
-    if (d.status === 'fulfilled') devices = d.value
-    if (f.status === 'fulfilled') firmware = f.value ?? firmware
-    else firmwareStale = true
-    const failed = [d, f].find((r) => r.status === 'rejected')
-    loadError = failed ? text(failed.reason) : null
+    // A list asked for before an update started doesn't show it.
+    const asked = Object.keys(waiting).map(Number)
+    if (firmwareError !== null) void loadFirmware()
+    try {
+      const list = await devicesApi.list()
+      if (!alive) return
+      now = Date.now()
+      devices = list
+      loadError = null
+      for (const id of asked) delete waiting[id]
+      const id = deviceMsg.started
+      if (id !== undefined && !waiting[id] && !list.some((d) => d.id === id && isUnsettled(d))) deviceMsg = {}
+    } catch (e) {
+      if (alive) loadError = text(e)
+    }
   }
+  // Not polled: the server reads every stored file to list them.
+  const loadFirmware = coalesce(async () => {
+    if (!alive) return
+    try {
+      const list = await devicesApi.firmware()
+      if (!alive) return
+      firmware = list
+      firmwareError = null
+    } catch (e) {
+      if (alive) firmwareError = text(e)
+    }
+  })
   let refresher: ReturnType<typeof startRefresh> | null = null
   function reload(withFirmware = false) {
-    if (withFirmware) firmwareStale = true
+    if (withFirmware) void loadFirmware()
     void refresher?.now()
   }
   onMount(() => {
-    refresher = startRefresh(load, () => refreshMs(devices ?? []))
+    void loadFirmware()
+    refresher = startRefresh(load, () => refreshMs(devices ?? [], Object.keys(waiting).length > 0))
     return () => {
       alive = false
       closeForm()
@@ -85,7 +113,11 @@
     }
   })
 
+  /** The button that opened the form. */
+  let opener: HTMLElement | null = null
+
   async function openForm(d: DeviceView | null) {
+    opener = document.activeElement as HTMLElement | null
     form = {
       id: d?.id ?? null,
       title: d ? `Edit ${d.name}` : 'Add device',
@@ -100,7 +132,19 @@
   function closeForm() {
     form = null
     fields = { name: '', address: '', token: '' }
+    const back = opener
+    opener = null
+    if (back) void tick().then(() => {
+      if (!alive) return
+      const target = back.isConnected && !back.matches(':disabled') ? back : addButton
+      target?.focus()
+    })
   }
+
+  /** The device being edited has an update in progress, so the server would refuse. */
+  const blocked = $derived(
+    form !== null && form.id !== null && (!!waiting[form.id] || !!devices?.some((d) => d.id === form?.id && isUnsettled(d))),
+  )
 
   /** What was tested is no longer what would be saved. */
   function changed() {
@@ -110,7 +154,7 @@
   }
 
   async function saveForm(saveOffline: boolean) {
-    if (!form || saving) return
+    if (!form || saving || blocked) return
     const id = form.id
     const body = deviceBody(fields, id !== null, saveOffline)
     saving = true
@@ -156,21 +200,24 @@
   const showDevice = (m: Message) => (deviceMsg = m)
   const showFirmware = (m: Message) => (firmwareMsg = m)
 
-  const choice = (d: DeviceView) => firmware?.find((f) => f.build_id === picked[d.id])
-  const isRunning = (d: DeviceView, f: FirmwareFile) => d.status?.build_id === f.build_id
+  const choice = (d: DeviceView) => pickedFirmware(d, firmware ?? [], picked[d.id])
 
   async function update(d: DeviceView) {
     const f = choice(d)
     if (!f || !confirm(updateConfirmText(d, f))) return
-    if (await run(`d${d.id}`, () => devicesApi.update(d.id, f.build_id), showDevice, `Update of ${d.name} started.`, d.name)) {
+    const start = async () => {
+      await devicesApi.update(d.id, f.build_id)
+      waiting[d.id] = true
       delete picked[d.id]
     }
+    await run(`d${d.id}`, start, (m) => (deviceMsg = m.note ? { ...m, started: d.id } : m), `Update of ${d.name} started.`, d.name)
   }
 
   async function remove(d: DeviceView) {
     if (!confirm(`Remove ${d.name}? Shedwatch forgets it and its token. The device itself is not changed.`)) return
     if (await run(`d${d.id}`, () => devicesApi.remove(d.id), showDevice, `${d.name} removed.`, d.name)) {
       delete picked[d.id]
+      delete waiting[d.id]
       if (form?.id === d.id && !saving) closeForm()
     }
   }
@@ -204,6 +251,22 @@
       reload(true)
     }
   }
+
+  // A focused control that is disabled or removed would drop the focus; its
+  // row, form or the nearest button takes it instead.
+  $effect.pre(() => {
+    void [devices, firmware, form?.offer, saving, uploading, blocked, $state.snapshot(busy), $state.snapshot(waiting), $state.snapshot(picked)]
+    const el = document.activeElement
+    if (!(el instanceof HTMLElement) || !section?.contains(el)) return
+    const group = el.closest<HTMLElement>('li, form, .fw')
+    const fallback = el.closest('.fwlist') ? uploadButton : addButton
+    void tick().then(() => {
+      const at = document.activeElement
+      if (!alive || (el.isConnected && !el.matches(':disabled')) || (at !== el && at !== document.body)) return
+      if (group?.isConnected) group.focus()
+      else fallback?.focus()
+    })
+  })
 </script>
 
 {#snippet messages(m: Message)}
@@ -211,10 +274,10 @@
   {#if m.note}<p class="ok" role="status">{m.note}</p>{/if}
 {/snippet}
 
-<section class="panel" aria-label="Devices">
+<section class="panel devices" bind:this={section} aria-label="Devices">
   <div class="head">
     <h2>Devices</h2>
-    <button type="button" disabled={saving} onclick={() => openForm(null)}>Add device</button>
+    <button bind:this={addButton} type="button" disabled={saving} onclick={() => openForm(null)}>Add device</button>
   </div>
   <p class="hint">ESP32 boards on your network. Changes here apply without a restart.</p>
   {#if loadError}<p class="error" role="alert">Could not refresh the devices: {loadError}</p>{/if}
@@ -223,12 +286,12 @@
     <ul>
       {#each devices as d (d.id)}
         {@const progress = updateText(d)}
-        {@const locked = isUnsettled(d) || !!busy[`d${d.id}`]}
-        <li>
+        {@const locked = isUnsettled(d) || !!waiting[d.id] || !!busy[`d${d.id}`]}
+        <li tabindex="-1">
           <div class="what">
             <p><b>{d.name}</b> <span class="mono">{d.address}</span></p>
             <p class="line">{deviceLine(d, now)}</p>
-            {#if d.error && !d.online}<p class="line">{d.error}</p>{/if}
+            {#if d.error && !d.online && !isWrongDevice(d)}<p class="line">{d.error}</p>{/if}
             {#if progress}<p class="line" role="status">{progress}</p>{/if}
           </div>
           <div class="row">
@@ -259,6 +322,7 @@
 
   {#if form}
     <form
+      tabindex="-1"
       onsubmit={(e) => {
         e.preventDefault()
         void saveForm(false)
@@ -292,24 +356,26 @@
         >
       </div>
       {@render messages({ error: form.error ?? undefined })}
+      {#if blocked}<p class="hint" role="status">An update is in progress on this device; save when it has finished.</p>{/if}
       <div class="actions">
         <button type="button" disabled={saving} onclick={closeForm}>Cancel</button>
-        {#if form.offer}<button type="button" disabled={saving} onclick={() => saveForm(true)}>Save anyway</button>{/if}
-        <button type="submit" class="primary" disabled={saving}>{saving ? 'Checking the device…' : 'Save device'}</button>
+        {#if form.offer}<button type="button" disabled={saving || blocked} onclick={() => saveForm(true)}>Save anyway</button>{/if}
+        <button type="submit" class="primary" disabled={saving || blocked}>{saving ? 'Checking the device…' : 'Save device'}</button>
       </div>
     </form>
   {/if}
 
-  <div class="head fw">
+  <div class="head fw" tabindex="-1" role="group" aria-label="Firmware">
     <h3>Firmware</h3>
     <input bind:this={fileInput} type="file" accept=".bin" hidden aria-label="Firmware file" onchange={(e) => upload(e.currentTarget)} />
-    <button type="button" disabled={uploading} onclick={() => fileInput?.click()}>{uploading ? 'Uploading…' : 'Upload .bin'}</button>
+    <button bind:this={uploadButton} type="button" disabled={uploading} onclick={() => fileInput?.click()}>{uploading ? 'Uploading…' : 'Upload .bin'}</button>
   </div>
   <p class="hint">The newest 5 are kept. A device only installs firmware signed with its own key.</p>
+  {#if firmwareError}<p class="error" role="alert">Could not load the firmware list: {firmwareError}</p>{/if}
   {#if firmware}
-    <ul>
+    <ul class="fwlist">
       {#each firmware as f (f.build_id)}
-        <li>
+        <li tabindex="-1">
           <p class="what">{firmwareLabel(f)} <span class="sub">{uploadedText(f.uploaded_ms, now)}</span></p>
           <button
             type="button"
@@ -335,11 +401,11 @@
     gap: 8px;
     margin-bottom: 8px;
   }
-  .head h2,
-  .head h3 {
+  .devices .head h2,
+  .devices .head h3 {
     margin: 0;
   }
-  .fw {
+  .devices .fw {
     margin-top: 20px;
   }
   ul {
@@ -369,9 +435,6 @@
     margin: 0;
     overflow-wrap: anywhere;
   }
-  .hint {
-    margin-bottom: 10px;
-  }
   .mono {
     font-size: 0.75rem;
     color: var(--muted);
@@ -379,11 +442,14 @@
   .line {
     color: var(--muted);
   }
-  .error,
-  .ok {
+  section.devices .error,
+  section.devices .ok {
     margin: 10px 0;
   }
-  .title {
+  .devices form .hint {
+    margin-top: 10px;
+  }
+  .devices form .title {
     overflow-wrap: anywhere;
     text-transform: none;
     letter-spacing: 0;
@@ -394,6 +460,15 @@
     gap: 8px;
     min-width: 0;
   }
+  li:focus,
+  form:focus,
+  .fw:focus {
+    outline: 2px solid var(--line-strong);
+    outline-offset: 2px;
+  }
+  form:focus {
+    outline-offset: 6px;
+  }
   select {
     font: inherit;
     font-size: 0.8125rem;
@@ -403,7 +478,7 @@
     border-radius: 8px;
     padding: 7px 9px;
     min-width: 0;
-    max-width: 100%;
+    max-width: 220px;
   }
   select:disabled {
     opacity: 0.5;

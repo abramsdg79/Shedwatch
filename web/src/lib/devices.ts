@@ -56,14 +56,23 @@ export function canUpdate(d: DeviceView): boolean {
   return d.online && !isUnsettled(d) && !isWrongDevice(d)
 }
 
-/** How long until the next refresh. */
-export function refreshMs(ds: DeviceView[]): number {
-  return ds.some(isUnsettled) ? 5000 : 30000
+/** How long until the next refresh. `waiting`: an update was started and no list
+ *  has shown it yet. */
+export function refreshMs(ds: DeviceView[], waiting = false): number {
+  return waiting || ds.some(isUnsettled) ? 5000 : 30000
 }
 
 export const shortBuild = (buildId: string): string => buildId.slice(0, 7)
 
 export const firmwareLabel = (f: FirmwareFile): string => `${version(f.version)} · build ${shortBuild(f.build_id)}`
+
+export const isRunning = (d: DeviceView, f: FirmwareFile): boolean => d.status?.build_id === f.build_id
+
+/** The stored firmware picked for a device, unless it has been deleted or is
+ *  what the device now runs. */
+export function pickedFirmware(d: DeviceView, firmware: FirmwareFile[], buildId: string | undefined): FirmwareFile | undefined {
+  return firmware.find((f) => f.build_id === buildId && !isRunning(d, f))
+}
 
 export function uploadedText(ms: number, nowMs: number): string {
   const t = new Date(ms)
