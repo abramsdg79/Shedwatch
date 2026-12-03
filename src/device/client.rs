@@ -236,6 +236,11 @@ impl DeviceClient {
         }
     }
 
+    /// As given to `new`, which takes no more than a host and port.
+    fn address(&self) -> &str {
+        self.base.trim_start_matches("http://")
+    }
+
     async fn nonce(&self) -> Result<String, DeviceError> {
         let resp = self
             .http
@@ -279,7 +284,7 @@ impl DeviceClient {
             let status = resp.status().as_u16();
             if status == 401 {
                 if attempt == 0 {
-                    tracing::warn!(path, "the device answered 401; trying once more with a fresh nonce");
+                    tracing::warn!(address = self.address(), path, "the device answered 401; trying once more with a fresh nonce");
                     continue;
                 }
                 return Err(DeviceError::Unauthorized);

@@ -33,6 +33,7 @@ use serde::Serialize;
 use tokio::sync::{Notify, OwnedMutexGuard, mpsc, oneshot, watch};
 use tokio::task::{AbortHandle, JoinSet};
 use tokio::time::Instant;
+use tracing::Instrument;
 
 use super::client::{DeviceClient, DeviceError};
 use super::files::{FirmwareFile, FirmwareFiles};
@@ -749,7 +750,10 @@ impl Supervisor {
                 last_dry_run: None,
                 wait: self.manager.timing.poll,
             };
-            let abort = self.tasks.spawn(task.run(rx));
+            // Names the device in what the client logs. At the error level, so that
+            // no log level hides it. Not the name: it can be edited meanwhile.
+            let span = tracing::error_span!("device", id = row.id);
+            let abort = self.tasks.spawn(task.run(rx).instrument(span));
             self.running.insert(row.id, Running { abort, slot });
         }
         Ok(())

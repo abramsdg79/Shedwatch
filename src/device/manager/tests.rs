@@ -1971,6 +1971,49 @@ mod http {
         assert_eq!(n.h.row(n.id).device_id.as_deref(), Some(ID_A));
     }
 
+    #[derive(Clone, Default)]
+    struct LogBuf(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogBuf {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            lock(&self.0).extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_401_is_logged_with_the_device_and_no_token() {
+        let log = LogBuf::default();
+        let writer = log.clone();
+        // At the level of a quiet installation.
+        let sub = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(move || writer.clone())
+            .finish();
+        // A second one, so that another test's thread can't switch the event off.
+        let _second = tracing::Dispatch::new(tracing_subscriber::fmt().with_writer(std::io::sink).finish());
+        let _g = tracing::subscriber::set_default(sub);
+        let other = format!("sw1_{}", "ab".repeat(32));
+        let n = net(&other, Duration::ZERO).await;
+        until("a poll", async || n.h.view(n.id).await.error.is_some()).await;
+        let direct = n.h.mgr.test(&n.h.row(n.id).address, &other).await;
+        assert_eq!(direct, Err(DeviceError::Unauthorized));
+        let text = String::from_utf8_lossy(&lock(&log.0)).into_owned();
+        let lines: Vec<&str> = text.lines().filter(|l| l.contains("401")).collect();
+        let (polled, tested): (Vec<&str>, Vec<&str>) = lines.iter().partition(|l| l.contains(&format!("device{{id={}}}", n.id)));
+        assert!(!polled.is_empty(), "{text}");
+        // Not a row's own poll: the address is all there is.
+        assert_eq!(tested.len(), 1, "{text}");
+        for l in &lines {
+            assert!(l.contains("/api/v1/status") && l.contains(&n.h.row(n.id).address), "{l}");
+        }
+        assert!(!text.contains(&other[4..]), "a token was logged");
+    }
+
     #[tokio::test]
     async fn a_wrong_token_is_an_error_that_does_not_show_it() {
         let wrong = TOKEN.replace("sw1_0", "sw1_1");
