@@ -44,6 +44,8 @@ pub struct RunningApp {
     scheduler: JoinHandle<()>,
     /// Not a core task: the app runs on without a forecast.
     forecast_task: JoinHandle<()>,
+    /// Not a core task either: the app runs on without the ESP32 devices.
+    device_task: JoinHandle<()>,
     /// The web app asks for a restart after settings are saved.
     restart_rx: Option<mpsc::UnboundedReceiver<()>>,
 }
@@ -84,6 +86,9 @@ impl RunningApp {
         let _ = self.scheduler.await;
         if let Err(e) = self.forecast_task.await {
             tracing::error!("forecast task failed: {e}");
+        }
+        if let Err(e) = self.device_task.await {
+            tracing::error!("device task failed: {e}");
         }
         tracing::info!("shutdown complete");
     }
@@ -459,6 +464,11 @@ pub async fn start(cfg: Config) -> anyhow::Result<RunningApp> {
         cfg.system.clone(),
     );
     let forecast_task = tokio::spawn(forecast.clone().run(stop_rx.clone()));
+    // Its own task too. Cancels what it is sending when stopped.
+    let firmware_dir = cfg.storage.path.parent().unwrap_or(std::path::Path::new("")).join("firmware");
+    let devices =
+        crate::device::manager::DeviceManager::new(store.clone(), crate::device::files::FirmwareFiles::new(firmware_dir));
+    let device_task = tokio::spawn(devices.clone().run(stop_rx.clone()));
     // The scheduler sends the capacity estimate; the alert task uses it.
     let (capacity_est, capacity_est_rx) = watch::channel::<Option<f64>>(None);
     let scheduler = tokio::spawn(crate::scheduler::run(
@@ -514,6 +524,7 @@ pub async fn start(cfg: Config) -> anyhow::Result<RunningApp> {
         hash_permits: Arc::new(tokio::sync::Semaphore::new(1)),
         restart: restart_tx,
         forecast,
+        devices,
     });
     let (http_stop, http_stop_rx) = oneshot::channel::<()>();
     let http = tokio::spawn(async move {
@@ -540,6 +551,7 @@ pub async fn start(cfg: Config) -> anyhow::Result<RunningApp> {
         settings_log,
         scheduler,
         forecast_task,
+        device_task,
         restart_rx: Some(restart_rx),
     })
 }
@@ -796,6 +808,68 @@ mod tests {
         .expect("run_app returns");
         let err = r.expect_err("early task exit is an error");
         assert!(err.to_string().contains("poller"), "{err}");
+    }
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// Answers nonce and status requests as a device on trial does, and passes on
+    /// the connection of any other.
+    async fn device_on_trial(
+        device: tokio::net::TcpListener,
+        token: String,
+        other: mpsc::Sender<tokio::net::TcpStream>,
+    ) {
+        let token = crate::device::proto::Token::parse(&token).unwrap();
+        let nonce = "0".repeat(64);
+        let status = r#"{"device_id":"02005e10a1c4","version":"0.1.0","build_id":"aa","git":"a","slot":"ota_0","state":"trial","trial_remaining_s":500,"dry_run_ok":false,"update":{"build_id":"","result":"none"},"uptime_s":1,"reset_reason":"poweron","rssi":-61,"heap_free":100000}"#;
+        while let Ok((mut c, _)) = device.accept().await {
+            let mut req = Vec::new();
+            while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                let mut b = [0u8; 1024];
+                match c.read(&mut b).await {
+                    Ok(n) if n > 0 => req.extend_from_slice(&b[..n]),
+                    _ => break,
+                }
+            }
+            let text = String::from_utf8_lossy(&req).into_owned();
+            let (body, mac) = if text.starts_with("GET /api/v1/nonce ") {
+                (format!(r#"{{"nonce":"{nonce}"}}"#), String::new())
+            } else if text.starts_with("GET /api/v1/status ") {
+                let auth = text.lines().find_map(|l| l.strip_prefix("x-sw-auth: ")).unwrap_or("");
+                let mac = crate::device::proto::response_mac(&token, &nonce, auth, 200, status.as_bytes());
+                (status.to_string(), format!("X-SW-Auth: {mac}\r\n"))
+            } else {
+                let _ = other.send(c).await;
+                continue;
+            };
+            let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n{mac}Connection: close\r\n\r\n", body.len());
+            let _ = c.write_all((head + &body).as_bytes()).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn polls_devices_and_stops_at_shutdown_with_a_request_in_flight() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = sim_cfg(dir.path());
+        // A device on trial that never answers its dry run, which is given 130 s
+        // (a status request would end by itself after 5 s).
+        let device = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let token = format!("sw1_{}", "ab".repeat(32));
+        let address = device.local_addr().unwrap().to_string();
+        Store::open(&cfg.storage.path).unwrap().add_device("Shed", &address, &token, None, 1).unwrap();
+        let (dry_run, mut in_dry_run) = mpsc::channel(8);
+        tokio::spawn(device_on_trial(device, token, dry_run));
+        let app = start(cfg).await.unwrap();
+        let wait = Duration::from_secs(30);
+        let mut conn = tokio::time::timeout(wait, in_dry_run.recv()).await.unwrap().unwrap();
+        tokio::time::timeout(wait, app.shutdown()).await.expect("shutdown doesn't wait for the device");
+        // And the request itself has ended, not just the wait for it.
+        tokio::time::timeout(wait, async {
+            let mut b = [0u8; 4096];
+            while matches!(conn.read(&mut b).await, Ok(n) if n > 0) {}
+        })
+        .await
+        .expect("the request was cancelled");
     }
 
     #[tokio::test]

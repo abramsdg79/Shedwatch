@@ -10,7 +10,7 @@ use crate::auth::Role;
 use crate::event::{Event, EventKind};
 
 const SAMPLE_SECS: i64 = 30;
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 7;
 
 /// Grid voltage below this is a sag, above `SWELL_V` a swell (230 V ± 10%, NRS 048).
 pub const SAG_V: f32 = 207.0;
@@ -126,6 +126,33 @@ DROP TABLE admin;
 ALTER TABLE sessions ADD COLUMN role TEXT NOT NULL DEFAULT 'admin';
 ";
 
+/// ESP32 devices. `token` is the device's secret and is never logged or shown.
+/// `device_id` is pinned from the device's first status. `pending_build` is set
+/// from the start of an update until it settles.
+const MIGRATION_5: &str = "
+CREATE TABLE devices (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    address TEXT NOT NULL,
+    token TEXT NOT NULL,
+    device_id TEXT,
+    created_ms INTEGER NOT NULL,
+    pending_build TEXT,
+    update_state TEXT NOT NULL DEFAULT 'idle' CHECK (update_state IN
+        ('idle', 'uploading', 'restarting', 'trial', 'confirmed', 'rolled_back', 'failed')),
+    update_started_ms INTEGER,
+    last_result TEXT
+);
+";
+
+/// The build of the last update, while it is confirmed and the device hasn't
+/// been seen to move on from it. Unknown for updates confirmed before this.
+const MIGRATION_6: &str = "ALTER TABLE devices ADD COLUMN confirmed_build TEXT;";
+
+/// The same, until the device's record of that update has been seen as confirmed.
+/// A device may run an update confirmed before it could save that.
+const MIGRATION_7: &str = "ALTER TABLE devices ADD COLUMN unrecorded_build TEXT;";
+
 const RAW_COLS: &str = "ts, n, pv1_w, pv2_w, pv_w, load_w, grid_w, battery_w, inverter_w, soc, \
 battery_v, battery_temp_c, grid_v, grid_hz, grid_connected, inverter_state, dc_temp_c, \
 radiator_temp_c, fault_bits, day_pv_kwh, day_load_kwh, day_grid_import_kwh, \
@@ -143,6 +170,87 @@ AVG(dc_temp_c), AVG(radiator_temp_c), 0, MAX(day_pv_kwh), MAX(day_load_kwh), \
 MAX(day_grid_import_kwh), MAX(day_grid_export_kwh), MAX(day_battery_charge_kwh), \
 MAX(day_battery_discharge_kwh), MIN(grid_v_min), MAX(grid_v_max), MIN(grid_hz_min), \
 MAX(grid_hz_max)";
+
+const UPDATE_STATES: [&str; 7] = ["idle", "uploading", "restarting", "trial", "confirmed", "rolled_back", "failed"];
+
+/// A device row. It has no `Serialize` and its `Debug` hides the token.
+#[derive(Clone)]
+pub struct DeviceRow {
+    pub id: i64,
+    pub name: String,
+    pub address: String,
+    pub token: String,
+    pub device_id: Option<String>,
+    pub created_ms: i64,
+    pub pending_build: Option<String>,
+    pub update_state: String,
+    pub update_started_ms: Option<i64>,
+    pub last_result: Option<String>,
+    pub confirmed_build: Option<String>,
+    pub unrecorded_build: Option<String>,
+}
+
+impl std::fmt::Debug for DeviceRow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DeviceRow")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("address", &self.address)
+            .field("token", &"<hidden>")
+            .field("device_id", &self.device_id)
+            .field("created_ms", &self.created_ms)
+            .field("pending_build", &self.pending_build)
+            .field("update_state", &self.update_state)
+            .field("update_started_ms", &self.update_started_ms)
+            .field("last_result", &self.last_result)
+            .field("confirmed_build", &self.confirmed_build)
+            .field("unrecorded_build", &self.unrecorded_build)
+            .finish()
+    }
+}
+
+/// What an edit or delete of a device did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeviceChange {
+    Done,
+    NotFound,
+    /// Refused: an update is in progress on the device.
+    UpdatePending,
+    /// Refused: the row's address or token changed after it was read.
+    Outdated,
+    /// Refused: the row is pinned to another device.
+    OtherDevice,
+    /// Refused: the device is pinned to another row.
+    Duplicate,
+}
+
+const DEVICE_COLS: &str = "id, name, address, token, device_id, created_ms, pending_build, \
+update_state, update_started_ms, last_result, confirmed_build, unrecorded_build";
+
+fn device_from_row(r: &Row) -> rusqlite::Result<DeviceRow> {
+    Ok(DeviceRow {
+        id: r.get(0)?,
+        name: r.get(1)?,
+        address: r.get(2)?,
+        token: r.get(3)?,
+        device_id: r.get(4)?,
+        created_ms: r.get(5)?,
+        pending_build: r.get(6)?,
+        update_state: r.get(7)?,
+        update_started_ms: r.get(8)?,
+        last_result: r.get(9)?,
+        confirmed_build: r.get(10)?,
+        unrecorded_build: r.get(11)?,
+    })
+}
+
+fn check_update_state(state: &str) -> anyhow::Result<()> {
+    if UPDATE_STATES.contains(&state) {
+        Ok(())
+    } else {
+        anyhow::bail!("unknown update state")
+    }
+}
 
 fn sample_from_row(r: &Row) -> rusqlite::Result<Sample> {
     let f = |i: usize| r.get::<_, f64>(i).map(|v| v as f32);
@@ -180,6 +288,13 @@ fn sample_from_row(r: &Row) -> rusqlite::Result<Sample> {
     })
 }
 
+/// Runs one migration and sets the schema version in a single transaction; if
+/// any statement fails the connection is left mid-transaction and the caller
+/// drops it, which rolls everything back.
+fn apply_migration(conn: &Connection, to: i64, sql: &str) -> rusqlite::Result<()> {
+    conn.execute_batch(&format!("BEGIN; {sql} PRAGMA user_version = {to}; COMMIT;"))
+}
+
 impl Store {
     pub fn open(path: &Path) -> anyhow::Result<Store> {
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -196,12 +311,18 @@ impl Store {
                 "database schema version {version} is newer than supported version {SCHEMA_VERSION}"
             );
         }
-        for (to, migration) in [(1, MIGRATION_1), (2, MIGRATION_2), (3, MIGRATION_3), (4, MIGRATION_4)] {
+        for (to, migration) in [
+            (1, MIGRATION_1),
+            (2, MIGRATION_2),
+            (3, MIGRATION_3),
+            (4, MIGRATION_4),
+            (5, MIGRATION_5),
+            (6, MIGRATION_6),
+            (7, MIGRATION_7),
+        ] {
             if version < to {
-                conn.execute_batch(&format!(
-                    "BEGIN; {migration} PRAGMA user_version = {to}; COMMIT;"
-                ))
-                .with_context(|| format!("migrating database to schema {to}"))?;
+                apply_migration(&conn, to, migration)
+                    .with_context(|| format!("migrating database to schema {to}"))?;
             }
         }
         Ok(Store {
@@ -572,6 +693,228 @@ impl Store {
         Ok(())
     }
 
+    pub fn devices(&self) -> anyhow::Result<Vec<DeviceRow>> {
+        let conn = self.conn.lock().map_err(|_| anyhow!("store lock poisoned"))?;
+        let mut stmt = conn.prepare(&format!("SELECT {DEVICE_COLS} FROM devices ORDER BY id"))?;
+        Ok(stmt.query_map([], device_from_row)?.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    pub fn device(&self, id: i64) -> anyhow::Result<Option<DeviceRow>> {
+        let conn = self.conn.lock().map_err(|_| anyhow!("store lock poisoned"))?;
+        Ok(conn
+            .query_row(&format!("SELECT {DEVICE_COLS} FROM devices WHERE id = ?1"), params![id], device_from_row)
+            .optional()?)
+    }
+
+    pub fn add_device(
+        &self,
+        name: &str,
+        address: &str,
+        token: &str,
+        device_id: Option<&str>,
+        now_ms: i64,
+    ) -> anyhow::Result<i64> {
+        let conn = self.conn.lock().map_err(|_| anyhow!("store lock poisoned"))?;
+        conn.execute(
+            "INSERT INTO devices (name, address, token, device_id, created_ms) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![name, address, token, device_id, now_ms],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    /// Adds a device known to be `device_id`, unless another row is pinned to it
+    /// (`None`; checked in the same statement).
+    pub fn add_tested_device(
+        &self,
+        name: &str,
+        address: &str,
+        token: &str,
+        device_id: &str,
+        now_ms: i64,
+    ) -> anyhow::Result<Option<i64>> {
+        let conn = self.conn.lock().map_err(|_| anyhow!("store lock poisoned"))?;
+        let n = conn.execute(
+            "INSERT INTO devices (name, address, token, device_id, created_ms) SELECT ?1, ?2, ?3, ?4, ?5 \
+             WHERE NOT EXISTS (SELECT 1 FROM devices WHERE device_id = ?4)",
+            params![name, address, token, device_id, now_ms],
+        )?;
+        Ok((n > 0).then(|| conn.last_insert_rowid()))
+    }
+
+    /// Changes name and address, and the token when given, unless an update is
+    /// pending (checked in the same statement). The pinned device ID is left as
+    /// it is. `NotFound` and `UpdatePending` are told apart.
+    pub fn try_edit_device(
+        &self,
+        id: i64,
+        name: &str,
+        address: &str,
+        token: Option<&str>,
+    ) -> anyhow::Result<DeviceChange> {
+        let conn = self.conn.lock().map_err(|_| anyhow!("store lock poisoned"))?;
+        let n = conn.execute(
+            "UPDATE devices SET name = ?2, address = ?3, token = COALESCE(?4, token) \
+             WHERE id = ?1 AND pending_build IS NULL",
+            params![id, name, address, token],
+        )?;
+        Ok(if n > 0 { DeviceChange::Done } else { Self::why_not(&conn, id)? })
+    }
+
+    /// `try_edit_device` for a row read earlier: refused if its address or token
+    /// is no longer the one in `read`, since the edit was decided on those. With
+    /// a `device_id` (what answered a test) the row is pinned to it, unless it
+    /// is pinned to another device, or that device to another row. All in one
+    /// statement: when refused, nothing changes.
+    pub fn try_edit_read_device(
+        &self,
+        read: &DeviceRow,
+        name: &str,
+        address: &str,
+        token: Option<&str>,
+        device_id: Option<&str>,
+    ) -> anyhow::Result<DeviceChange> {
+        let conn = self.conn.lock().map_err(|_| anyhow!("store lock poisoned"))?;
+        let n = conn.execute(
+            "UPDATE devices SET name = ?2, address = ?3, token = COALESCE(?4, token), \
+             device_id = COALESCE(?5, device_id) \
+             WHERE id = ?1 AND pending_build IS NULL AND address = ?6 AND token = ?7 \
+             AND (?5 IS NULL OR device_id IS NULL OR device_id = ?5) \
+             AND NOT EXISTS (SELECT 1 FROM devices WHERE device_id = ?5 AND id <> ?1)",
+            params![read.id, name, address, token, device_id, read.address, read.token],
+        )?;
+        if n > 0 {
+            return Ok(DeviceChange::Done);
+        }
+        // The store lock is held, so the row is still as the statement saw it.
+        let row = conn
+            .query_row(&format!("SELECT {DEVICE_COLS} FROM devices WHERE id = ?1"), params![read.id], device_from_row)
+            .optional()?;
+        Ok(match row {
+            None => DeviceChange::NotFound,
+            Some(r) if r.pending_build.is_some() => DeviceChange::UpdatePending,
+            Some(r) if r.address != read.address || r.token != read.token => DeviceChange::Outdated,
+            Some(r) if r.device_id.is_some() && r.device_id.as_deref() != device_id => DeviceChange::OtherDevice,
+            Some(_) => DeviceChange::Duplicate,
+        })
+    }
+
+    /// `try_edit_device` as a bool: whether the device was changed.
+    pub fn edit_device(&self, id: i64, name: &str, address: &str, token: Option<&str>) -> anyhow::Result<bool> {
+        Ok(self.try_edit_device(id, name, address, token)? == DeviceChange::Done)
+    }
+
+    /// Removes a device unless an update is pending.
+    pub fn try_delete_device(&self, id: i64) -> anyhow::Result<DeviceChange> {
+        let conn = self.conn.lock().map_err(|_| anyhow!("store lock poisoned"))?;
+        let n = conn.execute("DELETE FROM devices WHERE id = ?1 AND pending_build IS NULL", params![id])?;
+        Ok(if n > 0 { DeviceChange::Done } else { Self::why_not(&conn, id)? })
+    }
+
+    /// `try_delete_device` as a bool: whether the device was removed.
+    pub fn delete_device(&self, id: i64) -> anyhow::Result<bool> {
+        Ok(self.try_delete_device(id)? == DeviceChange::Done)
+    }
+
+    /// Why a guarded statement changed no row. The caller holds the store lock,
+    /// so nothing changes between the statement and this check.
+    fn why_not(conn: &Connection, id: i64) -> anyhow::Result<DeviceChange> {
+        let exists = conn
+            .query_row("SELECT 1 FROM devices WHERE id = ?1", params![id], |_| Ok(()))
+            .optional()?
+            .is_some();
+        Ok(if exists { DeviceChange::UpdatePending } else { DeviceChange::NotFound })
+    }
+
+    /// Pins the device's own ID if none is set; true if the row now has exactly
+    /// this ID. A different ID already pinned is never replaced, and nothing is
+    /// pinned unless the row still has the address and token that the device
+    /// answered with (false).
+    pub fn pin_device_id(&self, id: i64, device_id: &str, address: &str, token: &str) -> anyhow::Result<bool> {
+        let conn = self.conn.lock().map_err(|_| anyhow!("store lock poisoned"))?;
+        Ok(conn.execute(
+            "UPDATE devices SET device_id = ?2 WHERE id = ?1 AND (device_id IS NULL OR device_id = ?2) \
+             AND address = ?3 AND token = ?4",
+            params![id, device_id, address, token],
+        )? > 0)
+    }
+
+    /// Starts an update in one statement: false if one is already pending (or
+    /// the device is gone). Clears the previous result.
+    pub fn begin_update(&self, id: i64, build: &str, now_ms: i64) -> anyhow::Result<bool> {
+        if !crate::device::proto::is_hex64(build) {
+            anyhow::bail!("not a build ID");
+        }
+        let conn = self.conn.lock().map_err(|_| anyhow!("store lock poisoned"))?;
+        Ok(conn.execute(
+            "UPDATE devices SET pending_build = ?2, update_state = 'uploading', update_started_ms = ?3, \
+             last_result = NULL, confirmed_build = NULL, unrecorded_build = NULL \
+             WHERE id = ?1 AND pending_build IS NULL",
+            params![id, build, now_ms],
+        )? > 0)
+    }
+
+    /// Changes only the update state, and only while an update is pending (a
+    /// settled or never-started device is left alone); whether a row changed.
+    /// Not tied to a build: the caller (one task per device) owns the update.
+    pub fn set_update_state(&self, id: i64, state: &str) -> anyhow::Result<bool> {
+        check_update_state(state)?;
+        let conn = self.conn.lock().map_err(|_| anyhow!("store lock poisoned"))?;
+        Ok(conn.execute(
+            "UPDATE devices SET update_state = ?2 WHERE id = ?1 AND pending_build IS NOT NULL",
+            params![id, state],
+        )? > 0)
+    }
+
+    /// Settles a pending update: sets a final state (`confirmed`, `rolled_back`
+    /// or `failed`; anything else is an error) and the result, and clears the
+    /// pending build, which is kept as the unrecorded one if it was confirmed.
+    /// Does nothing if none is pending; whether a row changed.
+    pub fn finish_update(&self, id: i64, state: &str, result: &str) -> anyhow::Result<bool> {
+        if !["confirmed", "rolled_back", "failed"].contains(&state) {
+            anyhow::bail!("not a final update state");
+        }
+        let conn = self.conn.lock().map_err(|_| anyhow!("store lock poisoned"))?;
+        Ok(conn.execute(
+            "UPDATE devices SET update_state = ?2, last_result = ?3, pending_build = NULL, \
+             confirmed_build = NULL, unrecorded_build = CASE ?2 WHEN 'confirmed' THEN pending_build END \
+             WHERE id = ?1 AND pending_build IS NOT NULL",
+            params![id, state, result],
+        )? > 0)
+    }
+
+    /// Counts `build` as confirmed, now that the device's record says so. Does
+    /// nothing unless that was still missing; whether a row changed.
+    pub fn record_confirmed(&self, id: i64, build: &str) -> anyhow::Result<bool> {
+        let conn = self.conn.lock().map_err(|_| anyhow!("store lock poisoned"))?;
+        Ok(conn.execute(
+            "UPDATE devices SET confirmed_build = unrecorded_build, unrecorded_build = NULL \
+             WHERE id = ?1 AND unrecorded_build = ?2",
+            params![id, build],
+        )? > 0)
+    }
+
+    /// Turns a confirmed update to `build` into a rolled back one. Does nothing
+    /// if the row isn't that any more; whether a row changed.
+    pub fn undo_confirmed(&self, id: i64, build: &str, result: &str) -> anyhow::Result<bool> {
+        let conn = self.conn.lock().map_err(|_| anyhow!("store lock poisoned"))?;
+        Ok(conn.execute(
+            "UPDATE devices SET update_state = 'rolled_back', last_result = ?3, confirmed_build = NULL \
+             WHERE id = ?1 AND pending_build IS NULL AND update_state = 'confirmed' AND confirmed_build = ?2",
+            params![id, build, result],
+        )? > 0)
+    }
+
+    /// Forgets which build was confirmed, so that the result stays as it is;
+    /// whether a row changed.
+    pub fn forget_confirmed(&self, id: i64, build: &str) -> anyhow::Result<bool> {
+        let conn = self.conn.lock().map_err(|_| anyhow!("store lock poisoned"))?;
+        Ok(conn.execute(
+            "UPDATE devices SET confirmed_build = NULL, unrecorded_build = NULL \
+             WHERE id = ?1 AND (confirmed_build = ?2 OR unrecorded_build = ?2)",
+            params![id, build],
+        )? > 0)
+    }
+
     /// `token_hash` is the SHA-256 of the cookie token, never the token.
     pub fn put_session(&self, token_hash: &str, role: Role, expires_ms: i64) -> anyhow::Result<()> {
         let conn = self.conn.lock().map_err(|_| anyhow!("store lock poisoned"))?;
@@ -767,7 +1110,7 @@ mod tests {
             .unwrap()
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 4);
+        assert_eq!(version, SCHEMA_VERSION);
     }
 
     fn open_tmp() -> (tempfile::TempDir, Store) {
@@ -930,6 +1273,411 @@ mod tests {
         let rows = store.history(0, 90, 1).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].fault_bits, 0x8000_0000_0000_0003);
+    }
+
+    fn user_version(store: &Store) -> i64 {
+        store.conn.lock().unwrap().pragma_query_value(None, "user_version", |r| r.get(0)).unwrap()
+    }
+
+    #[test]
+    fn migration_5_keeps_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db.sqlite");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(&format!(
+                "BEGIN; {MIGRATION_1} {MIGRATION_2} {MIGRATION_3} {MIGRATION_4} PRAGMA user_version = 4; COMMIT;"
+            ))
+            .unwrap();
+            conn.execute("INSERT INTO samples (ts, n, pv1_w, pv2_w, pv_w, load_w, grid_w, battery_w, inverter_w, soc, battery_v, battery_temp_c, grid_v, grid_hz, grid_connected, inverter_state, dc_temp_c, radiator_temp_c, fault_bits, day_pv_kwh, day_load_kwh, day_grid_import_kwh, day_grid_export_kwh, day_battery_charge_kwh, day_battery_discharge_kwh, grid_v_min) VALUES (60, 2, 1,2,3,4,5,6,7, 55, 51.0, 20.0, 230.0, 50.0, 1, 2, 30.0, 31.0, 0, 1,2,3,4,5,6, 229.0)", []).unwrap();
+            conn.execute("INSERT INTO events (ts_ms, kind, message, data) VALUES (1000, 'grid_lost', 'm', '{}')", []).unwrap();
+            conn.execute("INSERT INTO settings_log (ts_ms, raw) VALUES (2000, '[1]')", []).unwrap();
+            conn.execute("INSERT INTO app_config (section, data, updated_ms) VALUES ('s', '{}', 3000)", []).unwrap();
+            conn.execute("INSERT INTO passwords (role, password_hash) VALUES ('admin', 'h')", []).unwrap();
+            conn.execute("INSERT INTO sessions (token_hash, expires_ms, role) VALUES ('t', 9000, 'admin')", []).unwrap();
+        }
+        let store = Store::open(&path).unwrap();
+        assert_eq!(user_version(&store), SCHEMA_VERSION);
+        assert_eq!(store.last_sample().unwrap().unwrap().ts, 60);
+        assert_eq!(store.events(0, 5000).unwrap().len(), 1);
+        assert_eq!(store.latest_settings_raw().unwrap(), Some(vec![1]));
+        assert_eq!(store.get_overrides().unwrap().len(), 1);
+        assert_eq!(store.password_hash(Role::Admin).unwrap().as_deref(), Some("h"));
+        assert_eq!(store.session_role("t", 1).unwrap(), Some(Role::Admin));
+        assert!(store.devices().unwrap().is_empty());
+        let id = store.add_device("Shed", "10.0.0.5", TOKEN, None, 7).unwrap();
+        assert_eq!(store.device(id).unwrap().unwrap().name, "Shed");
+        // Reopening changes nothing.
+        drop(store);
+        let store = Store::open(&path).unwrap();
+        assert_eq!(user_version(&store), SCHEMA_VERSION);
+        assert_eq!(store.devices().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn migration_6_keeps_devices() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db.sqlite");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(&format!(
+                "BEGIN; {MIGRATION_1} {MIGRATION_2} {MIGRATION_3} {MIGRATION_4} {MIGRATION_5} \
+                 INSERT INTO devices (name, address, token, device_id, created_ms, update_state, \
+                 update_started_ms, last_result) \
+                 VALUES ('Shed', '10.0.0.5', '{TOKEN}', '02005e10a1c4', 1234, 'confirmed', 5678, 'update confirmed'); \
+                 PRAGMA user_version = 5; COMMIT;"
+            ))
+            .unwrap();
+        }
+        let store = Store::open(&path).unwrap();
+        assert_eq!(user_version(&store), SCHEMA_VERSION);
+        let row = store.devices().unwrap().remove(0);
+        let id = row.id;
+        assert_eq!((row.name.as_str(), row.address.as_str(), row.token.as_str()), ("Shed", "10.0.0.5", TOKEN));
+        assert_eq!((row.device_id.as_deref(), row.created_ms), (Some("02005e10a1c4"), 1234));
+        assert_eq!((row.update_state.as_str(), row.last_result.as_deref()), ("confirmed", Some("update confirmed")));
+        assert_eq!((row.pending_build, row.update_started_ms), (None, Some(5678)));
+        // Which build that was isn't known, so nothing can undo it.
+        assert_eq!((row.confirmed_build, row.unrecorded_build), (None, None));
+        assert!(!store.record_confirmed(id, B1).unwrap());
+        assert!(!store.undo_confirmed(id, B1, "x").unwrap());
+        // A later update is confirmed, and goes back later.
+        assert!(store.begin_update(id, B1, 1).unwrap());
+        assert!(store.finish_update(id, "confirmed", "ok").unwrap());
+        assert!(store.record_confirmed(id, B1).unwrap());
+        assert!(store.undo_confirmed(id, B1, "later").unwrap());
+        // So does one after a restart.
+        drop(store);
+        let store = Store::open(&path).unwrap();
+        let row = store.device(id).unwrap().unwrap();
+        assert_eq!((row.update_state.as_str(), row.last_result.as_deref()), ("rolled_back", Some("later")));
+        assert!(store.begin_update(id, B2, 1).unwrap());
+        assert!(store.finish_update(id, "rolled_back", "r").unwrap());
+        let row = store.device(id).unwrap().unwrap();
+        assert_eq!((row.update_state.as_str(), row.last_result.as_deref()), ("rolled_back", Some("r")));
+        assert_eq!((row.device_id.as_deref(), row.token.as_str()), (Some("02005e10a1c4"), TOKEN));
+    }
+
+    #[test]
+    fn the_confirmed_build_is_kept_only_while_it_counts() {
+        let (_d, s, id) = with_device();
+        let row = || s.device(id).unwrap().unwrap();
+        for other in ["failed", "rolled_back"] {
+            s.begin_update(id, B1, 1).unwrap();
+            s.finish_update(id, other, "r").unwrap();
+            assert_eq!(row().confirmed_build, None);
+            assert!(!s.undo_confirmed(id, B1, "x").unwrap());
+        }
+        s.begin_update(id, B1, 1).unwrap();
+        assert!(!s.undo_confirmed(id, B1, "x").unwrap());
+        s.finish_update(id, "confirmed", "ok").unwrap();
+        // Not before the device's record was seen to say so.
+        assert_eq!((row().confirmed_build, row().unrecorded_build.as_deref()), (None, Some(B1)));
+        assert!(!s.undo_confirmed(id, B1, "x").unwrap());
+        assert!(!s.record_confirmed(id, B2).unwrap());
+        assert!(!s.record_confirmed(999, B1).unwrap());
+        assert!(s.record_confirmed(id, B1).unwrap());
+        assert!(!s.record_confirmed(id, B1).unwrap());
+        assert_eq!((row().confirmed_build.as_deref(), row().unrecorded_build), (Some(B1), None));
+        assert!(!s.undo_confirmed(id, B2, "x").unwrap());
+        assert!(!s.undo_confirmed(999, B1, "x").unwrap());
+        assert!(!s.forget_confirmed(id, B2).unwrap());
+        assert!(s.undo_confirmed(id, B1, "later").unwrap());
+        assert_eq!((row().update_state.as_str(), row().last_result.as_deref()), ("rolled_back", Some("later")));
+        assert_eq!(row().confirmed_build, None);
+        assert!(!s.undo_confirmed(id, B1, "again").unwrap());
+
+        for recorded in [false, true] {
+            s.begin_update(id, B1, 1).unwrap();
+            s.finish_update(id, "confirmed", "ok").unwrap();
+            assert!(!recorded || s.record_confirmed(id, B1).unwrap());
+            // The next update clears it.
+            s.begin_update(id, B2, 1).unwrap();
+            assert_eq!((row().confirmed_build, row().unrecorded_build), (None, None));
+            s.finish_update(id, "confirmed", "ok").unwrap();
+            assert!(!recorded || s.record_confirmed(id, B2).unwrap());
+            assert!(!s.forget_confirmed(id, B1).unwrap());
+            assert!(s.forget_confirmed(id, B2).unwrap());
+            assert!(!s.forget_confirmed(id, B2).unwrap());
+            assert!(!s.record_confirmed(id, B2).unwrap());
+            assert!(!s.undo_confirmed(id, B2, "x").unwrap());
+        }
+        assert_eq!((row().update_state.as_str(), row().last_result.as_deref()), ("confirmed", Some("ok")));
+    }
+
+    #[test]
+    fn a_migration_that_fails_part_way_is_rolled_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db.sqlite");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(&format!(
+                "BEGIN; {MIGRATION_1} {MIGRATION_2} {MIGRATION_3} {MIGRATION_4} PRAGMA user_version = 4; COMMIT;"
+            ))
+            .unwrap();
+            // Two statements: the first succeeds, the second fails.
+            let two = "CREATE TABLE half_done (x); INSERT INTO no_such_table VALUES (1);";
+            assert!(apply_migration(&conn, 5, two).is_err());
+        }
+        // A fresh connection (the failed one was dropped) sees neither the
+        // table nor the new version.
+        let conn = Connection::open(&path).unwrap();
+        let v: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
+        assert_eq!(v, 4);
+        let n: i64 = conn
+            .query_row("SELECT COUNT(*) FROM sqlite_master WHERE name = 'half_done'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 0, "the first statement was rolled back");
+        // And the real open still migrates it cleanly.
+        drop(conn);
+        assert_eq!(user_version(&Store::open(&path).unwrap()), SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn open_fails_when_a_migration_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db.sqlite");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(&format!(
+                "BEGIN; {MIGRATION_1} {MIGRATION_2} {MIGRATION_3} {MIGRATION_4} PRAGMA user_version = 4; COMMIT;"
+            ))
+            .unwrap();
+            // Already there, so migration 5's CREATE TABLE fails.
+            conn.execute_batch("CREATE TABLE devices (x)").unwrap();
+        }
+        let err = match Store::open(&path) {
+            Ok(_) => panic!("a failed migration must not open"),
+            Err(e) => format!("{e:#}"),
+        };
+        assert!(err.contains("migrating database to schema 5"), "{err}");
+        let conn = Connection::open(&path).unwrap();
+        let v: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
+        assert_eq!(v, 4);
+        // And the table that was in the way is untouched.
+        let n: i64 = conn.query_row("SELECT COUNT(*) FROM pragma_table_info('devices')", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 1);
+    }
+
+    const TOKEN: &str = "sw1_0000000000000000000000000000000000000000000000000000000000000001";
+    const B1: &str = "abababababababababababababababababababababababababababababababab";
+    const B2: &str = "2222222222222222222222222222222222222222222222222222222222222222";
+
+    fn with_device() -> (tempfile::TempDir, Store, i64) {
+        let (d, s) = open_tmp();
+        let id = s.add_device("Shed", "10.0.0.5", TOKEN, None, 100).unwrap();
+        (d, s, id)
+    }
+
+    #[test]
+    fn device_crud() {
+        let (_d, s, id) = with_device();
+        let row = s.device(id).unwrap().unwrap();
+        assert_eq!(row.id, id);
+        assert_eq!(row.name, "Shed");
+        assert_eq!(row.address, "10.0.0.5");
+        assert_eq!(row.token, TOKEN);
+        assert_eq!(row.device_id, None);
+        assert_eq!(row.created_ms, 100);
+        assert_eq!(row.pending_build, None);
+        assert_eq!(row.update_state, "idle");
+        assert_eq!(row.update_started_ms, None);
+        assert_eq!(row.last_result, None);
+        let id2 = s.add_device("Roof", "roof.local", TOKEN, Some("02005e10a1c4"), 50).unwrap();
+        assert_ne!(id, id2);
+        let all = s.devices().unwrap();
+        assert_eq!(all.iter().map(|d| d.id).collect::<Vec<_>>(), vec![id, id2]);
+        assert_eq!(all[1].device_id.as_deref(), Some("02005e10a1c4"));
+        assert!(s.device(999).unwrap().is_none());
+        assert!(s.edit_device(id, "Shed 2", "10.0.0.6", Some("sw1_new")).unwrap());
+        let row = s.device(id).unwrap().unwrap();
+        assert_eq!((row.name.as_str(), row.address.as_str(), row.token.as_str()), ("Shed 2", "10.0.0.6", "sw1_new"));
+        assert!(!s.edit_device(999, "x", "y", None).unwrap());
+        assert!(s.delete_device(id).unwrap());
+        assert!(!s.delete_device(id).unwrap());
+        assert!(s.device(id).unwrap().is_none());
+        assert_eq!(s.devices().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn deleted_ids_are_not_reused() {
+        let (_d, s, id) = with_device();
+        assert!(s.delete_device(id).unwrap());
+        let id2 = s.add_device("B", "b", TOKEN, None, 1).unwrap();
+        assert!(id2 > id);
+    }
+
+    #[test]
+    fn edit_without_token_keeps_it() {
+        let (_d, s, id) = with_device();
+        assert!(s.edit_device(id, "Renamed", "10.0.0.9", None).unwrap());
+        let row = s.device(id).unwrap().unwrap();
+        assert_eq!(row.token, TOKEN);
+        assert_eq!(row.name, "Renamed");
+        assert_eq!(row.address, "10.0.0.9");
+    }
+
+    #[test]
+    fn begin_update_is_exclusive() {
+        let (_d, s, id) = with_device();
+        assert!(s.begin_update(id, B1, 1000).unwrap());
+        let row = s.device(id).unwrap().unwrap();
+        assert_eq!(row.pending_build.as_deref(), Some(B1));
+        assert_eq!(row.update_state, "uploading");
+        assert_eq!(row.update_started_ms, Some(1000));
+        assert!(!s.begin_update(id, B2, 2000).unwrap());
+        let row = s.device(id).unwrap().unwrap();
+        assert_eq!(row.pending_build.as_deref(), Some(B1));
+        assert_eq!(row.update_started_ms, Some(1000));
+        assert!(!s.begin_update(999, B1, 1).unwrap());
+    }
+
+    #[test]
+    fn begin_update_refuses_a_malformed_build_id() {
+        let (_d, s, id) = with_device();
+        assert!(s.begin_update(id, "../x", 1).is_err());
+        assert!(s.begin_update(id, &B1.to_uppercase(), 1).is_err());
+        assert_eq!(s.device(id).unwrap().unwrap().pending_build, None);
+    }
+
+    #[test]
+    fn update_lifecycle_and_last_result() {
+        let (_d, s, id) = with_device();
+        s.begin_update(id, B1, 1000).unwrap();
+        assert!(s.set_update_state(id, "restarting").unwrap());
+        let row = s.device(id).unwrap().unwrap();
+        assert_eq!(row.update_state, "restarting");
+        assert_eq!(row.pending_build.as_deref(), Some(B1));
+        assert_eq!(row.update_started_ms, Some(1000));
+        assert!(s.set_update_state(id, "trial").unwrap());
+        assert!(s.finish_update(id, "failed", "device refused").unwrap());
+        let row = s.device(id).unwrap().unwrap();
+        assert_eq!(row.update_state, "failed");
+        assert_eq!(row.last_result.as_deref(), Some("device refused"));
+        assert_eq!(row.pending_build, None);
+        // A new update starts clean and clears the old result.
+        assert!(s.begin_update(id, B2, 5000).unwrap());
+        let row = s.device(id).unwrap().unwrap();
+        assert_eq!(row.last_result, None);
+        assert_eq!(row.update_state, "uploading");
+        assert_eq!(row.update_started_ms, Some(5000));
+        assert!(!s.set_update_state(999, "idle").unwrap());
+        assert!(!s.finish_update(999, "failed", "x").unwrap());
+    }
+
+    #[test]
+    fn update_states_are_checked() {
+        let (_d, s, id) = with_device();
+        assert!(s.begin_update(id, B1, 1).unwrap());
+        for ok in ["idle", "uploading", "restarting", "trial", "confirmed", "rolled_back", "failed"] {
+            assert!(s.set_update_state(id, ok).unwrap(), "{ok}");
+        }
+        assert!(s.set_update_state(id, "weird").is_err());
+        assert!(s.finish_update(id, "weird", "x").is_err());
+        assert_eq!(s.device(id).unwrap().unwrap().update_state, "failed");
+    }
+
+    #[test]
+    fn set_and_finish_do_nothing_unless_an_update_is_pending() {
+        let (_d, s, id) = with_device();
+        assert!(!s.set_update_state(id, "trial").unwrap());
+        assert!(!s.finish_update(id, "confirmed", "ok").unwrap());
+        let row = s.device(id).unwrap().unwrap();
+        assert_eq!((row.update_state.as_str(), row.last_result), ("idle", None));
+        // After an update has settled, a late call cannot change the result.
+        s.begin_update(id, B1, 1).unwrap();
+        assert!(s.finish_update(id, "failed", "device refused").unwrap());
+        assert!(!s.finish_update(id, "confirmed", "late").unwrap());
+        assert!(!s.set_update_state(id, "trial").unwrap());
+        let row = s.device(id).unwrap().unwrap();
+        assert_eq!(row.update_state, "failed");
+        assert_eq!(row.last_result.as_deref(), Some("device refused"));
+    }
+
+    #[test]
+    fn finish_accepts_only_final_states() {
+        let (_d, s, id) = with_device();
+        s.begin_update(id, B1, 1).unwrap();
+        for bad in ["idle", "uploading", "restarting", "trial"] {
+            assert!(s.finish_update(id, bad, "x").is_err(), "{bad}");
+        }
+        let row = s.device(id).unwrap().unwrap();
+        assert_eq!(row.pending_build.as_deref(), Some(B1));
+        assert_eq!(row.update_state, "uploading");
+        for ok in ["confirmed", "rolled_back", "failed"] {
+            assert!(s.begin_update(id, B1, 1).unwrap() || ok == "confirmed");
+            assert!(s.finish_update(id, ok, "r").unwrap(), "{ok}");
+            assert_eq!(s.device(id).unwrap().unwrap().update_state, ok);
+            assert_eq!(s.device(id).unwrap().unwrap().pending_build, None);
+        }
+    }
+
+    #[test]
+    fn delete_and_edit_are_refused_while_pending() {
+        let (_d, s, id) = with_device();
+        s.begin_update(id, B1, 1000).unwrap();
+        assert!(!s.delete_device(id).unwrap());
+        assert!(!s.edit_device(id, "New", "new", Some("t")).unwrap());
+        let row = s.device(id).unwrap().unwrap();
+        assert_eq!((row.name.as_str(), row.address.as_str(), row.token.as_str()), ("Shed", "10.0.0.5", TOKEN));
+        assert_eq!(s.try_edit_device(id, "n", "a", None).unwrap(), DeviceChange::UpdatePending);
+        assert_eq!(s.try_delete_device(id).unwrap(), DeviceChange::UpdatePending);
+        assert_eq!(s.try_edit_device(999, "n", "a", None).unwrap(), DeviceChange::NotFound);
+        assert_eq!(s.try_delete_device(999).unwrap(), DeviceChange::NotFound);
+        s.finish_update(id, "confirmed", "ok").unwrap();
+        assert_eq!(s.try_edit_device(id, "New", "new", None).unwrap(), DeviceChange::Done);
+        assert_eq!(s.try_delete_device(id).unwrap(), DeviceChange::Done);
+    }
+
+    #[test]
+    fn pin_device_id_never_replaces_a_different_one() {
+        let (_d, s, id) = with_device();
+        assert!(s.pin_device_id(id, "aaaaaaaaaaaa", "10.0.0.5", TOKEN).unwrap());
+        assert_eq!(s.device(id).unwrap().unwrap().device_id.as_deref(), Some("aaaaaaaaaaaa"));
+        assert!(s.pin_device_id(id, "aaaaaaaaaaaa", "10.0.0.5", TOKEN).unwrap(), "same again still matches");
+        assert!(!s.pin_device_id(id, "bbbbbbbbbbbb", "10.0.0.5", TOKEN).unwrap());
+        assert_eq!(s.device(id).unwrap().unwrap().device_id.as_deref(), Some("aaaaaaaaaaaa"));
+        assert!(!s.pin_device_id(999, "aaaaaaaaaaaa", "10.0.0.5", TOKEN).unwrap());
+    }
+
+    #[test]
+    fn pin_device_id_needs_the_address_and_token_it_was_seen_with() {
+        let (_d, s, id) = with_device();
+        for pinned in [false, true] {
+            assert!(!s.pin_device_id(id, "aaaaaaaaaaaa", "10.0.0.6", TOKEN).unwrap());
+            assert!(!s.pin_device_id(id, "aaaaaaaaaaaa", "10.0.0.5", "sw1_other").unwrap());
+            if !pinned {
+                assert_eq!(s.device(id).unwrap().unwrap().device_id, None);
+                assert!(s.pin_device_id(id, "aaaaaaaaaaaa", "10.0.0.5", TOKEN).unwrap());
+            }
+        }
+    }
+
+    #[test]
+    fn editing_address_or_token_keeps_the_pin() {
+        let (_d, s, id) = with_device();
+        s.pin_device_id(id, "aaaaaaaaaaaa", "10.0.0.5", TOKEN).unwrap();
+        s.edit_device(id, "Shed", "10.9.9.9", Some("sw1_other")).unwrap();
+        assert_eq!(s.device(id).unwrap().unwrap().device_id.as_deref(), Some("aaaaaaaaaaaa"));
+        assert!(!s.pin_device_id(id, "bbbbbbbbbbbb", "10.9.9.9", "sw1_other").unwrap());
+    }
+
+    #[test]
+    fn duplicates_are_allowed_in_storage() {
+        let (_d, s, _id) = with_device();
+        s.add_device("Same", "10.0.0.5", TOKEN, Some("aaaaaaaaaaaa"), 1).unwrap();
+        s.add_device("Same", "10.0.0.5", TOKEN, Some("aaaaaaaaaaaa"), 1).unwrap();
+        assert_eq!(s.devices().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn device_row_debug_hides_the_token() {
+        let (_d, s, id) = with_device();
+        let row = s.device(id).unwrap().unwrap();
+        let shown = format!("{row:?} {:?}", s.devices().unwrap());
+        assert!(!shown.contains(TOKEN));
+        assert!(!shown.contains("sw1_"));
+        assert!(shown.contains("Shed"));
     }
 
     #[test]

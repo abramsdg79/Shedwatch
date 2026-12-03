@@ -1,0 +1,26 @@
+menu "Shedwatch"
+
+    choice SW_TEST_IMAGE
+        prompt "Deliberately faulty test image"
+        default SW_TEST_IMAGE_NONE
+        help
+            Faulty firmware for proving that bad updates roll back. Always NONE
+            in firmware for use. Set with the build script's --test-image option.
+
+        config SW_TEST_IMAGE_NONE
+            bool "None (normal firmware)"
+        config SW_TEST_IMAGE_CRASH_BOOT
+            bool "Crashes at boot"
+        config SW_TEST_IMAGE_NO_WIFI
+            bool "Never joins Wi-Fi"
+        config SW_TEST_IMAGE_NO_API
+            bool "Doesn't serve the API"
+        config SW_TEST_IMAGE_BROKEN_UPLOAD
+            bool "Upload handler is broken"
+        config SW_TEST_IMAGE_CRASH_60S
+            bool "Crashes after 60 seconds"
+        config SW_TEST_IMAGE_CRASH_AFTER_CONFIRM
+            bool "Crash-loops once confirmed"
+    endchoice
+
+endmenu

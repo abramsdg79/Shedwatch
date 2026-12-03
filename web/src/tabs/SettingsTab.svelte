@@ -1,6 +1,7 @@
 <script lang="ts">
   import AccessSettings from '../components/settings/AccessSettings.svelte'
   import AlertsSettings from '../components/settings/AlertsSettings.svelte'
+  import DevicesSettings from '../components/settings/DevicesSettings.svelte'
   import DiscordSettings from '../components/settings/DiscordSettings.svelte'
   import SystemSettings from '../components/settings/SystemSettings.svelte'
   import TariffSettings from '../components/settings/TariffSettings.svelte'
@@ -132,6 +133,7 @@
     />
     <AlertsSettings value={cfg.alerts} source={cfg.sources.alerts} onSave={save('alerts')} onReset={reset('alerts')} />
     <TariffSettings value={cfg.tariff} source={cfg.sources.tariff} onSave={save('tariff')} onReset={reset('tariff')} />
+    <DevicesSettings />
     <section class="panel box" aria-labelledby="file-h">
       <h2 id="file-h">Connection <span class="sub">config file only</span></h2>
       <p class="hint">These are needed to start, so they are only set in the config file.</p>

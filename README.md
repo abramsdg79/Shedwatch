@@ -42,6 +42,7 @@ It works the same anywhere the grid goes down. The South African touches are the
 - **Battery**: runtime by load, a night battery planner (what SoC lasts to sunrise), and a grid outage report.
 - **Inverter**: your system (inverters, batteries, solar strings, install dates and warranties), temperatures, grid voltage and frequency (sags and swells), the System Mode time slots, and a history of settings changes. Read-only.
 - **Settings**: describe your system and set up Discord, alerts and the tariff in the app, behind an admin password. An optional second, shared User password locks the dashboard so it can only be viewed after a login.
+- **ESP32 devices** (early): manage ESP32 boards on your Wi-Fi and update their firmware from the app. They don't read the inverter yet. See [docs/esp32.md](docs/esp32.md).
 - **Discord alerts**: grid lost and restored (with an outage summary), low SoC, faults, comms lost, low backup runtime during an outage, an evening "backup short tonight" check, a daily summary, and notices after a restart.
 
 ## Prerequisites
@@ -63,7 +64,7 @@ Once installed, `./deploy/update.sh` (as your normal user) runs the tests, build
 **Upgrading from "sunsynk-monitor"** (the name before Shedwatch): the first `./deploy/update.sh` after the rename moves the install over by itself (`deploy/migrate-from-sunsynk-monitor.sh`). It stops and removes the old service, copies `/etc/sunsynk-monitor/config.toml` to `/etc/shedwatch/config.toml` (pointing it at the new database path and `/dev/inverter`), backs up the database and moves it to `/var/lib/shedwatch/shedwatch.db`, then installs and starts `shedwatch`. The old config folder and database backups are kept. The old `SUNSYNK_*` environment variables still work.
 
 ### Upgrading
-The database schema is migrated on the first start of a newer build, and the migration is one-way: an older build refuses a database at a newer schema (schema 2 adds the settings history and the grid min/max columns; schema 3 the settings saved in the app, the admin password and sessions; schema 4 adds roles to the passwords and sessions, so an Admin and a User login are kept apart). So before installing, `update.sh` copies the database, and its `-wal`/`-shm` files if present, next to it as `shedwatch.db.bak-<rev>-<YYYYmmdd-HHMMSS>` (`shedwatch.db-wal.bak-…`, `shedwatch.db-shm.bak-…`), where `<rev>` is the build being installed. It reads the path from `[storage] path` in the config; set `SHEDWATCH_DB` to override it. It keeps the 5 newest backups (each with its `-wal`/`-shm`) and deletes older ones.
+The database schema is migrated on the first start of a newer build, and the migration is one-way: an older build refuses a database at a newer schema (schema 2 adds the settings history and the grid min/max columns; schema 3 the settings saved in the app, the admin password and sessions; schema 4 adds roles to the passwords and sessions, so an Admin and a User login are kept apart; schema 5 adds the ESP32 devices and their tokens; schemas 6 and 7 the build of each device's last confirmed update). So before installing, `update.sh` copies the database, and its `-wal`/`-shm` files if present, next to it as `shedwatch.db.bak-<rev>-<YYYYmmdd-HHMMSS>` (`shedwatch.db-wal.bak-…`, `shedwatch.db-shm.bak-…`), where `<rev>` is the build being installed. It reads the path from `[storage] path` in the config; set `SHEDWATCH_DB` to override it. It keeps the 5 newest backups (each with its `-wal`/`-shm`) and deletes older ones. Uploaded ESP32 firmware (the `firmware` folder beside the database) is not in these backups.
 
 To roll back:
 1. `sudo systemctl stop shedwatch`
@@ -76,7 +77,7 @@ To roll back:
    sudo cp -p shedwatch.db-wal.bak-<rev>-<stamp> shedwatch.db-wal
    sudo cp -p shedwatch.db-shm.bak-<rev>-<stamp> shedwatch.db-shm
    ```
-   Samples recorded since the upgrade are lost.
+   Samples recorded since the upgrade are lost, and so are ESP32 devices added since (their tokens are still needed to add them again).
 3. Check out the older build, `make build`, `sudo make install`, then `sudo systemctl start shedwatch`.
 
 This works between Shedwatch builds. Going back to a build from before the rename (`sunsynk-monitor`) is not supported this way: it installs a different service and paths.
@@ -179,10 +180,13 @@ Reads the inverter once and prints values; compare with the inverter screen (che
 `sudo make uninstall` removes the binary, unit and udev rule, but keeps `/etc/shedwatch` and `/var/lib/shedwatch`.
 
 ## Illusions of grandeur
-*(Future development.)* The big idea is to read inverters over Wi-Fi, through small ESP32 devices, instead of needing the Shedwatch machine wired to the inverter. **None of this exists yet.**
+*(Partly built.)* The big idea is to read inverters over Wi-Fi, through small ESP32 devices, instead of needing the Shedwatch machine wired to the inverter.
 
-- **On the ESP32:** a small service that connects to an inverter, joins the Wi-Fi network and exposes the inverter's data through an API, protected by access keys/tokens.
-- **In Shedwatch:** settings to add one or more ESP32 devices, each with its address and access key/token. Shedwatch would collect from them periodically.
+**What exists:** the platform. You can flash an ESP32, add it in Shedwatch by address and token, see whether it is online, and update its firmware from the app, with an automatic return to the old version if the new one fails. See [docs/esp32.md](docs/esp32.md), including what has been tested so far.
+
+**What doesn't exist yet:**
+- **On the ESP32:** connecting to an inverter and exposing its data through the device's API.
+- **In Shedwatch:** collecting that data periodically.
 - **One or more inverters:** so systems with several inverters can be monitored by a single running Shedwatch.
 
 When, or whether, this happens depends on time, components and other systems to test with.

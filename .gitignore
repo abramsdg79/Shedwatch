@@ -6,3 +6,12 @@ web/dist/*
 docs/superpowers/
 *.db
 *.db-*
+firmware/build*/
+firmware/dist/
+firmware/dist-*/
+firmware/sdkconfig
+firmware/__pycache__/
+*.pem
+firmware/keys/*
+!firmware/keys/README.md
+!firmware/keys/release_public.pem
