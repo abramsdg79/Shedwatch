@@ -67,8 +67,9 @@ export function focusIsElsewhere(at: Element | null, body: Element): boolean {
   return at !== null && at !== body && at.isConnected && !at.matches(':disabled')
 }
 
+/** The server refuses an update until the device has answered once. */
 export function canUpdate(d: DeviceView): boolean {
-  return d.online && !isUnsettled(d) && !isWrongDevice(d)
+  return d.online && d.status !== null && !isUnsettled(d) && !isWrongDevice(d)
 }
 
 /** How long until the next refresh. `waiting`: an update was started and no list
@@ -79,14 +80,45 @@ export function refreshMs(ds: DeviceView[], waiting = false): number {
 
 export const shortBuild = (buildId: string): string => buildId.slice(0, 7)
 
-export const firmwareLabel = (f: FirmwareFile): string => `${version(f.version)} · build ${shortBuild(f.build_id)}`
+/** The chip's name; no chip sent (old firmware) is the classic ESP32, and "" has no name. */
+export function chipLabel(chip?: string | null): string {
+  if (chip === undefined || chip === null || chip === 'esp32') return 'ESP32'
+  return chip === 'esp32s3' ? 'ESP32-S3' : chip
+}
+
+const mb = (bytes: number): string => {
+  const n = bytes / 1048576
+  return `${Number.isInteger(n) ? n : n.toFixed(1)} MB`
+}
+
+/** Chip and storage in one line, such as `ESP32-S3 · 16 MB · log 12.9 MB`; parts the
+ *  device didn't report are left out. Null with no status or nothing to show. */
+export function hardwareText(d: DeviceView): string | null {
+  const s = d.status
+  if (!s) return null
+  const parts = [chipLabel(s.chip)]
+  if (s.flash_bytes) parts.push(mb(s.flash_bytes))
+  if (s.log_bytes) parts.push(`log ${mb(s.log_bytes)}`)
+  const text = parts.filter((p) => p !== '').join(' · ')
+  return text === '' ? null : text
+}
+
+/** Whether the image is for this device's chip. Only the two chips Shedwatch knows
+ *  count; an unknown or invalid one fits nothing. */
+export function fits(d: DeviceView, f: FirmwareFile): boolean {
+  if (!d.status) return false
+  const chip = d.status.chip ?? 'esp32'
+  return (chip === 'esp32' || chip === 'esp32s3') && chip === f.chip
+}
+
+export const firmwareLabel = (f: FirmwareFile): string => `${chipLabel(f.chip)} · ${version(f.version)} · build ${shortBuild(f.build_id)}`
 
 export const isRunning = (d: DeviceView, f: FirmwareFile): boolean => d.status?.build_id === f.build_id
 
 /** The stored firmware picked for a device, unless it has been deleted or is
  *  what the device now runs. */
 export function pickedFirmware(d: DeviceView, firmware: FirmwareFile[], buildId: string | undefined): FirmwareFile | undefined {
-  return firmware.find((f) => f.build_id === buildId && !isRunning(d, f))
+  return firmware.find((f) => f.build_id === buildId && fits(d, f) && !isRunning(d, f))
 }
 
 export function uploadedText(ms: number, nowMs: number): string {

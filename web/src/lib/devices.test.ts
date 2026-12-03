@@ -3,10 +3,13 @@ import { devicesApi, type DeviceStatus, type DeviceView, type FirmwareFile } fro
 import {
   canSaveOffline,
   canUpdate,
+  chipLabel,
   deviceBody,
   deviceLine,
   firmwareLabel,
+  fits,
   focusIsElsewhere,
+  hardwareText,
   isRunning,
   isUnsettled,
   isWrongDevice,
@@ -152,6 +155,7 @@ describe('canUpdate', () => {
     expect(canUpdate(device({ pending_build: BUILD }))).toBe(false)
   })
   it('is false for a wrong device', () => expect(canUpdate(device({ error: WRONG }))).toBe(false))
+  it('is false before the device has answered', () => expect(canUpdate(device({ status: null }))).toBe(false))
 })
 
 describe('refreshMs', () => {
@@ -167,7 +171,7 @@ describe('refreshMs while an update was just started', () => {
 })
 
 describe('pickedFirmware', () => {
-  const fws = [BUILD, 'c'.repeat(64)].map((build_id) => ({ build_id, version: '0.1.1', size: 1, uploaded_ms: 1 }))
+  const fws = [BUILD, 'c'.repeat(64)].map((build_id) => ({ build_id, version: '0.1.1', size: 1, uploaded_ms: 1, chip: 'esp32' as const }))
   it('finds the picked build', () => expect(pickedFirmware(device(), fws, fws[1].build_id)).toBe(fws[1]))
   it('is nothing unpicked or deleted', () => {
     expect(pickedFirmware(device(), fws, undefined)).toBeUndefined()
@@ -185,15 +189,16 @@ describe('pickedFirmware', () => {
 })
 
 describe('firmware texts', () => {
-  const fw: FirmwareFile = { build_id: BUILD, version: '0.1.1', size: 1000, uploaded_ms: now }
+  const fw: FirmwareFile = { build_id: BUILD, version: '0.1.1', size: 1000, uploaded_ms: now, chip: 'esp32' }
   it('shortens the build to 7', () => expect(shortBuild(BUILD)).toBe('3f9a2c1'))
   it('tells builds of one version apart', () => {
-    expect(firmwareLabel(fw)).toBe('v0.1.1 · build 3f9a2c1')
+    expect(firmwareLabel(fw)).toBe('ESP32 · v0.1.1 · build 3f9a2c1')
+    expect(firmwareLabel({ ...fw, chip: 'esp32s3', version: '0.2.0' })).toBe('ESP32-S3 · v0.2.0 · build 3f9a2c1')
     expect(firmwareLabel({ ...fw, build_id: 'c'.repeat(64) })).not.toBe(firmwareLabel(fw))
   })
   it('names the device, version and build to confirm', () =>
     expect(updateConfirmText(device(), fw)).toBe(
-      'Update Garage to v0.1.1 · build 3f9a2c1? The device restarts, and returns to its old version by itself if the new one fails.',
+      'Update Garage to ESP32 · v0.1.1 · build 3f9a2c1? The device restarts, and returns to its old version by itself if the new one fails.',
     ))
   it('says when it was uploaded', () => {
     expect(uploadedText(now - 3600_000, now)).toBe('uploaded today')
@@ -423,5 +428,55 @@ describe('startRefresh', () => {
     expect(vi.getTimerCount()).toBe(0)
     await vi.advanceTimersByTimeAsync(300_000)
     expect(t.job).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('chip and storage', () => {
+  const s3 = (over: Partial<DeviceStatus> = {}) =>
+    device({ status: status({ chip: 'esp32s3', flash_bytes: 16 * 1048576, log_bytes: 13_500_000, ...over }) })
+  const fw = (chip: 'esp32' | 'esp32s3'): FirmwareFile => ({ build_id: BUILD, version: '0.2.0', size: 1, uploaded_ms: 1, chip })
+
+  it('names the chips', () => {
+    expect(chipLabel('esp32')).toBe('ESP32')
+    expect(chipLabel('esp32s3')).toBe('ESP32-S3')
+    expect(chipLabel(undefined)).toBe('ESP32')
+    expect(chipLabel('')).toBe('')
+    expect(chipLabel('esp32c6')).toBe('esp32c6')
+  })
+  it('shows chip, flash and log space', () => expect(hardwareText(s3())).toBe('ESP32-S3 · 16 MB · log 12.9 MB'))
+  it('shows a whole size without a decimal and a part with one', () => {
+    expect(hardwareText(s3({ flash_bytes: 8 * 1048576, log_bytes: 2 * 1048576 }))).toBe('ESP32-S3 · 8 MB · log 2 MB')
+    expect(hardwareText(s3({ flash_bytes: 4_718_592 }))).toBe('ESP32-S3 · 4.5 MB · log 12.9 MB')
+  })
+  it('is only the chip without sizes', () => {
+    expect(hardwareText(device())).toBe('ESP32')
+    expect(hardwareText(s3({ flash_bytes: 0, log_bytes: 0 }))).toBe('ESP32-S3')
+    expect(hardwareText(s3({ flash_bytes: null, log_bytes: undefined }))).toBe('ESP32-S3')
+  })
+  it('leaves out a size that is unknown', () => expect(hardwareText(s3({ log_bytes: 0 }))).toBe('ESP32-S3 · 16 MB'))
+  it('is nothing without a status', () => expect(hardwareText(device({ status: null }))).toBeNull())
+  it('shows an unknown chip by its own name', () => expect(hardwareText(s3({ chip: 'esp32c6' }))).toBe('esp32c6 · 16 MB · log 12.9 MB'))
+  it('shows no chip name for an invalid chip', () => {
+    expect(hardwareText(s3({ chip: '' }))).toBe('16 MB · log 12.9 MB')
+    expect(hardwareText(s3({ chip: '', flash_bytes: 0, log_bytes: 0 }))).toBeNull()
+  })
+
+  it('fits the image of its own chip only', () => {
+    expect(fits(s3(), fw('esp32s3'))).toBe(true)
+    expect(fits(s3(), fw('esp32'))).toBe(false)
+    expect(fits(s3({ chip: 'esp32' }), fw('esp32'))).toBe(true)
+  })
+  it('treats a missing chip as the classic ESP32', () => {
+    expect(fits(device(), fw('esp32'))).toBe(true)
+    expect(fits(device(), fw('esp32s3'))).toBe(false)
+    expect(fits(s3({ chip: null }), fw('esp32'))).toBe(true)
+  })
+  it('fits nothing for an unknown or invalid chip, or no status', () => {
+    for (const chip of ['esp32c6', '']) for (const c of ['esp32', 'esp32s3'] as const) expect(fits(s3({ chip }), fw(c))).toBe(false)
+    expect(fits(device({ status: null }), fw('esp32'))).toBe(false)
+  })
+  it('does not pick a build that does not fit', () => {
+    expect(pickedFirmware(s3(), [fw('esp32')], BUILD)).toBeUndefined()
+    expect(pickedFirmware(s3(), [fw('esp32s3')], BUILD)).toBeDefined()
   })
 })
