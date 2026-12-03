@@ -111,7 +111,7 @@ class Repo:
         assert root == self.root and key == self.key_path
         elf = os.urandom(32)
         self.write(root / "dist", {
-            "bootloader.bin": (0x1000, b"b" * 300), "partition-table.bin": (0x8000, table("4mb")),
+            "bootloader.bin": (0x1000, b"\xe9" + bytes(299)), "partition-table.bin": (0x8000, table("4mb")),
             "ota_data_initial.bin": (0xF000, b"o" * 300), "shedwatch-esp32.bin": (0x20000, self.app(elf)),
         }, elf.hex())
         self.after(root / "dist")

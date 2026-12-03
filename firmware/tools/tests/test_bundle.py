@@ -5,7 +5,7 @@ import zipfile
 from pathlib import Path
 
 import pytest
-from bundles import app_image, make_files, make_manifest, table, write_dir, write_zip
+from bundles import app_image, bootloader_image, make_files, make_manifest, table, write_dir, write_zip
 
 from shedwatch_esp32 import bundle
 from shedwatch_esp32.bundle import BundleError
@@ -376,7 +376,7 @@ def _deflated_zip(path):
     rnd = random.Random(7)
     words = [bytes(rnd.randrange(256) for _ in range(6)) for _ in range(12)]
     random_bytes = lambda size: b"".join(rnd.choice(words) for _ in range(size // 6))
-    files = {**make_files(layouts=()), "bootloader.bin": random_bytes(3000), "ota_data_initial.bin": random_bytes(8190),
+    files = {**make_files(layouts=()), "bootloader.bin": bootloader_image()[:24] + random_bytes(3000), "ota_data_initial.bin": random_bytes(8190),
              "shedwatch-esp32.bin": app_image()[:24] + random_bytes(6000)}
     # the sizes differ from bundles.make_files, so build the manifest from these
     manifest = make_manifest(files)
@@ -600,6 +600,20 @@ def test_an_app_for_another_chip_than_the_manifest_is_refused(tmp_path, chip, ot
     files = {**make_files(chip), "shedwatch-esp32.bin": app_image(other)}
     with pytest.raises(BundleError, match="app"):
         bundle.load(write_dir(tmp_path / "d", files, make_manifest(files, chip)))
+
+
+@pytest.mark.parametrize("chip, other", [("esp32", "esp32s3"), ("esp32s3", "esp32")])
+def test_a_bootloader_for_another_chip_than_the_manifest_is_refused(tmp_path, chip, other):
+    files = {**make_files(chip), "bootloader.bin": bootloader_image(other)}
+    with pytest.raises(BundleError, match="bootloader isn't an image for chip"):
+        bundle.load(write_dir(tmp_path / "d", files, make_manifest(files, chip)))
+
+
+@pytest.mark.parametrize("data", [b"\xe9" + bytes(5), b"\x00" + bytes(40), b"\xff" * 3000])
+def test_a_bootloader_without_a_header_is_refused(tmp_path, data):
+    files = {**make_files(), "bootloader.bin": data}
+    with pytest.raises(BundleError, match="bootloader isn't an image"):
+        bundle.load(write_dir(tmp_path / "d", files))
 
 
 @pytest.mark.parametrize("app", [b"", b"\xe9" + bytes(5), b"\x00" + bytes(40)])

@@ -168,6 +168,12 @@ def load(path) -> Bundle:
             closer.close()
 
 
+def _check_header(data, chip, what):
+    """An image starts with 0xE9 and has the chip's ID at byte 12."""
+    if len(data) < 14 or data[0] != 0xE9 or struct.unpack_from("<H", data, 12)[0] != chip.chip_id:
+        raise BundleError(f"The {what} isn't an image for chip {chip.name}.")
+
+
 def _layouts(entries, read):
     """The extra partition tables (8mb, 16mb) the manifest lists, each checked to be the layout it claims."""
     if not isinstance(entries, list) or len(entries) > MAX_LAYOUTS:
@@ -266,9 +272,8 @@ def _parse(read):
     by_name = {f.name: f for f in ordered}
     if identify(by_name[TABLE].data) != "4mb":
         raise BundleError(f"{TABLE} isn't the 4mb partition table.")
-    app = by_name[APP].data
-    if len(app) < 14 or app[0] != 0xE9 or struct.unpack_from("<H", app, 12)[0] != chip.chip_id:
-        raise BundleError(f"The app isn't an image for chip {chip.name}.")
+    _check_header(by_name["bootloader.bin"].data, chip, "bootloader")
+    _check_header(by_name[APP].data, chip, "app")
 
     tables = {"4mb": by_name[TABLE]}
     tables.update(_layouts(manifest.get("layouts", []), read))

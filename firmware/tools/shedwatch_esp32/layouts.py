@@ -21,6 +21,7 @@ LAYOUTS = (
     Layout("8mb", 8 * MB, 0x4E0000, "about 8 days"),
     Layout("16mb", 16 * MB, 0xCE0000, "about 21 days"),
 )
+BY_NAME = {layout.name: layout for layout in LAYOUTS}
 
 # name, type, subtype, offset, size (see firmware/partitions.csv); the log's size is the layout's
 _COMMON = (

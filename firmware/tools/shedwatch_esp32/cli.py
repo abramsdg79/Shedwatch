@@ -11,11 +11,10 @@ import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
 
-import serial.tools.list_ports
-
 from . import bundle as bundle_mod
-from . import console, flasher, token
-from .serial_link import Link, LinkError, LinkTimeout, encode_frame, safe_text
+from . import console, flasher, layouts, token
+from .chips import CHIPS
+from .serial_link import Link, LinkError, LinkTimeout, encode_frame, list_ports, safe_text
 
 WIFI_WAIT_S = 60
 # set_wifi is answered once the change is queued; the Wi-Fi task (main/wifi.c restart_driver) then stops the
@@ -52,6 +51,7 @@ NO_CONSOLE = (
     "This command needs to ask something, and questions can't be asked here. Run it in a normal PowerShell, Command "
     "Prompt or terminal window, not PowerShell ISE. In Git Bash, put winpty in front of the command."
 )
+NATIVE_USB = "This is the board's USB port. Use the one marked COM."
 MISSING_ESPTOOL = "esptool isn't installed. Install it with: pip install \"esptool>=5,<6\""
 
 
@@ -71,17 +71,20 @@ class Env:
     getpass: object = getpass.getpass
     clock: object = time.monotonic
     sleep: object = time.sleep
-    list_ports: object = lambda: [p.device for p in serial.tools.list_ports.comports()]
+    list_ports: object = list_ports
     open_link: object = lambda port: Link(port)
     esptool: object = field(default_factory=flasher.Esptool)
     can_ask: object = console.can_ask
 
 
-def default_bundle(module_file=__file__):
-    """firmware/dist, but only when this runs from a source checkout (firmware/build.py is there);
-    an installed package has no bundle of its own."""
+def default_bundles(module_file=__file__):
+    """Chip -> the folder firmware/build.py made for it, but only when this runs from a source checkout
+    (firmware/build.py is there); an installed package has no bundle of its own."""
     firmware = Path(module_file).resolve().parents[2]
-    return firmware / "dist" if (firmware / "build.py").is_file() else None
+    if not (firmware / "build.py").is_file():
+        return {}
+    dist = {"esp32": firmware / "dist", "esp32s3": firmware / "dist-esp32s3"}
+    return {chip: path for chip, path in dist.items() if path.exists()} or {"esp32": dist["esp32"]}
 
 
 def say(env, text=""):
@@ -122,24 +125,32 @@ def secret(env, prompt):
 
 # ---- helpers ----
 
+def usable(port):
+    if port.native:
+        raise ToolError(NATIVE_USB)
+    return port.device
+
+
 def choose_port(env, given):
     if given:
         if given.startswith("-"):
             raise ToolError(f"{safe_text(given)!r} isn't a port name.")
+        if any(p.native and p.device.lower() == given.lower() for p in env.list_ports()):
+            raise ToolError(NATIVE_USB)
         return given
     ports = env.list_ports()
     if not ports:
         raise ToolError("No serial port was found. Plug the board in, or give one with --port.")
     if len(ports) == 1:
-        return ports[0]
+        return usable(ports[0])
     say(env, "Several serial ports were found:")
     for i, p in enumerate(ports, 1):
-        say(env, f"  {i}. {safe_text(p)}")
+        say(env, f"  {i}. {safe_text(p.device)}" + (" (native USB; not supported)" if p.native else ""))
     need_console(env, after="Or give the port with --port.")
     answer = ask(env, "Which one is the board? Number: ").strip()
     if not answer.isdigit() or not 1 <= int(answer) <= len(ports):
         raise ToolError("That isn't one of the listed ports.")
-    return ports[int(answer) - 1]
+    return usable(ports[int(answer) - 1])
 
 
 def need_esptool(env):
@@ -147,23 +158,88 @@ def need_esptool(env):
         raise ToolError(MISSING_ESPTOOL)
 
 
+def last_lines(code, text):
+    last = [safe_text(line, 160) for line in text.strip().splitlines()[-3:]]
+    return " / ".join(last) or f"esptool exit code {code}"
+
+
 def check_board(env, port):
-    """Chip and flash size, with esptool's own detection."""
+    """Chip (as in CHIPS) and flash size, with esptool's own detection. Only reads."""
     code, text = env.esptool.run(["--port", port, "flash-id"])
     chip = flasher.parse_chip(text)
     if code != 0 and chip is None:
-        last = [safe_text(line, 160) for line in text.strip().splitlines()[-3:]]
-        raise ToolError("Can't talk to the board: " + (" / ".join(last) or f"esptool exit code {code}")
+        raise ToolError("Can't talk to the board: " + last_lines(code, text)
                         + "\nCheck the cable and port, or hold the BOOT button while retrying.")
-    if not flasher.is_classic_esp32(chip):
+    name = flasher.chip_name(text)
+    if name is None:
         if chip:
-            raise ToolError(f"This board is an {safe_text(chip)}; only the classic ESP32 is supported.")
+            raise ToolError(f"This board is an {safe_text(chip)}; only the classic ESP32 and the ESP32-S3 are "
+                            "supported.")
         raise ToolError("The chip type couldn't be read from esptool's output.")
     size = flasher.parse_flash_bytes(text)
     if size is None or size < flasher.MIN_FLASH:
         found = f"{size // 1024 // 1024} MB" if size else "unknown"
         raise ToolError(f"The board needs at least 4 MB of flash (found: {found}).")
-    return chip, size
+    if name == "esp32s3":
+        if flasher.is_octal(text):
+            raise ToolError("This ESP32-S3 has octal flash, which isn't supported.")
+        if flasher.flash_type(text) != "quad":
+            raise ToolError("The flash type couldn't be read from esptool's output.")
+    return name, size
+
+
+def read_layout(env, port, chip):
+    """What the board's partition table is: ("known", layout), or ("blank" or "other", None). A table that
+    can't be read is an error: the board may have a layout that must be kept."""
+    failed = "Can't read the board's partition table"
+    with tempfile.TemporaryDirectory(prefix="shedwatch-table-") as tmp:
+        path = Path(tmp).resolve() / "table.bin"
+        code, text = env.esptool.run(["--port", port, "--chip", chip, "read-flash", "0x8000", "0xC00", str(path)])
+        if code != 0:
+            raise ToolError(f"{failed}: {last_lines(code, text)}\nNothing was written to the board.")
+        try:
+            table = path.read_bytes()
+        except OSError:
+            table = b""
+    if len(table) != layouts.TABLE_SIZE:
+        raise ToolError(f"{failed}: esptool didn't return all of it.\nNothing was written to the board.")
+    name = layouts.identify(table)
+    if name:
+        return "known", name
+    return ("blank" if set(table) == {0xFF} else "other"), None
+
+
+def choose_layout(env, bundle, size, current, wanted):
+    """The layout to write. The board's own (`current`) is kept unless --layout (`wanted`) says otherwise."""
+    for name in (current, wanted):
+        if name and layouts.BY_NAME[name].flash_bytes > size:
+            raise ToolError(f"The {name} layout needs {mb(layouts.BY_NAME[name].flash_bytes)} of flash, but this "
+                            f"board has {mb(size)}. Nothing was written to the board.")
+    chosen = wanted or current
+    if chosen:
+        if chosen not in bundle.layouts:
+            raise ToolError(f"The bundle doesn't have the {chosen} layout. Nothing was written to the board.")
+        if current and chosen != current:
+            say(env, f"The board has the {current} layout; this changes it to {chosen}.")
+            say(env, "Stored readings will be lost. Wi-Fi settings and token are kept.")
+            need_console(env, after="Nothing was written to the board.")
+            if ask(env, "Type yes to continue: ").strip() != "yes":
+                raise ToolError("Cancelled; nothing was written to the board.")
+        return layouts.BY_NAME[chosen]
+
+    options = layouts.fitting(bundle.layouts, size)
+    if len(options) == 1:  # always so with 4 MB
+        return options[0]
+    need_console(env, after="Or choose with --layout. Nothing was written to the board.")
+    say(env, f"{CHIPS[bundle.chip].label}, {mb(size)} flash. Storage layout:")
+    for i, layout in enumerate(options, 1):
+        suggested = "  (suggested)" if layout is options[-1] else ""
+        say(env, f"  {i}) {layout.name:<7} {layout.days_text}{suggested}")
+    numbers = {str(i): layout for i, layout in enumerate(options, 1)}
+    answer = ask(env, f"Choice [{len(options)}]: ").strip() or str(len(options))
+    if answer not in numbers:
+        raise ToolError("That isn't one of the listed layouts. Nothing was written to the board.")
+    return numbers[answer]
 
 
 def wifi_problem(ssid, password):
@@ -243,6 +319,22 @@ def get_status(link, wait_s=PROBE_WAIT_S, env=None):
         if clock() >= deadline:
             raise ToolError(f"The device sent no reply in {wait_s} seconds. Is the right port selected, and is the "
                             "device flashed?")
+
+
+def mb(size):
+    return f"{size / 1024 / 1024:g} MB"
+
+
+def hardware(status):
+    """Chip, flash size and layout, as text. Firmware from before these fields doesn't have them."""
+    chip, flash, log = (status.get(k) for k in ("chip", "flash_bytes", "log_bytes"))
+    if isinstance(chip, str) and chip:
+        chip = CHIPS[chip].label if chip in CHIPS else safe_text(chip)
+    else:
+        chip = "unknown"
+    flash = mb(flash) if type(flash) is int and 0 < flash <= 2**32 else "unknown"
+    layout = next((l.name for l in layouts.LAYOUTS if type(log) is int and l.log_bytes == log), "unknown")
+    return chip, flash, layout
 
 
 def flag(reply, key):
@@ -405,35 +497,57 @@ def flash_asks(status):
     return status is None or not (flag(status, "has_token") and flag(status, "has_wifi"))
 
 
-def cmd_flash(env, args):
-    path = Path(args.bundle) if args.bundle else default_bundle()
-    if path is None:
-        raise ToolError("Give the firmware bundle (a folder or ZIP made by firmware/build.py) with --bundle.")
+def load_bundle(path):
     try:
-        bundle = bundle_mod.load(path)
+        return bundle_mod.load(path)
     except bundle_mod.BundleError as e:
         raise ToolError(str(e)) from None
-    port = choose_port(env, args.port)
-    need_esptool(env)
+
+
+def say_bundle(env, bundle):
     say(env, f"Bundle: {safe_text(bundle.project)} {safe_text(bundle.version)} (git {safe_text(bundle.git)}), "
              f"build {safe_text(bundle.build_id[:12])}")
+
+
+def cmd_flash(env, args):
+    defaults = {} if args.bundle else default_bundles()
+    paths = [Path(args.bundle)] if args.bundle else list(defaults.values())
+    if not paths:
+        raise ToolError("Give the firmware bundle (a folder or ZIP made by firmware/build.py) with --bundle.")
+    # With a bundle for each chip, the board's chip has to be known first
+    bundle = load_bundle(paths[0]) if len(paths) == 1 else None
+    port = choose_port(env, args.port)
+    need_esptool(env)
+    if bundle:
+        say_bundle(env, bundle)
 
     before = probe_before(env, port)
     if flash_asks(before):
         need_console(env, after="Nothing was written to the board.")
-    check_board(env, port)
+    chip, size = check_board(env, port)
+    if bundle is None:
+        bundle = load_bundle(defaults[chip])
+        say_bundle(env, bundle)
+    if bundle.chip != chip:
+        raise ToolError(f"The bundle is for the {CHIPS[bundle.chip].label}, but this board is an "
+                        f"{CHIPS[chip].label}. Nothing was written to the board.")
+    _, current = read_layout(env, port, chip)
+    layout = choose_layout(env, bundle, size, current, args.layout)
+    say(env, f"Storage layout: {layout.name}" + (" (kept)" if layout.name == current else ""))
 
     say(env, "Writing the firmware. The Wi-Fi and token area is not touched.")
     with tempfile.TemporaryDirectory(prefix="shedwatch-flash-") as tmp:
         pairs = []
-        for f in bundle.files:
+        for f in bundle.files_for(layout.name):
             p = Path(tmp).resolve() / f.name
             p.write_bytes(f.data)
             pairs += [hex(f.offset), str(p)]
         try:
             code, _ = env.esptool.run(
-                ["--port", port, "--chip", "esp32", "--before", "default-reset", "--after", "hard-reset",
-                 "write-flash", "--flash-mode", "dio", "--flash-freq", "40m", "--flash-size", "4MB", *pairs],
+                ["--port", port, "--chip", chip, "--before", "default-reset", "--after", "hard-reset",
+                 "write-flash", "--flash-mode", "dio", "--flash-freq", CHIPS[chip].flash_freq,
+                 # The layout's size, not the detected one: the bootloader and app take it from the bootloader's header
+                 "--flash-size", f"{layout.flash_bytes // layouts.MB}MB", *pairs],
                 capture=False,
             )
         except KeyboardInterrupt:
@@ -571,6 +685,10 @@ def cmd_info(env, args):
     yes_no = lambda v: "unknown" if v is None else ("yes" if v else "no")
     say(env, f"Device ID:    {safe_text(s.get('device_id'))}")
     say(env, f"Version:      {safe_text(s.get('version'))}")
+    chip, flash, layout = hardware(s)
+    say(env, f"Chip:         {chip}")
+    say(env, f"Flash:        {flash}")
+    say(env, f"Layout:       {layout}")
     say(env, f"IP address:   {ip or 'none'}")
     say(env, f"Wi-Fi:        {safe_text(s.get('wifi'))}")
     say(env, f"Wi-Fi saved:  {yes_no(flag(s, 'has_wifi'))}")
@@ -588,13 +706,13 @@ def cmd_erase(env, args):
     need_console(env)
     port = choose_port(env, args.port)
     need_esptool(env)
-    check_board(env, port)
+    chip, _ = check_board(env, port)
     say(env, "This erases the whole flash: the firmware, the saved Wi-Fi settings and the token.")
     say(env, "The device must be flashed again afterwards, and Shedwatch will need a new token for it.")
     if ask(env, "Type erase to continue: ") != "erase":
         raise ToolError("Cancelled; nothing was erased.")
     try:
-        code, _ = env.esptool.run(["--port", port, "--chip", "esp32", "erase-flash"], capture=False)
+        code, _ = env.esptool.run(["--port", port, "--chip", chip, "erase-flash"], capture=False)
     except KeyboardInterrupt:
         complain(env, ERASE_INTERRUPTED)
         raise
@@ -622,7 +740,10 @@ def parser():
         s = sub.add_parser(name, help=text, description=text)
         s.add_argument("--port", help="serial port, such as COM5 or /dev/ttyUSB0 (asked for if there are several)")
         if name == "flash":
-            s.add_argument("--bundle", help="bundle folder or ZIP made by firmware/build.py (default: firmware/dist)")
+            s.add_argument("--bundle", help="bundle folder or ZIP made by firmware/build.py (default: firmware/dist or "
+                           "firmware/dist-esp32s3)")
+            s.add_argument("--layout", choices=list(layouts.BY_NAME),
+                           help="storage layout (default: the board's own; asked for if it has none)")
     return p
 
 

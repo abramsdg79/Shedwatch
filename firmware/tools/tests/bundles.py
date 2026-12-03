@@ -35,6 +35,11 @@ def app_image(chip="esp32", size=50000):
     return bytes(head).ljust(size, b"\x04")
 
 
+def bootloader_image(chip="esp32", size=3000):
+    """The same header as an app's."""
+    return app_image(chip, size)
+
+
 NAMES = [
     ("bootloader.bin", 0x1000, 3000),
     ("partition-table.bin", 0x8000, 3072),
@@ -45,7 +50,7 @@ NAMES = [
 
 def make_files(chip="esp32", layouts=("8mb", "16mb")):
     files = {
-        "bootloader.bin": bytes([1]) * 3000,
+        "bootloader.bin": bootloader_image(chip),
         "partition-table.bin": table("4mb"),
         "ota_data_initial.bin": bytes([3]) * 8192,
         "shedwatch-esp32.bin": app_image(chip),
