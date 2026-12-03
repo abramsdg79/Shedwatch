@@ -61,6 +61,12 @@ export function updateText(d: DeviceView): string | null {
   return null
 }
 
+/** The focus is on a control the user can go on with, so a form that closes leaves
+ *  it there. Otherwise it was in the form, or nowhere. */
+export function focusIsElsewhere(at: Element | null, body: Element): boolean {
+  return at !== null && at !== body && at.isConnected && !at.matches(':disabled')
+}
+
 export function canUpdate(d: DeviceView): boolean {
   return d.online && !isUnsettled(d) && !isWrongDevice(d)
 }

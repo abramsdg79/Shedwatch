@@ -6,6 +6,7 @@ import {
   deviceBody,
   deviceLine,
   firmwareLabel,
+  focusIsElsewhere,
   isRunning,
   isUnsettled,
   isWrongDevice,
@@ -116,6 +117,22 @@ describe('updateText', () => {
   it.each(['uploading', 'restarting', 'trial'])('a stuck %s claims neither success nor failure', (state) => {
     const text = updateText(offline({ update_state: state, pending_build: BUILD }))
     expect(text).not.toMatch(/fail|updated|undone/i)
+  })
+})
+
+describe('focusIsElsewhere', () => {
+  const el = (isConnected: boolean, disabled = false) =>
+    ({ isConnected, matches: (s: string) => s === ':disabled' && disabled }) as unknown as Element
+  const body = el(true)
+  // Whether inside the Devices section or not: the form itself is gone by then.
+  it('is true on a control on the page', () => expect(focusIsElsewhere(el(true), body)).toBe(true))
+  it('is false when nothing has the focus', () => {
+    expect(focusIsElsewhere(null, body)).toBe(false)
+    expect(focusIsElsewhere(body, body)).toBe(false)
+  })
+  it('is false on a control that was removed or disabled', () => {
+    expect(focusIsElsewhere(el(false), body)).toBe(false)
+    expect(focusIsElsewhere(el(true, true), body)).toBe(false)
   })
 })
 
