@@ -19,6 +19,8 @@ type Hook = Box<dyn Fn() + Send>;
 struct Cfg {
     device_id: String,
     build_id: String,
+    /// Added to the status, if not null.
+    chip: Value,
     token: &'static str,
     /// Signs the reply with this; `None` leaves it unsigned.
     sign: Option<&'static str>,
@@ -42,7 +44,7 @@ impl Respond for Wire {
         if want != auth {
             return ResponseTemplate::new(401).set_body_string(r#"{"error":"unauthorized"}"#);
         }
-        let ok = if req.method.as_str() == "POST" {
+        let mut ok = if req.method.as_str() == "POST" {
             json!({"build_id": "02".repeat(32)})
         } else {
             if let Some(f) = &c.hook {
@@ -52,6 +54,9 @@ impl Respond for Wire {
                 "state": "confirmed", "trial_remaining_s": 0, "dry_run_ok": true, "update": {"build_id": "", "result": "none"},
                 "uptime_s": 1, "reset_reason": "poweron", "rssi": -61, "heap_free": 100000})
         };
+        if !c.chip.is_null() && req.method.as_str() == "GET" {
+            ok["chip"] = c.chip.clone();
+        }
         let (code, body) = c.reply.clone().unwrap_or((200, ok.to_string()));
         let r = ResponseTemplate::new(code).set_body_string(body.clone());
         match c.sign {
@@ -72,6 +77,7 @@ impl Dev {
         let cfg = Wire(Arc::new(Mutex::new(Cfg {
             device_id: device_id.into(),
             build_id: "01".repeat(32),
+            chip: Value::Null,
             token: TOKEN,
             sign: Some(TOKEN),
             reply: None,
@@ -174,6 +180,18 @@ impl D {
 
     async fn upload(&self, bytes: Vec<u8>) -> Res {
         upload(&self.f, Some(&self.admin), Some("application/octet-stream"), Some("1"), Body::from(bytes)).await
+    }
+
+    /// Waits until the running manager has seen the device.
+    async fn seen(&self, id: i64) {
+        for _ in 0..100 {
+            let v = self.read("/api/devices").await;
+            if v["devices"].as_array().unwrap().iter().any(|x| x["id"] == id && x["online"] == true) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("never seen");
     }
 
     fn run_manager(&self) -> watch::Sender<bool> {
@@ -577,6 +595,7 @@ async fn update_is_accepted_and_uploads() {
     assert_eq!(d.add(&dev.addr()).await.status, StatusCode::CREATED);
     let id = d.f.store.devices().unwrap()[0].id;
     let uri = format!("/api/devices/{id}/update");
+    d.seen(id).await;
     is(&d.call("POST", &uri, json!({"build_id": build(1)})).await, 409, "the device already runs this build");
     let r = d.call("POST", &uri, json!({"build_id": build(2)})).await;
     assert_eq!((r.status, r.body.as_str()), (StatusCode::ACCEPTED, r#"{"ok":true}"#));
@@ -588,7 +607,7 @@ async fn update_is_accepted_and_uploads() {
 
 #[tokio::test]
 async fn update_refusals() {
-    let (d, dev) = (D::new().await, Dev::new(ID_B).await);
+    let (d, dev) = (D::new().await, Dev::new(ID_A).await);
     let id = d.row(&dev.addr(), Some(ID_A));
     let uri = format!("/api/devices/{id}/update");
     for bad in ["", "02", &"0G".repeat(32), &"AB".repeat(32), &"0".repeat(65)] {
@@ -599,8 +618,43 @@ async fn update_refusals() {
     // No task runs for it yet.
     is(&d.call("POST", &uri, json!({"build_id": build(2)})).await, 502, UNREACHABLE);
     let _stop = d.run_manager();
+    d.seen(id).await;
+    dev.set(|c| c.device_id = ID_B.into());
     is(&d.call("POST", &uri, json!({"build_id": build(2)})).await, 502, "a different device answers at this address");
     assert_eq!(d.f.store.device(id).unwrap().unwrap().pending_build, None);
+}
+
+#[tokio::test]
+async fn firmware_for_another_chip_is_refused_and_both_lists_show_the_chip() {
+    let (d, dev) = (D::new().await, Dev::new(ID_A).await);
+    dev.set(|c| c.chip = "esp32s3".into());
+    let mut s3 = image(3);
+    s3[12] = 9;
+    d.upload(image(2)).await;
+    d.upload(s3).await;
+    let id = d.row(&dev.addr(), Some(ID_A));
+    let _stop = d.run_manager();
+    d.seen(id).await;
+    assert_eq!(d.read("/api/devices").await["devices"][0]["status"]["chip"], "esp32s3");
+    let listed = d.read("/api/firmware").await;
+    let mut chips: Vec<_> = listed["firmware"].as_array().unwrap().iter().map(|f| (&f["build_id"], &f["chip"])).collect();
+    chips.sort_by_key(|c| c.0.as_str());
+    assert_eq!(chips, [(&json!(build(2)), &json!("esp32")), (&json!(build(3)), &json!("esp32s3"))]);
+    let n = dev.contacts().await;
+    let uri = format!("/api/devices/{id}/update");
+    is(&d.call("POST", &uri, json!({"build_id": build(2)})).await, 409, "this firmware is for a different chip");
+    assert_eq!(dev.contacts().await, n);
+    assert_eq!(d.f.store.device(id).unwrap().unwrap().pending_build, None);
+
+    let (d, dev) = (D::new().await, Dev::new(ID_A).await);
+    dev.set(|c| c.chip = "<b>raw</b>".into());
+    d.upload(image(2)).await;
+    let id = d.row(&dev.addr(), Some(ID_A));
+    let _stop = d.run_manager();
+    d.seen(id).await;
+    assert_eq!(d.read("/api/devices").await["devices"][0]["status"]["chip"], "", "not echoed");
+    let uri = format!("/api/devices/{id}/update");
+    is(&d.call("POST", &uri, json!({"build_id": build(2)})).await, 409, "the device's chip isn't known yet");
 }
 
 // ---- Firmware ----
@@ -614,10 +668,10 @@ async fn firmware_upload_list_and_delete() {
     let v: Value = serde_json::from_str(&r.body).unwrap();
     let at = v["uploaded_ms"].as_i64().unwrap();
     assert!(at > 1_000_000_000_000);
-    assert_eq!(v, json!({"build_id": build(2), "version": "0.1.0", "size": 300, "uploaded_ms": at}));
+    assert_eq!(v, json!({"build_id": build(2), "version": "0.1.0", "chip": "esp32", "size": 300, "uploaded_ms": at}));
     let listed = d.read("/api/firmware").await;
     assert_eq!(listed["firmware"][0]["build_id"], build(2));
-    assert_eq!(listed["firmware"][0].as_object().unwrap().len(), 4);
+    assert_eq!(listed["firmware"][0].as_object().unwrap().len(), 5);
     let uri = format!("/api/firmware/{}", build(2));
     let id = d.row("10.0.0.5", None);
     d.f.store.begin_update(id, &build(2), 1).unwrap();
@@ -744,14 +798,14 @@ async fn upload_content_type_matches_as_json_does() {
 #[tokio::test]
 async fn invalid_images_are_422_with_the_reason() {
     let d = D::new().await;
-    let mut s3 = image(2);
-    s3[12] = 9;
+    let mut c3 = image(2);
+    c3[12] = 5;
     let mut other = image(2);
     other[80] = b'x';
     for (bytes, text) in [
         (Vec::new(), "the file is not an ESP32 firmware image"),
         (b"hello".to_vec(), "the file is not an ESP32 firmware image"),
-        (s3, "the image is not for a classic ESP32"),
+        (c3, "the image is not for an ESP32 or ESP32-S3"),
         (other, "the image is not Shedwatch ESP32 firmware"),
     ] {
         is(&d.upload(bytes).await, 422, text);

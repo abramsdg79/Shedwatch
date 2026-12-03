@@ -3,6 +3,8 @@
 //! bounds-checked. The device checks the signature; this only stops files that
 //! are obviously not ours.
 
+use serde::Serialize;
+
 /// One OTA slot: the largest image the device accepts (`0x180000`).
 pub const MAX_IMAGE_BYTES: usize = 1_572_864;
 /// The project name every Shedwatch image carries.
@@ -18,8 +20,39 @@ const ELF_SHA: std::ops::Range<usize> = 176..208;
 /// The shortest input with every field above present.
 const MIN_LEN: usize = 208;
 
+/// The chips Shedwatch firmware is made for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Chip {
+    Esp32,
+    Esp32S3,
+}
+
+impl Chip {
+    pub const ALL: [Chip; 2] = [Chip::Esp32, Chip::Esp32S3];
+
+    /// The chip ID in an image's header.
+    pub fn from_id(id: u16) -> Option<Chip> {
+        match id {
+            0 => Some(Chip::Esp32),
+            9 => Some(Chip::Esp32S3),
+            _ => None,
+        }
+    }
+
+    /// The name in a device's status.
+    pub fn from_name(name: &str) -> Option<Chip> {
+        match name {
+            "esp32" => Some(Chip::Esp32),
+            "esp32s3" => Some(Chip::Esp32S3),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImageInfo {
+    pub chip: Chip,
     /// Printable ASCII (0x20..=0x7e) only, 1 to 31 bytes.
     pub version: String,
     /// 64 lowercase hex digits: the image's ELF SHA-256.
@@ -32,7 +65,7 @@ pub enum ImageError {
     TooLarge,
     #[error("the file is not an ESP32 firmware image")]
     NotImage,
-    #[error("the image is not for a classic ESP32")]
+    #[error("the image is not for an ESP32 or ESP32-S3")]
     WrongChip,
     #[error("the image is not Shedwatch ESP32 firmware")]
     WrongProject,
@@ -44,7 +77,7 @@ fn c_field(field: &[u8]) -> Option<&[u8]> {
     Some(&field[..end])
 }
 
-/// Checks `bytes` and returns the version and build ID. A version that is
+/// Checks `bytes` and returns the chip, version and build ID. A version that is
 /// unterminated, empty or containing any byte outside printable ASCII is
 /// `NotImage`: that also rules out control characters and look-alike or
 /// direction-changing Unicode (such as U+202E), so nothing odd can reach a
@@ -61,9 +94,7 @@ pub fn inspect(bytes: &[u8]) -> Result<ImageInfo, ImageError> {
         return Err(ImageError::NotImage);
     }
     let chip = u16::from_le_bytes(bytes[CHIP_ID_OFFSET..CHIP_ID_OFFSET + 2].try_into().unwrap());
-    if chip != 0 {
-        return Err(ImageError::WrongChip);
-    }
+    let chip = Chip::from_id(chip).ok_or(ImageError::WrongChip)?;
     if c_field(&bytes[PROJECT]) != Some(PROJECT_NAME.as_bytes()) {
         return Err(ImageError::WrongProject);
     }
@@ -71,6 +102,7 @@ pub fn inspect(bytes: &[u8]) -> Result<ImageInfo, ImageError> {
         .filter(|v| !v.is_empty() && v.iter().all(|b| (0x20..=0x7e).contains(b)))
         .ok_or(ImageError::NotImage)?;
     Ok(ImageInfo {
+        chip,
         version: String::from_utf8_lossy(version).into_owned(),
         build_id: bytes[ELF_SHA].iter().map(|b| format!("{b:02x}")).collect(),
     })
@@ -106,6 +138,17 @@ mod tests {
     }
 
     #[test]
+    fn the_chip_is_recorded() {
+        assert_eq!(inspect(&image()).unwrap().chip, Chip::Esp32);
+        let mut b = image();
+        b[12] = 9;
+        assert_eq!(inspect(&b).unwrap().chip, Chip::Esp32S3);
+        for (chip, name) in [(Chip::Esp32, "esp32"), (Chip::Esp32S3, "esp32s3")] {
+            assert_eq!(serde_json::to_value(chip).unwrap(), name);
+        }
+    }
+
+    #[test]
     fn each_error() {
         let mut b = image();
         b[0] = 0xE8;
@@ -113,10 +156,17 @@ mod tests {
         let mut b = image();
         b[32] ^= 1;
         assert_eq!(inspect(&b), Err(ImageError::NotImage));
+        for id in [2u8, 5, 13] {
+            let mut b = image();
+            b[12] = id; // S2, C3, C6
+            assert_eq!(inspect(&b), Err(ImageError::WrongChip), "{id}");
+        }
+        assert_eq!(ImageError::WrongChip.to_string(), "the image is not for an ESP32 or ESP32-S3");
         let mut b = image();
-        b[12] = 9; // ESP32-S3
+        b[13] = 1;
         assert_eq!(inspect(&b), Err(ImageError::WrongChip));
         let mut b = image();
+        b[12] = 9;
         b[13] = 1;
         assert_eq!(inspect(&b), Err(ImageError::WrongChip));
         let mut b = image();

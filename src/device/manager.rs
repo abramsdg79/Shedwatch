@@ -37,6 +37,7 @@ use tracing::Instrument;
 
 use super::client::{DeviceClient, DeviceError};
 use super::files::{FirmwareFile, FirmwareFiles};
+use super::image::{Chip, inspect};
 use super::proto::{DeviceStatus, FwState, Token, UpdateInfo, UpdateResult, is_hex64};
 use crate::store::{DeviceRow, Store};
 
@@ -165,11 +166,24 @@ pub enum StartError {
     Offline,
     #[error("a different device answers at this address")]
     WrongDevice,
+    #[error("this firmware is for a different chip")]
+    WrongChip,
+    #[error("the device's chip isn't known yet")]
+    UnknownChip,
     #[error("the device already runs this build")]
     AlreadyRunning,
     /// The database or the firmware folder failed; the details are logged.
     #[error("internal error")]
     Internal,
+}
+
+/// Firmware goes only to a device known to have its chip.
+fn check_chip(image: Chip, device: Option<Chip>) -> Result<(), StartError> {
+    match device {
+        Some(c) if c == image => Ok(()),
+        Some(_) => Err(StartError::WrongChip),
+        None => Err(StartError::UnknownChip),
+    }
 }
 
 /// What deleting a firmware file did.
@@ -610,12 +624,17 @@ impl DeviceManager {
         }
         // Checked before the device is bothered; read again when the update begins.
         let (files, build) = (self.files.clone(), build_id.to_string());
-        let found = tokio::task::spawn_blocking(move || files.read(&build).map(drop)).await.map_err(internal)?;
-        if let Err(e) = found {
-            tracing::info!(device = id, "update not started: {e:#}");
-            return Err(StartError::NoFirmware);
-        }
-        let commands = self.commands(&row).await?;
+        let found = tokio::task::spawn_blocking(move || anyhow::Ok(inspect(&files.read(&build)?)?.chip)).await;
+        let chip = match found.map_err(internal)? {
+            Ok(chip) => chip,
+            Err(e) => {
+                tracing::info!(device = id, "update not started: {e:#}");
+                return Err(StartError::NoFirmware);
+            }
+        };
+        let (slot, commands) = self.commands(&row).await?;
+        let seen = lock(&slot.live).status.as_ref().and_then(DeviceStatus::chip);
+        check_chip(chip, seen)?;
         let (reply, mut answer) = oneshot::channel();
         let attempt = Arc::new(Attempt::default());
         commands
@@ -632,17 +651,18 @@ impl DeviceManager {
         }
     }
 
-    /// The device task's command channel. A device added or edited a moment ago
+    /// The device's slot and its task's command channel. A device added or edited a moment ago
     /// may not have its task yet, so wait up to 2 s.
-    async fn commands(&self, row: &DeviceRow) -> Result<mpsc::Sender<StartCmd>, StartError> {
+    async fn commands(&self, row: &DeviceRow) -> Result<(Arc<Slot>, mpsc::Sender<StartCmd>), StartError> {
         for _ in 0..40 {
             let slot = lock(&self.slots).get(&row.id).filter(|s| s.is_for(row)).cloned();
             if let Some(slot) = slot {
                 if slot.busy.load(Ordering::SeqCst) {
                     return Err(StartError::Busy);
                 }
-                if let Some(tx) = lock(&slot.commands).clone() {
-                    return Ok(tx);
+                let tx = lock(&slot.commands).clone();
+                if let Some(tx) = tx {
+                    return Ok((slot, tx));
                 }
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1036,8 +1056,9 @@ impl DeviceTask {
         let now_ms = (m.now_ms)();
         let begun = {
             let (files, store, slot) = (m.files.clone(), m.store.clone(), self.slot.clone());
-            let (build, device_id, attempt) = (build.to_string(), status.device_id.clone(), attempt.clone());
-            m.with_files(move || begin(&store, &files, &slot, id, &build, &device_id, now_ms, &attempt)).await
+            let (build, attempt) = (build.to_string(), attempt.clone());
+            let (device_id, chip) = (status.device_id.clone(), status.chip());
+            m.with_files(move || begin(&store, &files, &slot, id, &build, &device_id, chip, now_ms, &attempt)).await
         };
         match begun.map_err(internal)? {
             Begin::Started(image) => {
@@ -1099,7 +1120,8 @@ enum Begin {
 
 /// Starts the update in the store if nothing changed since the status was
 /// checked. Runs with the firmware lock held, which also makes the check for
-/// another entry for the same board safe.
+/// another entry for the same board safe, and means that the image checked
+/// against the device's chip is the one sent.
 #[allow(clippy::too_many_arguments)]
 fn begin(
     store: &Store,
@@ -1108,6 +1130,7 @@ fn begin(
     id: i64,
     build: &str,
     device_id: &str,
+    chip: Option<Chip>,
     now_ms: i64,
     attempt: &Attempt,
 ) -> anyhow::Result<Begin> {
@@ -1115,6 +1138,10 @@ fn begin(
         return Ok(Begin::Refused(StartError::Busy));
     }
     let Ok(image) = files.read(build) else { return Ok(Begin::Refused(StartError::NoFirmware)) };
+    let Ok(info) = inspect(&image) else { return Ok(Begin::Refused(StartError::NoFirmware)) };
+    if let Err(e) = check_chip(info.chip, chip) {
+        return Ok(Begin::Refused(e));
+    }
     let taken = |r: &DeviceRow| r.id != id && r.device_id.as_deref() == Some(device_id) && r.pending_build.is_some();
     if store.devices()?.iter().any(taken) {
         return Ok(Begin::Refused(StartError::Busy));

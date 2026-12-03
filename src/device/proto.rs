@@ -4,9 +4,11 @@
 
 use argon2::password_hash::rand_core::{OsRng, RngCore};
 use hmac::{Hmac, Mac};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
 use std::fmt::Write;
+
+use super::image::Chip;
 
 /// The device's secret: the 32 bytes behind `sw1_` + 64 lowercase hex.
 /// Deliberately not `Clone`, and its `Debug` shows nothing.
@@ -166,7 +168,8 @@ pub struct UpdateInfo {
     pub result: UpdateResult,
 }
 
-/// `GET /api/v1/status`. Extra fields are ignored; missing ones are an error.
+/// `GET /api/v1/status`. Extra fields are ignored; missing ones are
+/// an error, except those with a default, which older firmware doesn't send.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct DeviceStatus {
     pub device_id: String,
@@ -182,6 +185,30 @@ pub struct DeviceStatus {
     pub reset_reason: String,
     pub rssi: i32,
     pub heap_free: u64,
+    /// `None` only if not sent. Empty if sent but not a chip name at all.
+    #[serde(default, deserialize_with = "chip_text", skip_serializing_if = "Option::is_none")]
+    pub chip: Option<String>,
+    /// 0 if the device doesn't know, as with `log_bytes`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flash_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_bytes: Option<u64>,
+}
+
+impl DeviceStatus {
+    /// `None` if it isn't a chip this build knows. Firmware that doesn't send it
+    /// is only made for the classic ESP32.
+    pub fn chip(&self) -> Option<Chip> {
+        self.chip.as_deref().map_or(Some(Chip::Esp32), Chip::from_name)
+    }
+}
+
+/// Up to 16 of `[a-z0-9]`; anything else becomes empty, which is no chip's name
+/// and, unlike `None`, doesn't stand for a classic ESP32.
+fn chip_text<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    let ok = |s: &&str| s.len() <= 16 && s.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit());
+    let v = serde_json::Value::deserialize(d)?;
+    Ok(Some(v.as_str().filter(ok).unwrap_or_default().to_string()))
 }
 
 #[cfg(test)]
@@ -296,6 +323,57 @@ mod tests {
         assert_eq!(s.update.result, UpdateResult::None);
         assert_eq!(s.rssi, -61);
         assert_eq!(s.heap_free, 100000);
+    }
+
+    fn with_chip(chip: Value) -> DeviceStatus {
+        let mut v: Value = serde_json::from_str(STATUS).unwrap();
+        v["chip"] = chip;
+        serde_json::from_value(v).unwrap()
+    }
+
+    #[test]
+    fn a_status_without_the_chip_is_a_classic_esp32() {
+        let s: DeviceStatus = serde_json::from_str(STATUS).unwrap();
+        assert_eq!(s.chip(), Some(Chip::Esp32));
+        assert_eq!((&s.chip, s.flash_bytes, s.log_bytes), (&None, None, None));
+        let v = serde_json::to_value(&s).unwrap();
+        assert!(v.get("chip").is_none() && v.get("flash_bytes").is_none() && v.get("log_bytes").is_none());
+    }
+
+    #[test]
+    fn chip_and_sizes_are_read_and_shown() {
+        let mut v: Value = serde_json::from_str(STATUS).unwrap();
+        v["chip"] = "esp32s3".into();
+        v["flash_bytes"] = 16_777_216u64.into();
+        v["log_bytes"] = 0.into();
+        let s: DeviceStatus = serde_json::from_value(v.clone()).unwrap();
+        assert_eq!(s.chip(), Some(Chip::Esp32S3));
+        assert_eq!(serde_json::to_value(&s).unwrap(), v);
+        assert_eq!(with_chip("esp32".into()).chip(), Some(Chip::Esp32));
+    }
+
+    #[test]
+    fn an_unknown_chip_is_shown_but_not_known() {
+        for c in ["esp32c3", "a234567890123456"] {
+            let s = with_chip(c.into());
+            assert_eq!(s.chip(), None);
+            assert_eq!(serde_json::to_value(&s).unwrap()["chip"], c);
+        }
+    }
+
+    #[test]
+    fn an_invalid_chip_is_unknown_and_not_echoed() {
+        let long = "a".repeat(17);
+        for c in [long.as_str(), "", "ESP32", "esp32-s3", "<b>", " esp32", "ésp32", "esp32 "] {
+            let s = with_chip(c.into());
+            assert_eq!(s.chip(), None, "{c:?}");
+            assert_eq!(serde_json::to_value(&s).unwrap()["chip"], "", "{c:?}");
+        }
+        // Reported, but not as text: not the same as not reported.
+        for c in [Value::Null, 9.into(), serde_json::json!({"x": 1})] {
+            let s = with_chip(c);
+            assert_eq!((s.chip(), s.chip.as_deref()), (None, Some("")));
+        }
     }
 
     #[test]
