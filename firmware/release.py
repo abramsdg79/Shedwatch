@@ -1,6 +1,6 @@
 """The steps behind release.sh and release.ps1: checks that this commit may be
-released, builds and signs it with build.sh or build.ps1, checks the result and
-writes dist-release/shedwatch-esp32-<version>.zip.
+released, builds and signs it for both chips with build.sh or build.ps1, checks
+the results and writes dist-release/shedwatch-<chip>-<version>.zip.
 
 It only prints the command that publishes. It makes no network calls and never
 creates, copies or prints a private key. Needs Python 3.10 or later, git, Docker
@@ -17,12 +17,14 @@ import struct
 import subprocess
 import sys
 import zipfile
+import zlib
+from dataclasses import dataclass
 from pathlib import Path
 
 try:
     from cryptography.exceptions import InvalidSignature
     from cryptography.hazmat.primitives import hashes, serialization
-    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa
     from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
 except ImportError:
     sys.exit("The Python package `cryptography` is missing. Install the flash tool: "
@@ -32,22 +34,37 @@ ROOT = Path(os.path.abspath(__file__)).parent  # not resolved: see check_folder
 sys.path.insert(0, str(ROOT / "tools"))
 sys.dont_write_bytecode = True  # nothing new in the tree that was checked
 
-from shedwatch_esp32 import bundle  # noqa: E402
+from shedwatch_esp32 import bundle, layouts  # noqa: E402
 
-PROJECT = "shedwatch-esp32"
+PROJECT = "shedwatch-esp32"  # on both chips
 APP = bundle.APP
-FILES = (bundle.MANIFEST, *bundle.REQUIRED)
-PUBLIC_KEY = "keys/release_public.pem"
-CLEANED = ("build", "dist", "dist-release")
-# What builds and tests leave in firmware/. None of it is read by a build: `build` and `dist` are deleted first,
-# and build-key is written anew. Everything else that Git ignores there might be.
+FILES = (bundle.MANIFEST, *bundle.REQUIRED, *map(bundle.table_name, bundle.EXTRA_LAYOUTS))
+
+
+@dataclass(frozen=True)
+class Target:
+    option: str  # names its private key
+    public: str  # its committed public key
+    build: str
+    dist: str
+    key_kind: str
+
+
+TARGETS = {
+    "esp32": Target("--key", "keys/release_public.pem", "build", "dist", "an ECDSA P-256"),
+    "esp32s3": Target("--key-esp32s3", "keys/release_public_esp32s3.pem", "build-esp32s3", "dist-esp32s3", "an RSA-3072"),
+}
+CLEANED = (*(t.build for t in TARGETS.values()), *(t.dist for t in TARGETS.values()), "dist-release")
+# What builds and tests leave in firmware/. None of it is read by a build: its `build` and `dist` folders are deleted
+# first, and build-key is written anew. Everything else that Git ignores there might be.
 OUTPUTS = re.compile(
-    r"(build|dist)(-[a-z0-9_]+)?/.*"
+    r"(build|dist)(-esp32s3)?(-[a-z0-9_]+)?/.*"
     r"|(.*/)?__pycache__/[^/]+\.pyc"
     r"|tools/(build|\.pytest_cache|shedwatch_esp32\.egg-info)/.*",
     re.DOTALL,
 )
 SIGNATURE_LEN = 68  # ECDSA v1: a zero version word, r, s
+SECTOR = 4096  # RSA v2: the last sector is one signature block, then 0xFF
 
 
 class Refused(Exception):
@@ -108,28 +125,35 @@ def raw_point(public):
     return n.x.to_bytes(32, "big") + n.y.to_bytes(32, "big")
 
 
-def need_p256(key, what):
-    if not isinstance(getattr(key, "curve", None), ec.SECP256R1):
-        raise Refused(f"{what} isn't an ECDSA P-256 key.")
+def need_kind(key, chip, what):
+    if chip == "esp32":
+        ok = isinstance(getattr(key, "curve", None), ec.SECP256R1)
+    else:
+        public = key.public_key() if isinstance(key, rsa.RSAPrivateKey) else key
+        ok = isinstance(public, rsa.RSAPublicKey) and public.key_size == 3072 and public.public_numbers().e == 65537
+    if not ok:
+        raise Refused(f"{what} isn't {TARGETS[chip].key_kind} key.")
     return key
 
 
-def load_public(root):
+def load_public(root, chip):
+    name = f"firmware/{TARGETS[chip].public}"
     try:
-        data = (root / PUBLIC_KEY).read_bytes()
+        data = (root / TARGETS[chip].public).read_bytes()
     except OSError:
-        raise Refused(f"firmware/{PUBLIC_KEY} is missing. See firmware/keys/README.md.") from None
+        raise Refused(f"{name} is missing. See firmware/keys/README.md.") from None
     try:
         key = serialization.load_pem_public_key(data)
     except Exception:
-        raise Refused(f"firmware/{PUBLIC_KEY} isn't a PEM public key.") from None
-    return need_p256(key, f"firmware/{PUBLIC_KEY}")
+        raise Refused(f"{name} isn't a PEM public key.") from None
+    return need_kind(key, chip, name)
 
 
-def load_private(root, path):
+def load_private(root, chip, path):
     """Its public half. The private key itself isn't kept."""
+    option = TARGETS[chip].option
     if not path.is_file():
-        raise Refused("There is no file at the --key path. This script never creates a key; "
+        raise Refused(f"There is no file at the {option} path. This script never creates a key; "
                       "see firmware/keys/README.md.")
     top = Path(git(root, "rev-parse", "--show-toplevel")).resolve()
     if path.resolve().is_relative_to(top):
@@ -137,40 +161,40 @@ def load_private(root, path):
     try:
         key = serialization.load_pem_private_key(path.read_bytes(), password=None)
     except Exception:  # no details: they could quote the file
-        raise Refused("The --key file isn't an unencrypted PEM private key.") from None
-    return need_p256(key, "The --key file").public_key()
+        raise Refused(f"The {option} file isn't an unencrypted PEM private key.") from None
+    return need_kind(key, chip, f"The {option} file").public_key()
 
 
-def check_key(root, key):
-    public = load_public(root)
-    if raw_point(load_private(root, key)) != raw_point(public):
-        raise Refused(f"The private key doesn't belong to firmware/{PUBLIC_KEY}. Devices with release firmware would "
-                      "refuse this build.")
+def check_key(root, chip, path):
+    public = load_public(root, chip)
+    if load_private(root, chip, path).public_numbers() != public.public_numbers():
+        raise Refused(f"The private key doesn't belong to firmware/{TARGETS[chip].public}. Devices with release firmware "
+                      "would refuse this build.")
     return public
 
 
-def write_public(root, key):
-    out = root / PUBLIC_KEY
-    public = load_private(root, key)
+def write_public(root, chip, path):
+    name = TARGETS[chip].public
+    public = load_private(root, chip, path)
     try:
-        f = open(out, "xb")
+        f = open(root / name, "xb")
     except FileExistsError:
-        raise Refused(f"firmware/{PUBLIC_KEY} already exists. Replacing it would lock out devices that run release "
+        raise Refused(f"firmware/{name} already exists. Replacing it would lock out devices that run release "
                       "firmware; see firmware/keys/README.md.") from None
     with f:
         f.write(public.public_bytes(serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo))
-    print(f"Wrote firmware/{PUBLIC_KEY}. Commit it; keep the private key out of the repository.")
+    print(f"Wrote firmware/{name}. Commit it; keep the private key out of the repository.")
 
 
 # ---- build and check ----
 
-def run_build(root, key):
+def run_build(root, chip, key):
     if os.name == "nt":
         cmd = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(root / "build.ps1")]
     else:
         cmd = ["bash", str(root / "build.sh")]
-    if subprocess.run([*cmd, "--key", str(key)]).returncode:
-        raise Refused("The build failed.")
+    if subprocess.run([*cmd, "--chip", chip, "--key", str(key)]).returncode:
+        raise Refused(f"The {chip} build failed.")
 
 
 def is_link(path):
@@ -211,7 +235,7 @@ def clean(root, name):
         raise Refused(f"Can't delete {folder}: {e.strerror}. Delete it by hand and try again.") from None
 
 
-def verify_signature(image, public):
+def verify_signature_v1(image, public):
     body, block = image[:-SIGNATURE_LEN], image[-SIGNATURE_LEN:]
     try:
         if len(block) != SIGNATURE_LEN or block[:4] != bytes(4):
@@ -219,10 +243,38 @@ def verify_signature(image, public):
         r, s = int.from_bytes(block[4:36], "big"), int.from_bytes(block[36:], "big")
         public.verify(encode_dss_signature(r, s), body, ec.ECDSA(hashes.SHA256()))
     except InvalidSignature:
-        raise Refused(f"The app's signature doesn't verify against firmware/{PUBLIC_KEY}.") from None
+        raise Refused(f"The app's signature doesn't verify against firmware/{TARGETS['esp32'].public}.") from None
     # What a device checks its next update against
     if raw_point(public) not in body:
-        raise Refused(f"The app doesn't contain the key in firmware/{PUBLIC_KEY}.")
+        raise Refused(f"The app doesn't contain the key in firmware/{TARGETS['esp32'].public}.")
+
+
+def signature_block(image_digest, public, signature):
+    """The block ESP-IDF expects, with everything worked out from the key: numbers are little-endian, and the third
+    and fourth are for the chip's RSA hardware."""
+    n, e = public.public_numbers().n, public.public_numbers().e
+    block = struct.pack("<BBxx32s384sI384sI384s", 0xE7, 2, image_digest, n.to_bytes(384, "little"), e,
+                        ((1 << 6144) % n).to_bytes(384, "little"), -pow(n, -1, 1 << 32) % (1 << 32), signature)
+    return block + struct.pack("<I", zlib.crc32(block)) + bytes(16)
+
+
+def verify_signature_v2(image, public):
+    """Against the committed key. A device checks its next update against the key in this block, so every byte of it
+    must be right."""
+    body, sector = image[:-SECTOR], image[-SECTOR:]
+    signature = sector[812:1196]
+    try:
+        if not body or len(image) % SECTOR:
+            raise InvalidSignature
+        expected = signature_block(hashlib.sha256(body).digest(), public, signature)
+        if sector != expected.ljust(SECTOR, b"\xff"):
+            raise InvalidSignature
+        public.verify(signature[::-1], body, padding.PSS(padding.MGF1(hashes.SHA256()), 32), hashes.SHA256())
+    except InvalidSignature:
+        raise Refused(f"The app's signature doesn't verify against firmware/{TARGETS['esp32s3'].public}.") from None
+
+
+VERIFY = {"esp32": verify_signature_v1, "esp32s3": verify_signature_v2}
 
 
 def describe_app(image):
@@ -236,7 +288,7 @@ def describe_app(image):
     return text(project), text(version), elf_sha.hex()
 
 
-def check_bundle(path, public, version, label):
+def check_bundle(path, chip, public, version, label):
     """The checks the flash tool makes, and that this is the build of this commit."""
     try:
         b = bundle.load(path)
@@ -246,10 +298,14 @@ def check_bundle(path, public, version, label):
         raise Refused(f"{path.name} holds {b.project} {b.version}, not {PROJECT} {version}.")
     if b.git != label:
         raise Refused(f"{path.name} was built from git {b.git}, but HEAD is {label}.")
+    if b.chip != chip:
+        raise Refused(f"{path.name} is for {b.chip}, not {chip}.")
+    if set(b.layouts) != set(layouts.BY_NAME):
+        raise Refused(f"{path.name} doesn't list all the layouts.")
     image = next(f.data for f in b.files if f.name == APP)
     if describe_app(image) != (b.project, b.version, b.build_id):
         raise Refused(f"{path.name}: the app isn't the one its manifest describes.")
-    verify_signature(image, public)
+    VERIFY[chip](image, public)
     return b
 
 
@@ -266,12 +322,12 @@ def write_zip(dist, out):
             z.writestr(info, (dist / name).read_bytes())
 
 
-def check_zip(path, public, version, label):
+def check_zip(path, chip, public, version, label):
     with zipfile.ZipFile(path) as z:
         names = z.namelist()
     if sorted(names) != sorted(FILES):
         raise Refused(f"{path.name} must hold exactly {', '.join(sorted(FILES))}; it holds {', '.join(names)}.")
-    return check_bundle(path, public, version, label)
+    return check_bundle(path, chip, public, version, label)
 
 
 def quote(text):
@@ -284,61 +340,78 @@ def quote(text):
     return f"'{text}'"
 
 
-def publish_command(root, version, out):
+def publish_command(root, version, outs):
     # No empty argument: Windows PowerShell drops it
     return " ".join([
-        "gh release create", f"v{version}", *map(quote, (out, root.parent / "NOTICE", root / "THIRD-PARTY-LICENSES.txt")),
+        "gh release create", f"v{version}", *map(quote, (*outs, root.parent / "NOTICE", root / "THIRD-PARTY-LICENSES.txt")),
         "--verify-tag", "--title", quote(f"ESP32 firmware {version}"),
-        "--notes", quote("Firmware for classic ESP32 boards. See docs/esp32.md."),
+        "--notes", quote("Firmware for classic ESP32 and ESP32-S3 boards. See docs/esp32.md."),
     ])
 
 
-def release(root, key, build=run_build):
+def release(root, keys, build=run_build):
+    """Both chips or nothing. `keys` is the private key's path per chip."""
     for name in CLEANED:  # all of them, before anything is deleted
         check_folder(root, name)
     version, label = check_tree(root)
-    public = check_key(root, key)
+    publics = {chip: check_key(root, chip, keys[chip]) for chip in TARGETS}
     check_ignored(root)
 
     # Nothing from an earlier build may end up in a release.
     for name in CLEANED:
         clean(root, name)
-    dist, out_dir = root / "dist", root / "dist-release"
-    build(root, key)
+    out_dir = root / "dist-release"
+    for chip in TARGETS:
+        build(root, chip, keys[chip])
 
     if check_tree(root) != (version, label):
         raise Refused("HEAD changed during the build.")
     check_ignored(root)
-    if not dist.is_dir():
-        raise Refused("The build left no dist folder.")
+    for target in TARGETS.values():
+        if not (root / target.dist).is_dir():
+            raise Refused(f"The build left no {target.dist} folder.")
     out_dir.mkdir()
-    part = out_dir / "unchecked.zip"
+    parts = {chip: out_dir / f"unchecked-{chip}.zip" for chip in TARGETS}
+    outs = {chip: out_dir / f"shedwatch-{chip}-{version}.zip" for chip in TARGETS}
+    bundles = {}
     try:
-        write_zip(dist, part)
-        b = check_zip(part, public, version, label)
+        for chip, part in parts.items():
+            write_zip(root / TARGETS[chip].dist, part)
+            bundles[chip] = check_zip(part, chip, publics[chip], version, label)
+        for chip, part in parts.items():
+            part.rename(outs[chip])
     except BaseException:
-        part.unlink(missing_ok=True)
+        for path in (*parts.values(), *outs.values()):
+            path.unlink(missing_ok=True)
         raise
-    out = out_dir / f"{PROJECT}-{version}.zip"
-    part.rename(out)
 
-    print(f"\nWrote {out}")
-    print(f"build {b.build_id}, git {label}")
-    print(f"ZIP SHA-256 {hashlib.sha256(out.read_bytes()).hexdigest()}")
+    for chip, out in outs.items():
+        print(f"\nWrote {out}")
+        print(f"build {bundles[chip].build_id}, git {label}")
+        print(f"ZIP SHA-256 {hashlib.sha256(out.read_bytes()).hexdigest()}")
     print("\nNothing has been published. To publish, push the tag, then run this from inside the repository:\n")
-    print(publish_command(root, version, out))
-    return out
+    print(publish_command(root, version, outs.values()))
+    return list(outs.values())
 
 
 def main(argv=None):
-    p = argparse.ArgumentParser(prog="release", allow_abbrev=False, description="Build a firmware release.")
-    p.add_argument("--key", required=True, type=Path, help="the private release key, outside the repository")
-    p.add_argument("--write-public-key", action="store_true",
-                   help=f"only write firmware/{PUBLIC_KEY} from the private key, if it doesn't exist")
+    p = argparse.ArgumentParser(prog="release", allow_abbrev=False, description="Build a firmware release for both chips.")
+    p.add_argument("--key", type=Path, dest="esp32", metavar="PATH",
+                   help="the classic ESP32's private release key, outside the repository")
+    p.add_argument("--key-esp32s3", type=Path, dest="esp32s3", metavar="PATH", help="the ESP32-S3's")
+    p.add_argument("--write-public-key", choices=list(TARGETS),
+                   help="only write that chip's public key file from its private key, if it doesn't exist")
     args = p.parse_args(argv)
-    key = Path(os.path.abspath(args.key.expanduser()))
+    wanted = [args.write_public_key] if args.write_public_key else list(TARGETS)
+    missing = [TARGETS[chip].option for chip in wanted if getattr(args, chip) is None]
+    if missing:
+        p.error(f"the following arguments are required: {', '.join(missing)}")
+    keys = {chip: Path(os.path.abspath(getattr(args, chip).expanduser())) for chip in wanted}
     try:
-        write_public(ROOT, key) if args.write_public_key else release(ROOT, key)
+        if args.write_public_key:
+            write_public(ROOT, args.write_public_key, keys[args.write_public_key])
+        else:
+            release(ROOT, keys)
     except Refused as e:
         sys.exit(f"Refused: {e}")
 
