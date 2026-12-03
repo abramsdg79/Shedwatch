@@ -5,7 +5,7 @@ import zipfile
 from pathlib import Path
 
 import pytest
-from bundles import make_files, make_manifest, write_dir, write_zip
+from bundles import app_image, make_files, make_manifest, table, write_dir, write_zip
 
 from shedwatch_esp32 import bundle
 from shedwatch_esp32.bundle import BundleError
@@ -14,6 +14,7 @@ from shedwatch_esp32.bundle import BundleError
 def test_loads_dir_and_zip(tmp_path):
     for b in (bundle.load(write_dir(tmp_path / "d")), bundle.load(write_zip(tmp_path / "b.zip"))):
         assert b.version == "0.1.0" and b.chip == "esp32"
+        assert b.files[1].data == table("4mb")
         assert [f.name for f in b.files] == [
             "bootloader.bin", "partition-table.bin", "ota_data_initial.bin", "shedwatch-esp32.bin"]
         assert [f.offset for f in b.files] == [0x1000, 0x8000, 0xF000, 0x20000]
@@ -43,7 +44,7 @@ def test_wrong_size(tmp_path):
         bundle.load(d)
 
 
-@pytest.mark.parametrize("chip", ["esp32s3", "ESP32", "", None, "esp32c3"])
+@pytest.mark.parametrize("chip", ["ESP32", "esp32s2", "", None, "esp32c3"])
 def test_wrong_chip(tmp_path, chip):
     d = bad_manifest(tmp_path, lambda m: m.__setitem__("chip", chip))
     with pytest.raises(BundleError, match="chip"):
@@ -374,9 +375,9 @@ def _deflated_zip(path):
     import random
     rnd = random.Random(7)
     words = [bytes(rnd.randrange(256) for _ in range(6)) for _ in range(12)]
-    files = {n: b"".join(rnd.choice(words) for _ in range(size // 6)) for n, _, size in
-             [("bootloader.bin", 0, 3000), ("partition-table.bin", 0, 3072),
-              ("ota_data_initial.bin", 0, 8192), ("shedwatch-esp32.bin", 0, 6000)]}
+    random_bytes = lambda size: b"".join(rnd.choice(words) for _ in range(size // 6))
+    files = {**make_files(layouts=()), "bootloader.bin": random_bytes(3000), "ota_data_initial.bin": random_bytes(8190),
+             "shedwatch-esp32.bin": app_image()[:24] + random_bytes(6000)}
     # the sizes differ from bundles.make_files, so build the manifest from these
     manifest = make_manifest(files)
     with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
@@ -473,3 +474,145 @@ def test_unreadable_file_in_a_folder(tmp_path, monkeypatch):
     monkeypatch.setattr(builtins, "open", deny)
     with pytest.raises(BundleError, match="bootloader.bin"):
         bundle.load(d)
+
+
+# ---- chips and layouts ----
+
+def load_s3(tmp_path, mutate=None, **kw):
+    files = make_files("esp32s3", **kw)
+    m = make_manifest(files, "esp32s3")
+    if mutate:
+        mutate(m, files)
+    return bundle.load(write_dir(tmp_path / "d", files, m))
+
+
+def test_an_old_classic_manifest_without_layouts_loads_as_4mb_only(tmp_path):
+    files = make_files(layouts=())
+    m = make_manifest(files)
+    assert "layouts" not in m
+    b = bundle.load(write_dir(tmp_path / "d", files, m))
+    assert list(b.layouts) == ["4mb"] and b.layouts["4mb"].name == "partition-table.bin"
+    assert b.files_for("4mb") == b.files
+
+
+def test_a_bundle_with_all_three_layouts(tmp_path):
+    b = bundle.load(write_zip(tmp_path / "b.zip"))
+    assert list(b.layouts) == ["4mb", "8mb", "16mb"]
+    assert [b.layouts[k].data for k in b.layouts] == [table("4mb"), table("8mb"), table("16mb")]
+    assert {f.offset for f in b.layouts.values()} == {0x8000}
+    files = b.files_for("16mb")
+    assert [f.name for f in files] == [
+        "bootloader.bin", "partition-table-16mb.bin", "ota_data_initial.bin", "shedwatch-esp32.bin"]
+    assert files[1].data == table("16mb") and files[0] == b.files[0] and files[3] == b.files[3]
+    with pytest.raises(KeyError):
+        b.files_for("2mb")
+
+
+def test_s3_loads_with_its_bootloader_at_zero(tmp_path):
+    b = load_s3(tmp_path)
+    assert b.chip == "esp32s3" and [f.offset for f in b.files] == [0x0, 0x8000, 0xF000, 0x20000]
+    assert list(b.layouts) == ["4mb", "8mb", "16mb"]
+
+
+def test_s3_with_the_bootloader_at_0x1000_is_refused(tmp_path):
+    with pytest.raises(BundleError, match="belongs at 0x0"):
+        load_s3(tmp_path, lambda m, f: m["files"][0].__setitem__("offset", 0x1000))
+
+
+def test_classic_with_the_bootloader_at_zero_is_refused(tmp_path):
+    files = make_files()
+    m = make_manifest(files)
+    m["files"][0]["offset"] = 0
+    with pytest.raises(BundleError, match="belongs at 0x1000"):
+        bundle.load(write_dir(tmp_path / "d", files, m))
+
+
+@pytest.mark.parametrize("chip", ["esp32c3", "esp32s2", "esp32s3 "])
+def test_other_chips_are_refused(tmp_path, chip):
+    files = make_files()
+    with pytest.raises(BundleError, match="chip"):
+        bundle.load(write_dir(tmp_path / "d", files, make_manifest(files, **{"chip": chip})))
+
+
+def test_s3_bootloader_reaching_the_table_is_refused(tmp_path):
+    def grow(m, files):
+        files["bootloader.bin"] = b"\x01" * 0x8001
+        m["files"][0].update(size=0x8001, sha256=hashlib.sha256(files["bootloader.bin"]).hexdigest())
+
+    with pytest.raises(BundleError, match="overlap"):
+        load_s3(tmp_path, grow)
+
+
+def test_a_table_that_isnt_the_layout_it_claims_is_refused(tmp_path):
+    def swap(m, files):
+        files["partition-table-8mb.bin"] = table("16mb")
+        entry = next(e for e in m["layouts"] if e["layout"] == "8mb")
+        entry["sha256"] = hashlib.sha256(table("16mb")).hexdigest()
+
+    with pytest.raises(BundleError, match="8mb"):
+        load_s3(tmp_path, swap)
+
+
+def test_the_main_table_must_be_the_4mb_one(tmp_path):
+    files = make_files(layouts=())
+    files["partition-table.bin"] = table("8mb")
+    with pytest.raises(BundleError, match="4mb"):
+        bundle.load(write_dir(tmp_path / "d", files))
+
+
+def test_duplicate_unknown_and_4mb_layouts_are_refused(tmp_path):
+    for mutate in (
+        lambda m: m["layouts"].append(dict(m["layouts"][0])),
+        lambda m: m["layouts"][0].__setitem__("layout", "32mb"),
+        lambda m: m["layouts"][0].update(layout="4mb", name="partition-table.bin"),
+        lambda m: m["layouts"][0].__setitem__("name", "partition-table-16mb.bin"),
+        lambda m: m.__setitem__("layouts", {}),
+        lambda m: m["layouts"].append("8mb"),
+    ):
+        files = make_files()
+        m = make_manifest(files)
+        mutate(m)
+        with pytest.raises(BundleError):
+            bundle.load(write_dir(tmp_path / "d", files, m))
+
+
+def test_a_layout_with_a_wrong_sha256_is_refused(tmp_path):
+    files = make_files()
+    d = write_dir(tmp_path / "d", files)
+    (d / "partition-table-8mb.bin").write_bytes(table("8mb")[:-1] + b"\x00")
+    with pytest.raises(BundleError, match="SHA-256|size"):
+        bundle.load(d)
+    m = make_manifest(files)
+    m["layouts"][0]["sha256"] = "0" * 64
+    with pytest.raises(BundleError, match="SHA-256"):
+        bundle.load(write_dir(tmp_path / "e", files, m))
+
+
+def test_a_listed_layout_file_that_is_missing_is_refused(tmp_path):
+    d = write_dir(tmp_path / "d")
+    (d / "partition-table-16mb.bin").unlink()
+    with pytest.raises(BundleError, match="partition-table-16mb.bin"):
+        bundle.load(d)
+
+
+@pytest.mark.parametrize("chip, other", [("esp32", "esp32s3"), ("esp32s3", "esp32")])
+def test_an_app_for_another_chip_than_the_manifest_is_refused(tmp_path, chip, other):
+    files = {**make_files(chip), "shedwatch-esp32.bin": app_image(other)}
+    with pytest.raises(BundleError, match="app"):
+        bundle.load(write_dir(tmp_path / "d", files, make_manifest(files, chip)))
+
+
+@pytest.mark.parametrize("app", [b"", b"\xe9" + bytes(5), b"\x00" + bytes(40)])
+def test_an_app_without_a_header_is_refused(tmp_path, app):
+    files = {**make_files(), "shedwatch-esp32.bin": app}
+    with pytest.raises(BundleError):
+        bundle.load(write_dir(tmp_path / "d", files))
+
+
+def test_the_zip_allows_the_layout_tables_and_nothing_else_new(tmp_path):
+    assert bundle.load(write_zip(tmp_path / "ok.zip")).version == "0.1.0"
+    for name in ("partition-table-4mb.bin", "partition-table-32mb.bin", "partition-table-8mb.bin.bak"):
+        z = write_zip(tmp_path / "b.zip", extra=[(name, b"data")])
+        with pytest.raises(BundleError, match=name):
+            bundle.load(z)
+        (tmp_path / "b.zip").unlink()

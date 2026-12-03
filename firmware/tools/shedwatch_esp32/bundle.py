@@ -4,9 +4,13 @@ import hashlib
 import json
 import re
 import stat
+import struct
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
+
+from .chips import CHIPS
+from .layouts import LAYOUTS, TABLE_SIZE, identify
 
 SECTOR = 0x1000
 FLASH_SIZE = 4 * 1024 * 1024
@@ -17,9 +21,19 @@ MAX_MANIFEST = 64 * 1024
 MAX_FILE = SLOT_SIZE
 PROJECT = "shedwatch-esp32"
 APP = "shedwatch-esp32.bin"
-# Where each file belongs; the same for every bundle (see firmware/partitions.csv)
+# Where each file belongs (see firmware/partitions.csv); the bootloader's depends on the chip
 OFFSETS = {"bootloader.bin": 0x1000, "partition-table.bin": 0x8000, "ota_data_initial.bin": 0xF000, APP: 0x20000}
 REQUIRED = tuple(OFFSETS)
+TABLE = "partition-table.bin"  # the 4mb table
+TABLE_OFFSET = OFFSETS[TABLE]
+EXTRA_LAYOUTS = tuple(l.name for l in LAYOUTS if l.name != "4mb")
+MAX_LAYOUTS = 16
+
+
+def table_name(layout):
+    return f"partition-table-{layout}.bin"
+
+
 _SHA = re.compile(r"[0-9a-f]{64}")
 
 
@@ -51,7 +65,13 @@ class Bundle:
     build_id: str
     git: str
     chip: str
-    files: tuple
+    files: tuple  # with the 4mb table
+    layouts: dict  # layout name -> its partition table (BundleFile); always has 4mb
+
+    def files_for(self, layout):
+        """The files to write for a layout: `files`, with that layout's table."""
+        table = self.layouts[layout]
+        return tuple(table if f.name == TABLE else f for f in self.files)
 
 
 def _text(manifest, key):
@@ -92,7 +112,7 @@ def _open_zip(path):
         infos = z.infolist()
     except Exception:  # whatever the ZIP code raises on a damaged file
         raise BundleError(f"{path} is damaged or unreadable as a ZIP file; download it again.") from None
-    allowed = set(REQUIRED) | {MANIFEST}
+    allowed = set(REQUIRED) | {MANIFEST} | {table_name(n) for n in EXTRA_LAYOUTS}
     seen = set()
     if len(infos) > 16:
         raise BundleError("The ZIP has too many members.")
@@ -148,6 +168,36 @@ def load(path) -> Bundle:
             closer.close()
 
 
+def _layouts(entries, read):
+    """The extra partition tables (8mb, 16mb) the manifest lists, each checked to be the layout it claims."""
+    if not isinstance(entries, list) or len(entries) > MAX_LAYOUTS:
+        raise BundleError("The manifest's layouts aren't a list.")
+    tables = {}
+    for e in entries:
+        if not isinstance(e, dict):
+            raise BundleError("A manifest layout entry isn't an object.")
+        layout, name, size, sha = e.get("layout"), e.get("name"), e.get("size"), e.get("sha256")
+        if not isinstance(layout, str) or layout not in EXTRA_LAYOUTS:
+            raise BundleError(f"The manifest lists an unknown layout: {str(layout)[:20]!r}.")
+        if layout in tables:
+            raise BundleError(f"The manifest lists the layout {layout} twice (duplicate).")
+        if name != table_name(layout):
+            raise BundleError(f"The layout {layout} must be in {table_name(layout)}.")
+        if size != TABLE_SIZE or type(size) is not int:
+            raise BundleError(f"{name} has an invalid size.")
+        if not isinstance(sha, str) or not _SHA.fullmatch(sha):
+            raise BundleError(f"{name} has an invalid SHA-256.")
+        data = read(name, TABLE_SIZE)
+        if len(data) != size:
+            raise BundleError(f"{name} has the wrong size: {len(data)} bytes, the manifest says {size}.")
+        if hashlib.sha256(data).hexdigest() != sha:
+            raise BundleError(f"{name} doesn't match its SHA-256 in the manifest.")
+        if identify(data) != layout:
+            raise BundleError(f"{name} isn't the {layout} partition table.")
+        tables[layout] = BundleFile(name, TABLE_OFFSET, sha, data)
+    return tables
+
+
 def _parse(read):
     try:
         raw = read(MANIFEST, MAX_MANIFEST)
@@ -159,8 +209,9 @@ def _parse(read):
         raise BundleError("The manifest isn't valid JSON.") from None
     if not isinstance(manifest, dict):
         raise BundleError("The manifest isn't a JSON object.")
-    if manifest.get("chip") != "esp32":
-        raise BundleError(f"The bundle is for chip {str(manifest.get('chip'))[:20]!r}, not esp32.")
+    chip = CHIPS.get(manifest.get("chip")) if isinstance(manifest.get("chip"), str) else None
+    if chip is None:
+        raise BundleError(f"The bundle is for chip {str(manifest.get('chip'))[:20]!r}, not {' or '.join(CHIPS)}.")
     entries = manifest.get("files")
     if not isinstance(entries, list):
         raise BundleError("The manifest has no file list.")
@@ -175,7 +226,7 @@ def _parse(read):
         if name in names:
             raise BundleError(f"The manifest lists {name} twice (duplicate).")
         names.add(name)
-        if type(offset) is not int or offset < SECTOR or offset % SECTOR:
+        if type(offset) is not int or offset < 0 or offset % SECTOR:
             raise BundleError(f"{name} has an invalid flash offset.")
         if type(size) is not int or not 0 < size <= MAX_FILE:
             raise BundleError(f"{name} has an invalid size.")
@@ -202,16 +253,26 @@ def _parse(read):
         if f.offset < NVS_END and f.end > NVS_START:
             raise BundleError(f"{f.name} would overwrite the settings area (Wi-Fi and token) at 0x9000-0xEFFF.")
 
+    belongs = {**OFFSETS, "bootloader.bin": chip.bootloader_offset}
     for f in files:
-        if f.offset != OFFSETS[f.name]:
-            raise BundleError(f"{f.name} is for flash offset {f.offset:#x}, but belongs at {OFFSETS[f.name]:#x}.")
+        if f.offset != belongs[f.name]:
+            raise BundleError(f"{f.name} is for flash offset {f.offset:#x}, but belongs at {belongs[f.name]:#x}.")
 
     project = _text(manifest, "project")
     if project != PROJECT:
         raise BundleError(f"The bundle holds {project[:40]!r}, not {PROJECT}.")
 
     ordered = tuple(sorted(files, key=lambda f: REQUIRED.index(f.name)))
+    by_name = {f.name: f for f in ordered}
+    if identify(by_name[TABLE].data) != "4mb":
+        raise BundleError(f"{TABLE} isn't the 4mb partition table.")
+    app = by_name[APP].data
+    if len(app) < 14 or app[0] != 0xE9 or struct.unpack_from("<H", app, 12)[0] != chip.chip_id:
+        raise BundleError(f"The app isn't an image for chip {chip.name}.")
+
+    tables = {"4mb": by_name[TABLE]}
+    tables.update(_layouts(manifest.get("layouts", []), read))
     return Bundle(
         project=project, version=_text(manifest, "version"),
-        build_id=_text(manifest, "build_id"), git=_text(manifest, "git"), chip="esp32", files=ordered,
+        build_id=_text(manifest, "build_id"), git=_text(manifest, "git"), chip=chip.name, files=ordered, layouts=tables,
     )

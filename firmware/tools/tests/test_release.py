@@ -12,6 +12,7 @@ import zipfile
 from pathlib import Path
 
 import pytest
+from bundles import table
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
@@ -98,6 +99,7 @@ class Repo:
 
     def app(self, elf):
         head = bytearray(512)
+        head[0] = 0xE9  # an app image header, for the classic chip (ID 0)
         struct.pack_into("<I12x32s32s64x32s", head, 32, 0xABCD5432, self.app_version.encode(),
                          self.app_project.encode(), elf)
         body = bytes(head) + raw(self.embed) + os.urandom(64)
@@ -109,7 +111,7 @@ class Repo:
         assert root == self.root and key == self.key_path
         elf = os.urandom(32)
         self.write(root / "dist", {
-            "bootloader.bin": (0x1000, b"b" * 300), "partition-table.bin": (0x8000, b"p" * 300),
+            "bootloader.bin": (0x1000, b"b" * 300), "partition-table.bin": (0x8000, table("4mb")),
             "ota_data_initial.bin": (0xF000, b"o" * 300), "shedwatch-esp32.bin": (0x20000, self.app(elf)),
         }, elf.hex())
         self.after(root / "dist")
@@ -368,7 +370,7 @@ def test_an_app_that_is_not_what_the_manifest_says_is_refused(rel, repo, field):
 
 
 def test_an_app_without_a_descriptor_is_refused(rel, repo):
-    repo.app = lambda elf: bytes(1000)
+    repo.app = lambda elf: bytes([0xE9]) + bytes(999)  # an image header, but no descriptor
     refused(rel, repo, "no descriptor", built=True)
 
 
