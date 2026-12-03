@@ -6,6 +6,7 @@ import json
 import re
 import socket
 import struct
+import sys
 import threading
 import time
 
@@ -68,7 +69,7 @@ def reply(conn, headers, status=413, code="too_large", signed=True, key=KEY):
 def reset(conn, after=0.5):
     """Closes with the body unread, as the board does after its linger."""
     time.sleep(after)
-    conn.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("hh" if hasattr(socket, "SIO_RCVALL") else "ii", 1, 0))
+    conn.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("hh" if sys.platform == "win32" else "ii", 1, 0))
 
 
 def early(**kw):
@@ -132,11 +133,31 @@ def test_only_the_signed_refusal_passes(board, bad):
         check_oversized(d)
 
 
+def test_sending_stops_at_the_reply_though_the_board_goes_on_reading(board):
+    ended = threading.Event()
+
+    def post(b, conn, rest, headers):
+        reply(conn, headers, 422, "bad_image")
+        n = len(rest)
+        conn.settimeout(30)
+        try:
+            while got := conn.recv(65536):
+                n += len(got)
+        except OSError:
+            pass  # the client may reset the connection when it closes
+        b.received.append(n)
+        ended.set()
+
+    b, d = board(post)
+    assert d.call("POST", "/api/v1/firmware", bytes(SLOT_SIZE)) == (422, {"error": "bad_image"})
+    assert ended.wait(30)
+    assert b.received[0] < SLOT_SIZE  # the rest wasn't sent
+
+
 def test_a_reset_without_a_reply_fails(board):
     _, d = board(lambda b, conn, rest, headers: reset(conn))
-    with pytest.raises((OSError, AssertionError)) as e:
+    with pytest.raises(OSError):
         check_oversized(d)
-    assert not isinstance(e.value, AssertionError)
 
 
 def test_a_board_that_stops_reading_times_out(board):
