@@ -13,7 +13,6 @@ import argparse
 import hashlib
 import hmac
 import http.client
-import io
 import json
 import os
 import re
@@ -167,16 +166,17 @@ def chip_of(status):
 
 def wrong_key_image(chip, image):
     """The image with a valid signature from a key the device doesn't trust."""
-    from cryptography.hazmat.primitives import hashes, serialization
-    from cryptography.hazmat.primitives.asymmetric import ec, rsa, utils
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa, utils
 
     content = image[:-CHIPS[chip].signature_len]
     if chip == "esp32s3":
-        import espsecure
+        sys.path.insert(0, str(DIST))
+        from release import signature_block
 
-        key = rsa.generate_private_key(65537, 3072).private_bytes(
-            serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption())
-        block = espsecure.generate_signature_block_using_private_key([io.BytesIO(key)], content)
+        key = rsa.generate_private_key(65537, 3072)
+        signature = key.sign(content, padding.PSS(padding.MGF1(hashes.SHA256()), 32), hashes.SHA256())
+        block = signature_block(hashlib.sha256(content).digest(), key.public_key(), signature[::-1])
         return content + block.ljust(4096, b"\xff")
     r, s = utils.decode_dss_signature(
         ec.generate_private_key(ec.SECP256R1()).sign(content, ec.ECDSA(hashes.SHA256())))

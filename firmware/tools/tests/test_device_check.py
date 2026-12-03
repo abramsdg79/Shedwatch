@@ -209,7 +209,8 @@ def test_the_wrong_key_image_keeps_the_size_and_the_content(chip):
     assert len(wrong) == len(image) and wrong[:cut] == image[:cut] and wrong != image
 
 
-def test_the_s3_wrong_key_image_is_a_valid_rsa_pss_block_of_another_key():
+def test_the_s3_wrong_key_image_is_a_valid_rsa_pss_block_of_another_key(monkeypatch):
+    monkeypatch.setitem(sys.modules, "espsecure", None)  # its internals aren't used
     from cryptography.hazmat.primitives import hashes
     from cryptography.hazmat.primitives.asymmetric import padding, rsa, utils
 
