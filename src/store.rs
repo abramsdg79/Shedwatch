@@ -1322,7 +1322,10 @@ mod tests {
             let conn = Connection::open(&path).unwrap();
             conn.execute_batch(&format!(
                 "BEGIN; {MIGRATION_1} {MIGRATION_2} {MIGRATION_3} {MIGRATION_4} {MIGRATION_5} \
-                 INSERT INTO devices (name, address, token, device_id, created_ms, update_state,                   update_started_ms, last_result)                  VALUES ('Shed', '10.0.0.5', '{TOKEN}', '02005e10a1c4', 1234, 'confirmed', 5678, 'update confirmed');                  PRAGMA user_version = 5; COMMIT;"
+                 INSERT INTO devices (name, address, token, device_id, created_ms, update_state, \
+                 update_started_ms, last_result) \
+                 VALUES ('Shed', '10.0.0.5', '{TOKEN}', '02005e10a1c4', 1234, 'confirmed', 5678, 'update confirmed'); \
+                 PRAGMA user_version = 5; COMMIT;"
             ))
             .unwrap();
         }

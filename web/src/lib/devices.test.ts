@@ -102,8 +102,8 @@ describe('updateText', () => {
     ['failed', 'refused: the device is busy', 'Update failed: refused: the device is busy'],
     [
       'failed',
-      "gave up waiting: the device can't be reached, so the result is unknown",
-      "Gave up waiting: the device can't be reached, so the result is unknown",
+      "gave up waiting: the device could not be reached, so the result is unknown",
+      "Gave up waiting: the device could not be reached, so the result is unknown",
     ],
   ])('%s', (update_state, last_result, text) => expect(updateText(device({ update_state, last_result }))).toBe(text))
   it('failed without a reason', () => expect(updateText(device({ update_state: 'failed' }))).toBe('Update failed'))
