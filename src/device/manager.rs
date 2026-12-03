@@ -396,6 +396,14 @@ enum Later {
     Forget,
 }
 
+/// Whether the device's record says that its update to `build` was confirmed.
+/// It may run a build confirmed with the record still pending, if it couldn't be
+/// saved. A USB reflash then turns the record into rolled_back, so until it was
+/// seen as confirmed, rolled_back doesn't mean that the update was undone.
+fn recorded_confirmed(build: &str, s: &DeviceStatus) -> bool {
+    s.update.build_id == build && s.update.result == UpdateResult::Confirmed
+}
+
 /// What a status means for a settled, confirmed update to `build`. The device
 /// keeps the record when it crash-loops and goes back to its other slot, but
 /// with the result rolled_back. A USB flash leaves the record as it was.
@@ -935,7 +943,13 @@ impl DeviceTask {
             Decision::Wait => {}
             Decision::State(s) => save = Some(s),
             Decision::Finish(state, result) => {
-                m.db(move |s| s.finish_update(id, state, result)).await?;
+                let build = row.pending_build.clone().filter(|b| status.is_some_and(|s| recorded_confirmed(b, s)));
+                m.db(move |s| {
+                    s.finish_update(id, state, result)?;
+                    // After a failure here the next poll does it.
+                    build.map_or(Ok(false), |b| s.record_confirmed(id, &b))
+                })
+                .await?;
                 tracing::info!(device = id, "update {state}: {result}");
                 *lock(&self.slot.track) = None;
                 return Ok(true);
@@ -949,18 +963,23 @@ impl DeviceTask {
     }
 
     /// Notices that a confirmed update was undone later. Writes only when that,
-    /// or that it can no longer be told, is seen for the first time.
+    /// that it can no longer be told, or the confirmed record is seen for the
+    /// first time.
     async fn check_confirmed(&self, row: &DeviceRow, s: &DeviceStatus) -> anyhow::Result<()> {
-        let Some(build) = row.confirmed_build.clone() else { return Ok(()) };
+        let recorded = row.confirmed_build.is_some();
+        let Some(build) = row.confirmed_build.clone().or(row.unrecorded_build.clone()) else { return Ok(()) };
         let id = self.id;
         match after_confirmed(&build, s) {
+            Later::Nothing if !recorded && recorded_confirmed(&build, s) => {
+                self.manager.db(move |st| st.record_confirmed(id, &build)).await?;
+            }
             Later::Nothing => {}
-            Later::WentBack => {
+            Later::WentBack if recorded => {
                 if self.manager.db(move |st| st.undo_confirmed(id, &build, WENT_BACK_LATER)).await? {
                     tracing::warn!(device = id, "update rolled_back: {WENT_BACK_LATER}");
                 }
             }
-            Later::Forget => {
+            Later::WentBack | Later::Forget => {
                 self.manager.db(move |st| st.forget_confirmed(id, &build)).await?;
             }
         }

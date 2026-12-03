@@ -1293,6 +1293,81 @@ async fn a_usb_reflash_is_not_going_back() {
     assert_eq!(h.state(id), settled("confirmed", CONFIRMED));
 }
 
+/// Build 2 running and confirmed, but its record still `rec`: not saved yet.
+async fn unsaved(rec: DeviceStatus) -> (H, i64, Arc<Fake>) {
+    let (h, id, fake) = one().await;
+    fake.set(|b| b.after_upload = Some(Ok(rec)));
+    h.mgr.start_update(id, &build(2)).await.unwrap();
+    tokio::time::sleep(s(10)).await;
+    assert_eq!(h.state(id), settled("confirmed", CONFIRMED));
+    (h, id, fake)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reflash_before_the_confirmation_was_saved_is_not_going_back() {
+    use UpdateResult as U;
+    for rec in [st(2, 2, U::Pending), st(2, 2, U::None), st(2, 3, U::Confirmed), idle(2)] {
+        for restart in [false, true] {
+            let (mut h, id, fake) = unsaved(rec.clone()).await;
+            h.shows(&fake, rec.clone()).await;
+            if restart {
+                h.stop().await;
+                h.run();
+            }
+            // Started with another build, the device takes the pending record for
+            // one that was rolled back.
+            h.shows(&fake, st(3, 2, U::RolledBack)).await;
+            assert_eq!(h.state(id), settled("confirmed", CONFIRMED), "{rec:?} {restart}");
+            // Nor is a later confirmation of that build this update's.
+            h.shows(&fake, st(2, 2, U::Confirmed)).await;
+            h.shows(&fake, st(3, 2, U::RolledBack)).await;
+            assert_eq!(h.state(id), settled("confirmed", CONFIRMED), "{rec:?} {restart}");
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_confirmation_saved_after_the_update_settled_counts() {
+    use UpdateResult as U;
+    for restart in [false, true] {
+        let (mut h, id, fake) = unsaved(st(2, 2, U::Pending)).await;
+        let writes = h.writes();
+        let n = writes();
+        tokio::time::sleep(s(600)).await;
+        assert_eq!(writes(), n);
+        if restart {
+            h.stop().await;
+            h.run();
+        }
+        h.shows(&fake, st(2, 2, U::Confirmed)).await;
+        let once = writes();
+        assert_ne!(once, n);
+        tokio::time::sleep(s(600)).await;
+        assert_eq!(writes(), once);
+        if restart {
+            h.stop().await;
+            h.run();
+        }
+        h.shows(&fake, st(1, 2, U::RolledBack)).await;
+        assert_eq!(h.state(id), settled("rolled_back", LATER));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_fallback_before_the_next_poll_after_the_settling_one_is_noticed() {
+    let (h, id, fake) = one().await;
+    fake.set(|b| b.after_upload = Some(Ok(trial(2))));
+    h.mgr.start_update(id, &build(2)).await.unwrap();
+    tokio::time::sleep(s(10)).await;
+    // The confirmed record is seen exactly once.
+    fake.set(|b| {
+        b.script = VecDeque::from([Ok(st(2, 2, UpdateResult::Confirmed))]);
+        b.status = Ok(st(1, 2, UpdateResult::RolledBack));
+    });
+    tokio::time::sleep(s(60)).await;
+    assert_eq!(h.state(id), settled("rolled_back", LATER));
+}
+
 #[tokio::test(start_paused = true)]
 async fn other_records_after_a_confirmed_update_change_nothing() {
     use UpdateResult as U;

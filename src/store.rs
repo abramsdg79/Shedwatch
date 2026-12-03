@@ -10,7 +10,7 @@ use crate::auth::Role;
 use crate::event::{Event, EventKind};
 
 const SAMPLE_SECS: i64 = 30;
-const SCHEMA_VERSION: i64 = 6;
+const SCHEMA_VERSION: i64 = 7;
 
 /// Grid voltage below this is a sag, above `SWELL_V` a swell (230 V ± 10%, NRS 048).
 pub const SAG_V: f32 = 207.0;
@@ -149,6 +149,10 @@ CREATE TABLE devices (
 /// been seen to move on from it. Unknown for updates confirmed before this.
 const MIGRATION_6: &str = "ALTER TABLE devices ADD COLUMN confirmed_build TEXT;";
 
+/// The same, until the device's record of that update has been seen as confirmed.
+/// A device may run an update confirmed before it could save that.
+const MIGRATION_7: &str = "ALTER TABLE devices ADD COLUMN unrecorded_build TEXT;";
+
 const RAW_COLS: &str = "ts, n, pv1_w, pv2_w, pv_w, load_w, grid_w, battery_w, inverter_w, soc, \
 battery_v, battery_temp_c, grid_v, grid_hz, grid_connected, inverter_state, dc_temp_c, \
 radiator_temp_c, fault_bits, day_pv_kwh, day_load_kwh, day_grid_import_kwh, \
@@ -183,6 +187,7 @@ pub struct DeviceRow {
     pub update_started_ms: Option<i64>,
     pub last_result: Option<String>,
     pub confirmed_build: Option<String>,
+    pub unrecorded_build: Option<String>,
 }
 
 impl std::fmt::Debug for DeviceRow {
@@ -199,6 +204,7 @@ impl std::fmt::Debug for DeviceRow {
             .field("update_started_ms", &self.update_started_ms)
             .field("last_result", &self.last_result)
             .field("confirmed_build", &self.confirmed_build)
+            .field("unrecorded_build", &self.unrecorded_build)
             .finish()
     }
 }
@@ -219,7 +225,7 @@ pub enum DeviceChange {
 }
 
 const DEVICE_COLS: &str = "id, name, address, token, device_id, created_ms, pending_build, \
-update_state, update_started_ms, last_result, confirmed_build";
+update_state, update_started_ms, last_result, confirmed_build, unrecorded_build";
 
 fn device_from_row(r: &Row) -> rusqlite::Result<DeviceRow> {
     Ok(DeviceRow {
@@ -234,6 +240,7 @@ fn device_from_row(r: &Row) -> rusqlite::Result<DeviceRow> {
         update_started_ms: r.get(8)?,
         last_result: r.get(9)?,
         confirmed_build: r.get(10)?,
+        unrecorded_build: r.get(11)?,
     })
 }
 
@@ -311,6 +318,7 @@ impl Store {
             (4, MIGRATION_4),
             (5, MIGRATION_5),
             (6, MIGRATION_6),
+            (7, MIGRATION_7),
         ] {
             if version < to {
                 apply_migration(&conn, to, migration)
@@ -839,7 +847,8 @@ impl Store {
         let conn = self.conn.lock().map_err(|_| anyhow!("store lock poisoned"))?;
         Ok(conn.execute(
             "UPDATE devices SET pending_build = ?2, update_state = 'uploading', update_started_ms = ?3, \
-             last_result = NULL, confirmed_build = NULL WHERE id = ?1 AND pending_build IS NULL",
+             last_result = NULL, confirmed_build = NULL, unrecorded_build = NULL \
+             WHERE id = ?1 AND pending_build IS NULL",
             params![id, build, now_ms],
         )? > 0)
     }
@@ -858,8 +867,8 @@ impl Store {
 
     /// Settles a pending update: sets a final state (`confirmed`, `rolled_back`
     /// or `failed`; anything else is an error) and the result, and clears the
-    /// pending build, which is kept as the confirmed one if it was. Does nothing
-    /// if none is pending; whether a row changed.
+    /// pending build, which is kept as the unrecorded one if it was confirmed.
+    /// Does nothing if none is pending; whether a row changed.
     pub fn finish_update(&self, id: i64, state: &str, result: &str) -> anyhow::Result<bool> {
         if !["confirmed", "rolled_back", "failed"].contains(&state) {
             anyhow::bail!("not a final update state");
@@ -867,9 +876,20 @@ impl Store {
         let conn = self.conn.lock().map_err(|_| anyhow!("store lock poisoned"))?;
         Ok(conn.execute(
             "UPDATE devices SET update_state = ?2, last_result = ?3, pending_build = NULL, \
-             confirmed_build = CASE ?2 WHEN 'confirmed' THEN pending_build END \
+             confirmed_build = NULL, unrecorded_build = CASE ?2 WHEN 'confirmed' THEN pending_build END \
              WHERE id = ?1 AND pending_build IS NOT NULL",
             params![id, state, result],
+        )? > 0)
+    }
+
+    /// Counts `build` as confirmed, now that the device's record says so. Does
+    /// nothing unless that was still missing; whether a row changed.
+    pub fn record_confirmed(&self, id: i64, build: &str) -> anyhow::Result<bool> {
+        let conn = self.conn.lock().map_err(|_| anyhow!("store lock poisoned"))?;
+        Ok(conn.execute(
+            "UPDATE devices SET confirmed_build = unrecorded_build, unrecorded_build = NULL \
+             WHERE id = ?1 AND unrecorded_build = ?2",
+            params![id, build],
         )? > 0)
     }
 
@@ -889,7 +909,8 @@ impl Store {
     pub fn forget_confirmed(&self, id: i64, build: &str) -> anyhow::Result<bool> {
         let conn = self.conn.lock().map_err(|_| anyhow!("store lock poisoned"))?;
         Ok(conn.execute(
-            "UPDATE devices SET confirmed_build = NULL WHERE id = ?1 AND confirmed_build = ?2",
+            "UPDATE devices SET confirmed_build = NULL, unrecorded_build = NULL \
+             WHERE id = ?1 AND (confirmed_build = ?2 OR unrecorded_build = ?2)",
             params![id, build],
         )? > 0)
     }
@@ -1308,7 +1329,7 @@ mod tests {
             .unwrap();
         }
         let store = Store::open(&path).unwrap();
-        assert_eq!(user_version(&store), 6);
+        assert_eq!(user_version(&store), SCHEMA_VERSION);
         let row = store.devices().unwrap().remove(0);
         assert_eq!((row.name.as_str(), row.update_state.as_str(), row.confirmed_build), ("Shed", "confirmed", None));
         assert!(!store.undo_confirmed(row.id, B1, "x").unwrap());
@@ -1328,7 +1349,14 @@ mod tests {
         s.begin_update(id, B1, 1).unwrap();
         assert!(!s.undo_confirmed(id, B1, "x").unwrap());
         s.finish_update(id, "confirmed", "ok").unwrap();
-        assert_eq!(row().confirmed_build.as_deref(), Some(B1));
+        // Not before the device's record was seen to say so.
+        assert_eq!((row().confirmed_build, row().unrecorded_build.as_deref()), (None, Some(B1)));
+        assert!(!s.undo_confirmed(id, B1, "x").unwrap());
+        assert!(!s.record_confirmed(id, B2).unwrap());
+        assert!(!s.record_confirmed(999, B1).unwrap());
+        assert!(s.record_confirmed(id, B1).unwrap());
+        assert!(!s.record_confirmed(id, B1).unwrap());
+        assert_eq!((row().confirmed_build.as_deref(), row().unrecorded_build), (Some(B1), None));
         assert!(!s.undo_confirmed(id, B2, "x").unwrap());
         assert!(!s.undo_confirmed(999, B1, "x").unwrap());
         assert!(!s.forget_confirmed(id, B2).unwrap());
@@ -1337,15 +1365,21 @@ mod tests {
         assert_eq!(row().confirmed_build, None);
         assert!(!s.undo_confirmed(id, B1, "again").unwrap());
 
-        s.begin_update(id, B1, 1).unwrap();
-        s.finish_update(id, "confirmed", "ok").unwrap();
-        // The next update clears it.
-        s.begin_update(id, B2, 1).unwrap();
-        assert_eq!(row().confirmed_build, None);
-        s.finish_update(id, "confirmed", "ok").unwrap();
-        assert!(s.forget_confirmed(id, B2).unwrap());
-        assert!(!s.forget_confirmed(id, B2).unwrap());
-        assert!(!s.undo_confirmed(id, B2, "x").unwrap());
+        for recorded in [false, true] {
+            s.begin_update(id, B1, 1).unwrap();
+            s.finish_update(id, "confirmed", "ok").unwrap();
+            assert!(!recorded || s.record_confirmed(id, B1).unwrap());
+            // The next update clears it.
+            s.begin_update(id, B2, 1).unwrap();
+            assert_eq!((row().confirmed_build, row().unrecorded_build), (None, None));
+            s.finish_update(id, "confirmed", "ok").unwrap();
+            assert!(!recorded || s.record_confirmed(id, B2).unwrap());
+            assert!(!s.forget_confirmed(id, B1).unwrap());
+            assert!(s.forget_confirmed(id, B2).unwrap());
+            assert!(!s.forget_confirmed(id, B2).unwrap());
+            assert!(!s.record_confirmed(id, B2).unwrap());
+            assert!(!s.undo_confirmed(id, B2, "x").unwrap());
+        }
         assert_eq!((row().update_state.as_str(), row().last_result.as_deref()), ("confirmed", Some("ok")));
     }
 
