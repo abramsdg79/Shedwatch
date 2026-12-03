@@ -344,7 +344,7 @@ def read_wifi(env):
 
 def wait_for_ip(env, link):
     """(state, ip), ip only when connected. Polls for up to 60 s and shows the state as it changes.
-    A "connected" from before the change doesn't count (see WIFI_SETTLE_S)."""
+    A "connected" from before the change is not shown and doesn't count (see WIFI_SETTLE_S)."""
     start = env.clock()
     state, shown, left = None, None, False
     try:
@@ -359,7 +359,9 @@ def wait_for_ip(env, link):
             if reply and reply.get("ok") is True:
                 state = reply.get("wifi")
                 ip = valid_ip(reply.get("ip"))
-                if state != shown:
+                # Until another state was shown, "connected" may be the old connection.
+                old = state == "connected" and shown is None and elapsed < WIFI_SETTLE_S
+                if state != shown and not old:
                     say(env, f"Wi-Fi: {safe_text(state)}")
                     shown = state
                 if state == "connected" and ip:

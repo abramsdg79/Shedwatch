@@ -828,6 +828,10 @@ def test_info_always_says_opening_the_port_can_reset(tmp_path):
 
 # ---- I6 ----
 
+def wifi_lines(h):
+    return [x for x in h.out.getvalue().splitlines() if x.startswith("Wi-Fi: ")]
+
+
 def test_configure_does_not_report_the_old_connection(tmp_path):
     dev = Device(**SEEN_BEFORE, after_set_wifi=("auth_failed", ""))
     h = Harness(tmp_path, device=dev, inputs=["Other"])
@@ -850,6 +854,24 @@ def test_configure_same_network_where_the_drop_is_never_seen(tmp_path):
     assert h.run("configure", "--port", "COM7") == 0
     assert h.clock.t - dev.wifi_set_at >= cli.WIFI_SETTLE_S  # waited out the device's change first
     assert "10.0.0.5" in h.out.getvalue()
+    assert wifi_lines(h) == ["Wi-Fi: connected"]
+
+
+@pytest.mark.parametrize("after, lines", [
+    (("connected", "192.168.1.50"), ["Wi-Fi: connecting", "Wi-Fi: connected"]),
+    (("auth_failed", ""), ["Wi-Fi: connecting", "Wi-Fi: auth_failed"]),
+])
+def test_configure_does_not_show_the_old_connected_state(tmp_path, after, lines):
+    h = Harness(tmp_path, device=Device(**SEEN_BEFORE, after_set_wifi=after), inputs=["Other"])
+    h.run("configure", "--port", "COM7")
+    assert wifi_lines(h) == lines
+
+
+def test_connected_without_an_address_is_shown_once_it_is_not_the_old_one(tmp_path):
+    dev = Device(**SEEN_BEFORE, wifi_delay=0.2, wifi_connect=0.0, after_set_wifi=("connected", ""))
+    h = Harness(tmp_path, device=dev, inputs=["Other"])
+    assert h.run("configure", "--port", "COM7") == 1
+    assert wifi_lines(h) == ["Wi-Fi: connected"]
 
 
 # ---- I7 ----
