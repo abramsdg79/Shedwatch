@@ -43,7 +43,7 @@ Two boards, both set up from Windows on a real Wi-Fi network and updated from Sh
 **Classic ESP32 with this version** (over Wi-Fi, 4 MB): it updated from the previous firmware (git 0a22fd2) to this version and confirmed it by itself. Its status then reported `esp32`, 4 MB and a 917504-byte log. The device refused S3 images (`bad_image`) before and after that update. Sending an S3 image to the classic through Shedwatch was not done; only automated tests cover that.
 
 **Not tried on a board:**
-- Flashing a classic board with this version of the tool (it reads the board's partition table first).
+- An actual USB flash (writing) of a classic board with this version of the tool. Its chip and layout read (no stub) worked 3 of 3 times on the real classic (4 MB, CP210x on COM5), giving `4mb`, read-only.
 - On the S3 again: a wrong Wi-Fi password, a network that doesn't exist, and restarting Shedwatch in the middle of an update.
 - A second board of either kind, other ESP32 boards, an S3 with 4 or 8 MB of flash, an S3 with octal flash, and CH340 adapters. Flashing from Linux or a Mac.
 - A network that gives out no IP address, and a Wi-Fi outage longer than about 2.5 minutes.
@@ -265,7 +265,7 @@ Every firmware is signed with a private key, and contains the matching public ke
 - **Your own keys:** made by your first build of each chip (`esp32-signing-key.pem` and `esp32s3-signing-key.pem`). Your devices accept only your builds. Back both up somewhere other than that computer.
 - **The release keys:** one per chip, held by the maintainer, for releases. A release makes two ZIPs, one for each key. The private halves are never in the repository, in CI or in Shedwatch. The public halves belong in [firmware/keys](../firmware/keys/README.md).
 
-**Changing between a release and your own builds takes one USB flash** with the new firmware; Wi-Fi settings and token are kept. After that, updates over Wi-Fi follow the new key. (A firmware signed with the old key but containing the new public key could do it over Wi-Fi, but the build scripts don't make one.)
+**Changing between a release and your own builds takes one USB flash** with the new firmware; Wi-Fi settings and token are kept. After that, updates over Wi-Fi follow the new key. (On the classic, a firmware signed with the old key but containing the new public key could do it over Wi-Fi, but the build scripts don't make one. On the S3 that isn't possible: the trusted key is the one in the running firmware's own signature block, the key that signed it.)
 
 **If you lose a key,** the devices of that chip keep working but can't be updated over Wi-Fi. Build with a new key and flash each once over USB. **If someone else gets a key,** they can make firmware your devices accept, though to install it they also need the device's token and access to your network. Make a new key and reflash.
 
@@ -273,7 +273,7 @@ Every firmware is signed with a private key, and contains the matching public ke
 
 - **The board ignores a new connection from a port it has just used.** If the board itself closed a connection, a new connection from the same local port is ignored for a while. A Windows client then sees a connect timeout of about 21 seconds, now and then (3 of 969 and 1 of 1056 connections in tests on the S3). Trying again on another port works at once. In Shedwatch a status check can then show the board offline for about 5 seconds, and an update that starts at that moment can fail with "could not be reached"; start the update again. Shedwatch doesn't retry by itself. (That update failure is read from the code, not seen; why one of Shedwatch's own 205 connections timed out was not confirmed.) It was shown on the S3 only; the classic board was not checked.
 - **A damaged file can replace a good one in Shedwatch.** A truncated, unsigned or altered firmware file with the same build ID as a stored one replaces the good copy, because Shedwatch only checks the file's header. The device checks the signature itself (tested directly on the device), but through Shedwatch this was not tried for these files. Upload the good file again.
-- **A board stays on the access point it joined, even a weak one.** After the Wi-Fi was switched off and on with several access points, boards stayed on one with -77 and -90 dBm; after a restart the S3 was at about -58 dBm. If the signal in the list is poor and a better access point is near, restart the board by unplugging it for a moment or pressing its reset button, but **not during an update's trial**, when it would go back to its old firmware. (The device has a reboot request in its API, but Shedwatch has no button for it.)
+- **A board stays on the access point it joined, even a weak one.** After the Wi-Fi was switched off and on with several access points, boards stayed on a weak one: the S3 at about -77 dBm and the classic board at -90 dBm. The classic was at about -58 dBm after it restarted into its update; the S3 came back at -48 dBm after the Wi-Fi was off and on again, without a restart. If the signal in the list is poor and a better access point is near, restart the board by unplugging it for a moment or pressing its reset button, but **not during an update's trial**, when it would go back to its old firmware. (The device has a reboot request in its API, but Shedwatch has no button for it.)
 
 ## Security limits
 
