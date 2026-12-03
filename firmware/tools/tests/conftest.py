@@ -215,7 +215,8 @@ class Clock:
 class FakeEsptool:
     def __init__(self, info=ESP32_OK, flash_rc=0, available=True, on_write=None, info_rc=0, on_reset=None,
                  table=BLANK, read_rc=0):
-        self.table = table  # what is at 0x8000; None: read-flash writes no file
+        # What is at 0x8000; None: read-flash writes no file. A list: one for each read; the same for read_rc
+        self.table = table
         self.read_rc = read_rc
         self.read_paths = []
         self.contents = {}  # offset -> data of the last write-flash
@@ -241,10 +242,11 @@ class FakeEsptool:
         if sub == "read-flash":
             assert args[-4:-1] == ["read-flash", "0x8000", "0xC00"] and os.path.isabs(args[-1])
             self.read_paths.append(args[-1])
-            if self.table is not None:
+            table, rc = (v.pop(0) if isinstance(v, list) else v for v in (self.table, self.read_rc))
+            if table is not None:
                 with open(args[-1], "wb") as f:
-                    f.write(self.table)
-            return self.read_rc, "A fatal error occurred: read failed" if self.read_rc else ""
+                    f.write(table)
+            return rc, "A fatal error occurred: read failed" if rc else ""
         if sub == "write-flash":
             rest = args[args.index("write-flash") + 1:]
             for at, path in zip(rest, rest[1:]):

@@ -655,7 +655,7 @@ def test_probe_comes_before_flash_id_and_the_port_is_open_once_afterwards(tmp_pa
     h.esptool.run = logging_run
     h.run(*flash_args(h))
     kinds = [e[0] if e[0] != "esptool" else e[1] for e in h.log if e[0] in ("open", "close", "esptool")]
-    assert kinds[:5] == ["open", "close", "flash-id", "read-flash", "write-flash"]
+    assert kinds[:6] == ["open", "close", "flash-id", "read-flash", "read-flash", "write-flash"]
     after = kinds[kinds.index("write-flash") + 1:]
     assert after == ["open", "close"]  # one open for the whole rest of the flow, no reopening
 
@@ -1227,10 +1227,11 @@ def test_read_layout(tmp_path, data, want):
     import os
     h = Harness(tmp_path, esptool=FakeEsptool(table=data))
     assert cli.read_layout(h.env, "COM7", "esp32s3") == want
-    (path,) = h.esptool.read_paths
+    paths = h.esptool.read_paths
+    assert len(paths) == len(set(paths)) == (1 if want[0] == "known" else 2)
     assert h.esptool.calls == [
-        ["--port", "COM7", "--chip", "esp32s3", "--no-stub", "read-flash", "0x8000", "0xC00", path]]
-    assert not os.path.exists(path) and not os.path.exists(os.path.dirname(path))
+        ["--port", "COM7", "--chip", "esp32s3", "--no-stub", "read-flash", "0x8000", "0xC00", p] for p in paths]
+    assert not any(os.path.exists(p) or os.path.exists(os.path.dirname(p)) for p in paths)
 
 
 @pytest.mark.parametrize("chip, info", [("esp32", ESP32_OK), ("esp32s3", S3_16)])
@@ -1238,8 +1239,10 @@ def test_only_the_table_is_read_without_the_stub(tmp_path, chip, info):
     h = Harness(tmp_path, chip=chip, esptool=FakeEsptool(info=info), inputs=["Home"],
                 layout_answer="" if chip == "esp32s3" else None)
     assert h.run(*flash_args(h)) == 0
-    flash_id, read, write = h.esptool.calls
-    assert read[:-1] == ["--port", "COM7", "--chip", chip, "--no-stub", "read-flash", "0x8000", "0xC00"]
+    flash_id, *reads, write = h.esptool.calls
+    assert len(reads) == 2
+    for read in reads:
+        assert read[:-1] == ["--port", "COM7", "--chip", chip, "--no-stub", "read-flash", "0x8000", "0xC00"]
     assert "flash-id" in flash_id and "--no-stub" not in flash_id
     assert "write-flash" in write and "--no-stub" not in write
 
@@ -1253,6 +1256,24 @@ def test_an_unreadable_table_is_refused(tmp_path, kw):
     refused(h, "Can't read the board's partition table")
     (path,) = h.esptool.read_paths
     assert not os.path.exists(os.path.dirname(path))
+
+
+FLIPPED = b"\xab" + table("8mb")[1:]  # a read error in a known table
+
+
+@pytest.mark.parametrize("extra", [(), ("--layout", "16mb")])
+@pytest.mark.parametrize("kw", [
+    {"table": [FLIPPED, table("8mb")]}, {"table": [BLANK, table("8mb")]}, {"table": [BLANK, FLIPPED]},
+    {"table": [FLIPPED, BLANK]}, {"read_rc": [0, 2]}, {"table": [FLIPPED, FLIPPED], "read_rc": [0, 2]},
+    {"table": [BLANK, None]}, {"table": [BLANK, BLANK[:-1]]}])
+def test_an_unknown_table_must_be_read_the_same_twice(tmp_path, kw, extra):
+    import os
+    # copies: the fake uses the lists up
+    kw = {k: list(v) for k, v in kw.items()}
+    h = s3(tmp_path, esptool=FakeEsptool(info=S3_16, **kw))
+    refused(h, "Can't read the board's partition table", *flash_args(h, *extra))
+    assert "Nothing was written" in h.text and len(h.esptool.read_paths) == 2
+    assert not any(os.path.exists(os.path.dirname(p)) for p in h.esptool.read_paths)
 
 
 def test_layout_option_does_not_skip_an_unreadable_table(tmp_path):

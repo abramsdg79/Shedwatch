@@ -188,26 +188,36 @@ def check_board(env, port):
     return name, size
 
 
-def read_layout(env, port, chip):
-    """What the board's partition table is: ("known", layout), or ("blank" or "other", None). A table that
-    can't be read is an error: the board may have a layout that must be kept."""
-    failed = "Can't read the board's partition table"
+TABLE_UNREADABLE = "Can't read the board's partition table: {}\nNothing was written to the board."
+
+
+def read_table(env, port, chip):
     with tempfile.TemporaryDirectory(prefix="shedwatch-table-") as tmp:
         path = Path(tmp).resolve() / "table.bin"
         # Without the stub: its reads lose bytes with some USB drivers (CH343 on Windows). Slower, but this is small.
         code, text = env.esptool.run(
             ["--port", port, "--chip", chip, "--no-stub", "read-flash", "0x8000", "0xC00", str(path)])
         if code != 0:
-            raise ToolError(f"{failed}: {last_lines(code, text)}\nNothing was written to the board.")
+            raise ToolError(TABLE_UNREADABLE.format(last_lines(code, text)))
         try:
             table = path.read_bytes()
         except OSError:
             table = b""
     if len(table) != layouts.TABLE_SIZE:
-        raise ToolError(f"{failed}: esptool didn't return all of it.\nNothing was written to the board.")
+        raise ToolError(TABLE_UNREADABLE.format("esptool didn't return all of it."))
+    return table
+
+
+def read_layout(env, port, chip):
+    """What the board's partition table is: ("known", layout), or ("blank" or "other", None). A table that
+    can't be read is an error: the board may have a layout that must be kept."""
+    table = read_table(env, port, chip)
     name = layouts.identify(table)
     if name:
         return "known", name
+    # The read has no checksum, so one wrong byte makes a known table unknown: read it again
+    if read_table(env, port, chip) != table:
+        raise ToolError(TABLE_UNREADABLE.format("two reads of it differ."))
     return ("blank" if set(table) == {0xFF} else "other"), None
 
 
