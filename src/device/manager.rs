@@ -45,7 +45,7 @@ mod tests;
 
 const NO_RESULT: &str = "no result from device";
 /// Says nothing of the update itself. The web page knows its beginning.
-const GAVE_UP: &str = "gave up waiting: no contact with the device for over 24 hours, so the result is unknown";
+const GAVE_UP: &str = "gave up waiting: the device can't be reached, so the result is unknown";
 const CONFIRMED: &str = "update confirmed";
 const ROLLED_BACK: &str = "the device went back to its previous firmware";
 /// The web page knows this text.

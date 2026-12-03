@@ -1536,6 +1536,25 @@ fn unreachable_since(ago_ms: i64) -> (H, i64) {
 fn giving_up_does_not_claim_that_the_update_failed() {
     assert!(GAVE_UP.starts_with("gave up waiting: "));
     assert!(!GAVE_UP.contains("fail"));
+    // Nor how long it was unreachable: 15 minutes, seen by this process, are enough.
+    assert!(!GAVE_UP.contains(|c: char| c.is_ascii_digit()) && !GAVE_UP.contains("hour"));
+}
+
+/// The value of `const NAME = '...'` in the web page's copies of the texts here.
+fn web_copy(name: &str) -> &'static str {
+    let start = format!("const {name} = '");
+    let mut found = include_str!("../../../web/src/lib/devices.ts").lines().filter_map(|l| l.strip_prefix(start.as_str()));
+    let value = found.next().and_then(|v| v.strip_suffix("'")).unwrap_or_else(|| panic!("{name} is not in devices.ts"));
+    assert_eq!(found.next(), None);
+    value
+}
+
+#[test]
+fn the_web_page_knows_the_texts_it_recognises() {
+    // It knows the beginning of this one, up to the colon.
+    assert_eq!(Some(web_copy("GAVE_UP")), GAVE_UP.split_inclusive(": ").next());
+    assert_eq!(web_copy("WENT_BACK_LATER"), WENT_BACK_LATER);
+    assert_eq!(web_copy("WRONG_DEVICE"), DIFFERENT_DEVICE);
 }
 
 #[tokio::test(start_paused = true)]
