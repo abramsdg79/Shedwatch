@@ -1322,18 +1322,37 @@ mod tests {
             let conn = Connection::open(&path).unwrap();
             conn.execute_batch(&format!(
                 "BEGIN; {MIGRATION_1} {MIGRATION_2} {MIGRATION_3} {MIGRATION_4} {MIGRATION_5} \
-                 INSERT INTO devices (name, address, token, created_ms, update_state, last_result) \
-                 VALUES ('Shed', '10.0.0.5', 't', 1, 'confirmed', 'ok'); \
-                 PRAGMA user_version = 5; COMMIT;"
+                 INSERT INTO devices (name, address, token, device_id, created_ms, update_state,                   update_started_ms, last_result)                  VALUES ('Shed', '10.0.0.5', '{TOKEN}', '02005e10a1c4', 1234, 'confirmed', 5678, 'update confirmed');                  PRAGMA user_version = 5; COMMIT;"
             ))
             .unwrap();
         }
         let store = Store::open(&path).unwrap();
         assert_eq!(user_version(&store), SCHEMA_VERSION);
         let row = store.devices().unwrap().remove(0);
-        assert_eq!((row.name.as_str(), row.update_state.as_str(), row.confirmed_build), ("Shed", "confirmed", None));
-        assert!(!store.undo_confirmed(row.id, B1, "x").unwrap());
-        assert!(store.begin_update(row.id, B1, 1).unwrap());
+        let id = row.id;
+        assert_eq!((row.name.as_str(), row.address.as_str(), row.token.as_str()), ("Shed", "10.0.0.5", TOKEN));
+        assert_eq!((row.device_id.as_deref(), row.created_ms), (Some("02005e10a1c4"), 1234));
+        assert_eq!((row.update_state.as_str(), row.last_result.as_deref()), ("confirmed", Some("update confirmed")));
+        assert_eq!((row.pending_build, row.update_started_ms), (None, Some(5678)));
+        // Which build that was isn't known, so nothing can undo it.
+        assert_eq!((row.confirmed_build, row.unrecorded_build), (None, None));
+        assert!(!store.record_confirmed(id, B1).unwrap());
+        assert!(!store.undo_confirmed(id, B1, "x").unwrap());
+        // A later update is confirmed, and goes back later.
+        assert!(store.begin_update(id, B1, 1).unwrap());
+        assert!(store.finish_update(id, "confirmed", "ok").unwrap());
+        assert!(store.record_confirmed(id, B1).unwrap());
+        assert!(store.undo_confirmed(id, B1, "later").unwrap());
+        // So does one after a restart.
+        drop(store);
+        let store = Store::open(&path).unwrap();
+        let row = store.device(id).unwrap().unwrap();
+        assert_eq!((row.update_state.as_str(), row.last_result.as_deref()), ("rolled_back", Some("later")));
+        assert!(store.begin_update(id, B2, 1).unwrap());
+        assert!(store.finish_update(id, "rolled_back", "r").unwrap());
+        let row = store.device(id).unwrap().unwrap();
+        assert_eq!((row.update_state.as_str(), row.last_result.as_deref()), ("rolled_back", Some("r")));
+        assert_eq!((row.device_id.as_deref(), row.token.as_str()), (Some("02005e10a1c4"), TOKEN));
     }
 
     #[test]
