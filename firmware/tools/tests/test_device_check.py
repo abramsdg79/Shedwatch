@@ -11,7 +11,7 @@ import threading
 import time
 
 import pytest
-from device_check import Device, SLOT_SIZE, check_oversized
+from device_check import Device, SLOT_SIZE, check_oversized, check_status_reply
 
 KEY = bytes(range(32))
 
@@ -168,3 +168,26 @@ def test_a_board_that_stops_reading_times_out(board):
     with pytest.raises(TimeoutError):
         d.call("POST", "/api/v1/firmware", bytes(SLOT_SIZE))
     assert time.monotonic() - began < 4
+
+
+GOOD_STATUS = {"device_id": "a" * 12, "version": "0.1.0", "build_id": "b" * 64, "git": "abc", "slot": "ota_0",
+               "state": "confirmed", "trial_remaining_s": 0, "dry_run_ok": False,
+               "update": {"build_id": "", "result": "none"}, "uptime_s": 5, "reset_reason": "usb", "rssi": 0,
+               "heap_free": 1000, "chip": "esp32s3", "flash_bytes": 8388608, "log_bytes": 0}
+
+
+def test_status_reply_checked():
+    check_status_reply(GOOD_STATUS)
+    check_status_reply({**GOOD_STATUS, "chip": "esp32"})
+
+
+@pytest.mark.parametrize("change", [dict(chip="esp8266"), dict(flash_bytes="8388608"), dict(log_bytes=-1),
+                                    dict(flash_bytes=True), dict(extra=1)])
+def test_status_reply_wrong(change):
+    with pytest.raises(AssertionError):
+        check_status_reply({**GOOD_STATUS, **change})
+
+
+def test_status_reply_missing_key():
+    with pytest.raises(AssertionError):
+        check_status_reply({k: v for k, v in GOOD_STATUS.items() if k != "log_bytes"})

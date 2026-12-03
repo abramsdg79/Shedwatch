@@ -130,11 +130,19 @@ def unsigned(got, status, code):
         f"expected unsigned {status} {code}, got {got[0]} {got[2]!r}"
 
 
+def check_status_reply(s):
+    assert set(s) == {"device_id", "version", "build_id", "git", "slot", "state", "trial_remaining_s", "dry_run_ok",
+                      "update", "uptime_s", "reset_reason", "rssi", "heap_free", "chip", "flash_bytes",
+                      "log_bytes"}, sorted(s)
+    assert s["chip"] in ("esp32", "esp32s3"), s["chip"]
+    for name in ("flash_bytes", "log_bytes"):
+        assert type(s[name]) is int and s[name] >= 0, (name, s[name])
+    assert s["state"] == "confirmed", "the device is on trial"
+
+
 def check_status(d):
     s = d.status()
-    assert set(s) == {"device_id", "version", "build_id", "git", "slot", "state", "trial_remaining_s", "dry_run_ok",
-                      "update", "uptime_s", "reset_reason", "rssi", "heap_free"}, sorted(s)
-    assert s["state"] == "confirmed", "the device is on trial"
+    check_status_reply(s)
     print("   ", s)
 
 
