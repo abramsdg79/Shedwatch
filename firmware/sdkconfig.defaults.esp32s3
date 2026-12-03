@@ -1,0 +1,14 @@
+CONFIG_IDF_TARGET="esp32s3"
+CONFIG_ESP32S3_REV_MIN_0=y
+
+# Updates are verified in software; hardware Secure Boot is never enabled.
+# Images are built unsigned and signed afterwards by build.py.
+# The trusted key is the one that signed the running app, so the app flashed over
+# USB must be signed too.
+CONFIG_SECURE_SIGNED_APPS_NO_SECURE_BOOT=y
+CONFIG_SECURE_SIGNED_APPS_RSA_SCHEME=y
+CONFIG_SECURE_SIGNED_ON_UPDATE_NO_SECURE_BOOT=y
+CONFIG_SECURE_BOOT_BUILD_SIGNED_BINARIES=n
+CONFIG_SECURE_BOOT=n
+CONFIG_SECURE_FLASH_ENC_ENABLED=n
+CONFIG_SPIRAM=n

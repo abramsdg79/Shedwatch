@@ -1,21 +1,11 @@
 # The bootloader and partition table can't change over the air, so the flash,
 # rollback and signature options are fixed at a device's first USB flash.
-# build.py fails if any line here doesn't take effect.
-CONFIG_IDF_TARGET="esp32"
-CONFIG_ESP32_REV_MIN_0=y
+# build.py fails if any line here, or in the chip's own file, doesn't take effect.
 CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
 CONFIG_PARTITION_TABLE_CUSTOM=y
 CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
 
 CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y
-
-# Updates are verified in software; hardware Secure Boot is never enabled.
-# Images are built unsigned and signed afterwards by build.py.
-CONFIG_SECURE_SIGNED_APPS_NO_SECURE_BOOT=y
-CONFIG_SECURE_SIGNED_APPS_ECDSA_SCHEME=y
-CONFIG_SECURE_SIGNED_ON_UPDATE_NO_SECURE_BOOT=y
-CONFIG_SECURE_BOOT_BUILD_SIGNED_BINARIES=n
-CONFIG_SECURE_BOOT_VERIFICATION_KEY="build-key/public.bin"
 
 CONFIG_ESP_TASK_WDT_PANIC=y
 

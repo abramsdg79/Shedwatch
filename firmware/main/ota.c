@@ -19,7 +19,11 @@
 #include "trial_task.h"
 
 #define DEADLINE_US (120 * 1000000LL)
-#define SIGNATURE_LEN 68 // ECDSA v1 block appended by build.py
+#ifdef CONFIG_SECURE_SIGNED_APPS_RSA_SCHEME
+#define V2 true // signed by build.py with RSA (V2), else ECDSA (V1)
+#else
+#define V2 false
+#endif
 #define HEAD_LEN (sizeof(esp_image_header_t) + sizeof(esp_image_segment_header_t) + sizeof(esp_app_desc_t))
 
 static const char *TAG = "sw_ota";
@@ -223,22 +227,27 @@ static bool head_ok(const uint8_t *buf, size_t len, char build[65])
     memcpy(&h, buf, sizeof h);
     memcpy(&d, buf + sizeof h + sizeof(esp_image_segment_header_t), sizeof d);
     hex32(d.app_elf_sha256, build);
-    return h.magic == ESP_IMAGE_HEADER_MAGIC && h.chip_id == ESP_CHIP_ID_ESP32 && project_ok(&d);
+    return h.magic == ESP_IMAGE_HEADER_MAGIC && h.chip_id == CONFIG_IDF_FIRMWARE_CHIP_ID && project_ok(&d);
 }
 
 /* The image must be exactly the body. Flash past a short body can hold the
- * rest of an older copy, so a truncated image might otherwise verify. */
-static bool length_ok(const esp_partition_t *p, uint32_t len)
+ * rest of an older copy, so a truncated image might otherwise verify. image_len
+ * ends after the appended hash: no signature, and no padding before one. */
+static bool length_ok(const esp_partition_t *p, uint32_t len, uint32_t *image_len)
 {
     const esp_partition_pos_t pos = {.offset = p->address, .size = p->size};
     esp_image_metadata_t m;
-    return esp_image_get_metadata(&pos, &m) == ESP_OK && m.image_len + SIGNATURE_LEN == len;
+    if (esp_image_get_metadata(&pos, &m) != ESP_OK || sw_signed_len(m.image_len, V2) != len) {
+        return false;
+    }
+    *image_len = m.image_len;
+    return true;
 }
 
 /* After a failed verification: is the image itself intact? */
-static bool intact(const esp_partition_t *p, uint32_t len)
+static bool intact(const esp_partition_t *p, uint32_t image_len)
 {
-    const uint32_t hashed = len - SIGNATURE_LEN - 32;
+    const uint32_t hashed = image_len - 32;
     uint8_t want[32], got[32];
     mbedtls_sha256_context sha;
     mbedtls_sha256_init(&sha);
@@ -271,7 +280,8 @@ static bool fill(ota_read_fn read, void *ctx, size_t n, int64_t deadline)
 
 static ota_result activate(const esp_partition_t *slot, uint32_t len, const char *build, esp_ota_handle_t handle)
 {
-    if (!length_ok(slot, len)) {
+    uint32_t image_len;
+    if (!length_ok(slot, len, &image_len)) {
         esp_ota_abort(handle);
         return fail(422, "bad_image");
     }
@@ -279,7 +289,7 @@ static ota_result activate(const esp_partition_t *slot, uint32_t len, const char
     esp_err_t err = esp_ota_end(handle);
     vTaskDelay(1);
     if (err == ESP_ERR_OTA_VALIDATE_FAILED) {
-        return fail(422, intact(slot, len) ? "bad_signature" : "bad_image");
+        return fail(422, intact(slot, image_len) ? "bad_signature" : "bad_image");
     }
     if (err != ESP_OK) {
         return fail(500, "internal");
@@ -330,7 +340,7 @@ static ota_result receive(ota_read_fn read, void *ctx, uint32_t len, const char 
     if (len > OTA_SLOT_SIZE) {
         return fail(413, "too_large");
     }
-    if (!dry_run && len < HEAD_LEN + 32 + SIGNATURE_LEN) {
+    if (!dry_run && len < sw_signed_len(HEAD_LEN + 32, V2)) {
         return fail(422, "bad_image");
     }
 
