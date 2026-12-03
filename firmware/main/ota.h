@@ -16,6 +16,8 @@ const esp_partition_t *ota_running(void);
 sw_img ota_img(void);         /* read now; waits 20 ms after each failure */
 sw_img ota_img_at_boot(void); /* settled by the first call */
 bool ota_spare_ok(void); /* there is another slot to update into */
+uint32_t ota_flash_bytes(void); /* the chip's detected size, not the configured one; 0 if unknown */
+uint32_t ota_log_bytes(void);   /* size of the "log" partition, 0 if missing */
 
 /* Once NVS is open: crash fallback, then the result of the last update. May
  * switch slots and restart. */

@@ -3,13 +3,35 @@
 Nothing here opens a real port, runs esptool or uses the network."""
 
 import json
+import os
+from types import SimpleNamespace
 
 import pytest
+import serial
+import serial.tools.list_ports
+
+from shedwatch_esp32 import flasher
 
 # device_check.py talks to a real device; it is run by hand, never by pytest.
 collect_ignore = ["device_check.py"]
 
 ESP32_OK = "Chip type:          ESP32-D0WD-V3 (revision v3.1)\nDetected flash size: 4MB\n"
+S3_OK = ("Chip type:          ESP32-S3 (QFN56) (revision v0.2)\nDetected flash size: 16MB\n"
+         "Flash type set in eFuse: quad (4 data lines)\n")
+BLANK = b"\xff" * 3072
+
+
+@pytest.fixture(autouse=True)
+def no_hardware(monkeypatch):
+    """Real boards may be attached: a test that forgets a fake must fail, not reach one."""
+    def refuse(*a, **k):
+        raise AssertionError("a test tried to reach real hardware")
+
+    monkeypatch.setattr(serial.Serial, "open", refuse)
+    monkeypatch.setattr(serial.tools.list_ports, "comports", refuse)
+    real = flasher.subprocess
+    monkeypatch.setattr(flasher, "subprocess", SimpleNamespace(
+        run=refuse, DEVNULL=real.DEVNULL, PIPE=real.PIPE, STDOUT=real.STDOUT))
 
 
 class Device:
@@ -24,6 +46,8 @@ class Device:
         self.password = None
         self.token = None
         self.trial = False
+        # None for all three: firmware from before these fields
+        self.chip, self.flash_bytes, self.log_bytes = "esp32", 4 * 1024 * 1024, 0xE0000
         self.storage_error = False  # writes fail with "storage"
         self.hide_config = False  # a read error shows has_wifi/has_token as false
         self.after_set_wifi = ("connected", "192.168.1.50")
@@ -59,6 +83,7 @@ class Device:
         if cmd == "status":
             self.polls += 1
             self._advance()
+            hardware = {"chip": self.chip, "flash_bytes": self.flash_bytes, "log_bytes": self.log_bytes}
             return {
                 "ok": True,
                 "device_id": self.device_id,
@@ -68,6 +93,7 @@ class Device:
                 "has_wifi": self.ssid is not None and not self.hide_config,
                 "has_token": self.token is not None and not self.hide_config,
                 "trial": self.trial,
+                **{k: v for k, v in hardware.items() if v is not None},
             }
         if cmd == "set_wifi":
             ssid, pw = msg["ssid"].encode(), msg["password"].encode()
@@ -187,7 +213,13 @@ class Clock:
 
 
 class FakeEsptool:
-    def __init__(self, info=ESP32_OK, flash_rc=0, available=True, on_write=None, info_rc=0, on_reset=None):
+    def __init__(self, info=ESP32_OK, flash_rc=0, available=True, on_write=None, info_rc=0, on_reset=None,
+                 table=BLANK, read_rc=0):
+        # What is at 0x8000; None: read-flash writes no file. A list: one for each read; the same for read_rc
+        self.table = table
+        self.read_rc = read_rc
+        self.read_paths = []
+        self.contents = {}  # offset -> data of the last write-flash
         self.on_reset = on_reset
         self.info_rc = info_rc
         self.info = info
@@ -202,13 +234,25 @@ class FakeEsptool:
 
     def run(self, args, capture=True):
         self.calls.append(list(args))
-        sub = next((a for a in args if a in ("flash-id", "write-flash", "erase-flash")), None)
+        sub = next((a for a in args if a in ("flash-id", "read-flash", "write-flash", "erase-flash")), None)
         if self.on_reset and sub:
             self.on_reset()  # esptool resets the board into the bootloader and back
         if sub == "flash-id":
             return self.info_rc, self.info
+        if sub == "read-flash":
+            assert args[-4:-1] == ["read-flash", "0x8000", "0xC00"] and os.path.isabs(args[-1])
+            self.read_paths.append(args[-1])
+            table, rc = (v.pop(0) if isinstance(v, list) else v for v in (self.table, self.read_rc))
+            if table is not None:
+                with open(args[-1], "wb") as f:
+                    f.write(table)
+            return rc, "A fatal error occurred: read failed" if rc else ""
         if sub == "write-flash":
-            import os
+            rest = args[args.index("write-flash") + 1:]
+            for at, path in zip(rest, rest[1:]):
+                if at.startswith("0x"):
+                    with open(path, "rb") as f:
+                        self.contents[int(at, 16)] = f.read()
             self.sizes = {a: os.path.getsize(a) for a in args if os.path.isfile(a)}
             if self.flash_rc == 0 and self.on_write:
                 self.on_write()

@@ -7,7 +7,9 @@
     deviceBody,
     deviceLine,
     firmwareLabel,
+    fits,
     focusIsElsewhere,
+    hardwareText,
     isRunning,
     isUnsettled,
     isWrongDevice,
@@ -288,10 +290,12 @@
       {#each devices as d (d.id)}
         {@const progress = updateText(d)}
         {@const locked = isUnsettled(d) || !!waiting[d.id] || !!busy[`d${d.id}`]}
+        {@const matching = (firmware ?? []).filter((f) => fits(d, f))}
         <li tabindex="-1">
           <div class="what">
             <p><b>{d.name}</b> <span class="mono">{d.address}</span></p>
             <p class="line">{deviceLine(d, now)}</p>
+            {#if hardwareText(d)}<p class="line">{hardwareText(d)}</p>{/if}
             {#if d.error && !d.online && !isWrongDevice(d)}<p class="line">{d.error}</p>{/if}
             {#if progress}<p class="line" role="status">{progress}</p>{/if}
           </div>
@@ -300,10 +304,10 @@
               aria-label="Firmware for {d.name}"
               value={choice(d)?.build_id ?? ''}
               onchange={(e) => (picked[d.id] = e.currentTarget.value)}
-              disabled={!canUpdate(d) || locked || !firmware?.length}
+              disabled={!canUpdate(d) || locked || !matching.length}
             >
-              <option value="">{firmware?.length ? 'Choose firmware' : 'No firmware stored'}</option>
-              {#each firmware ?? [] as f (f.build_id)}
+              <option value="">{matching.length ? 'Choose firmware' : firmware?.length ? 'No firmware for this chip' : 'No firmware stored'}</option>
+              {#each matching as f (f.build_id)}
                 <option value={f.build_id} disabled={isRunning(d, f)}>{firmwareLabel(f)}{isRunning(d, f) ? ' (running)' : ''}</option>
               {/each}
             </select>
@@ -371,7 +375,7 @@
     <input bind:this={fileInput} type="file" accept=".bin" hidden aria-label="Firmware file" onchange={(e) => upload(e.currentTarget)} />
     <button bind:this={uploadButton} type="button" disabled={uploading} onclick={() => fileInput?.click()}>{uploading ? 'Uploading…' : 'Upload .bin'}</button>
   </div>
-  <p class="hint">The newest 5 are kept. A device only installs firmware signed with its own key.</p>
+  <p class="hint">The newest 5 for each chip are kept. A device only installs firmware signed with its own key.</p>
   {#if firmwareError}<p class="error" role="alert">Could not load the firmware list: {firmwareError}</p>{/if}
   {#if firmware}
     <ul class="fwlist">

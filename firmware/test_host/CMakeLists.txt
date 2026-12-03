@@ -20,7 +20,7 @@ add_library(sw_core STATIC
   ../components/core/hex.c ../components/core/token.c ../components/core/mac.c ../components/core/nonce.c
   ../components/core/trial.c ../components/core/crash.c ../components/core/wifi.c
   ../components/core/line.c ../components/core/boot.c ../components/core/command.c
-  ../components/core/auth.c)
+  ../components/core/auth.c ../components/core/image.c)
 target_include_directories(sw_core PUBLIC ../components/core/include)
 target_compile_options(sw_core PRIVATE -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all)
 

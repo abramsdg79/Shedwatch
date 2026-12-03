@@ -1,0 +1,10 @@
+CONFIG_IDF_TARGET="esp32"
+CONFIG_ESP32_REV_MIN_0=y
+
+# Updates are verified in software; hardware Secure Boot is never enabled.
+# Images are built unsigned and signed afterwards by build.py.
+CONFIG_SECURE_SIGNED_APPS_NO_SECURE_BOOT=y
+CONFIG_SECURE_SIGNED_APPS_ECDSA_SCHEME=y
+CONFIG_SECURE_SIGNED_ON_UPDATE_NO_SECURE_BOOT=y
+CONFIG_SECURE_BOOT_BUILD_SIGNED_BINARIES=n
+CONFIG_SECURE_BOOT_VERIFICATION_KEY="build-key/public.bin"

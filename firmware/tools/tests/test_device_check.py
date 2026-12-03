@@ -11,7 +11,7 @@ import threading
 import time
 
 import pytest
-from device_check import Device, SLOT_SIZE, check_oversized
+from device_check import CHIPS, Device, SLOT_SIZE, check_oversized, check_status_reply, chip_of, other_chip_image, wrong_key_image
 
 KEY = bytes(range(32))
 
@@ -168,3 +168,128 @@ def test_a_board_that_stops_reading_times_out(board):
     with pytest.raises(TimeoutError):
         d.call("POST", "/api/v1/firmware", bytes(SLOT_SIZE))
     assert time.monotonic() - began < 4
+
+
+GOOD_STATUS = {"device_id": "a" * 12, "version": "0.1.0", "build_id": "b" * 64, "git": "abc", "slot": "ota_0",
+               "state": "confirmed", "trial_remaining_s": 0, "dry_run_ok": False,
+               "update": {"build_id": "", "result": "none"}, "uptime_s": 5, "reset_reason": "usb", "rssi": 0,
+               "heap_free": 1000, "chip": "esp32s3", "flash_bytes": 8388608, "log_bytes": 0}
+
+
+def test_status_reply_checked():
+    check_status_reply(GOOD_STATUS)
+    check_status_reply({**GOOD_STATUS, "chip": "esp32"})
+
+
+@pytest.mark.parametrize("change", [dict(chip="esp8266"), dict(flash_bytes="8388608"), dict(log_bytes=-1),
+                                    dict(flash_bytes=True), dict(extra=1)])
+def test_status_reply_wrong(change):
+    with pytest.raises(AssertionError):
+        check_status_reply({**GOOD_STATUS, **change})
+
+
+def test_status_reply_missing_key():
+    with pytest.raises(AssertionError):
+        check_status_reply({k: v for k, v in GOOD_STATUS.items() if k != "log_bytes"})
+
+
+def fake_image(chip):
+    """Content of two 4 KiB blocks, then the signature as the build leaves it."""
+    content = bytes(range(256)) * 32
+    if chip == "esp32s3":
+        return content + b"\xe7\x02".ljust(4096, b"\xff")
+    return content + bytes(68)
+
+
+@pytest.mark.parametrize("chip", ["esp32", "esp32s3"])
+def test_the_wrong_key_image_keeps_the_size_and_the_content(chip):
+    image = fake_image(chip)
+    wrong = wrong_key_image(chip, image)
+    cut = len(image) - CHIPS[chip].signature_len
+    assert len(wrong) == len(image) and wrong[:cut] == image[:cut] and wrong != image
+
+
+def test_the_s3_wrong_key_image_is_a_valid_rsa_pss_block_of_another_key(monkeypatch):
+    monkeypatch.setitem(sys.modules, "espsecure", None)  # its internals aren't used
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.asymmetric import padding, rsa, utils
+
+    image = fake_image("esp32s3")
+    content, sector = image[:-4096], wrong_key_image("esp32s3", image)[-4096:]
+    assert sector[:2] == b"\xe7\x02" and set(sector[1216:]) == {0xFF}
+    assert sector[4:36] == hashlib.sha256(content).digest()
+    n = int.from_bytes(sector[36:420], "little")
+    e = int.from_bytes(sector[420:424], "little")
+    signature = int.from_bytes(sector[812:1196], "little").to_bytes(384, "big")
+    rsa.RSAPublicNumbers(e, n).public_key().verify(
+        signature, sector[4:36], padding.PSS(padding.MGF1(hashes.SHA256()), 32), utils.Prehashed(hashes.SHA256()))
+    assert wrong_key_image("esp32s3", image)[-4096:] != sector  # a fresh key every time
+
+
+@pytest.mark.parametrize("chip, other", [("esp32", 9), ("esp32s3", 0)])
+def test_the_other_chips_header(chip, other):
+    image = fake_image(chip)
+    changed = other_chip_image(chip, image)
+    assert int.from_bytes(changed[12:14], "little") == other
+    assert changed[:12] == image[:12] and changed[14:] == image[14:]
+
+
+def test_the_chip_comes_from_the_status():
+    assert chip_of({"chip": "esp32s3"}) == "esp32s3"
+    assert chip_of({"chip": "esp32"}) == "esp32"
+    assert chip_of({}) == "esp32"
+    with pytest.raises(SystemExit, match="esp8266"):
+        chip_of({"chip": "esp8266"})
+
+
+def test_each_chip_has_its_own_image():
+    assert Device("x", KEY).image_path().parent.name == "dist"
+    d = Device("x", KEY)
+    d.chip = "esp32s3"
+    assert d.image_path().parent.name == "dist-esp32s3"
+
+
+def flaky(d, fails, error=TimeoutError):
+    """The first `fails` connects fail with `error`; returns the timeouts they were given."""
+    real, tries = d.connect, []
+
+    def connect():
+        c = real()
+        real_connect = c.connect
+
+        def attempt():
+            tries.append(c.timeout)
+            if len(tries) <= fails:
+                raise error("no SYN-ACK")
+            real_connect()
+        c.connect = attempt
+        return c
+    d.connect = connect
+    return tries
+
+
+def test_a_connect_that_times_out_is_retried_on_a_new_port(board, capsys):
+    _, d = board(lambda b, conn, rest, headers: None)
+    tries = flaky(d, 2)
+    assert d.nonce() == "ab" * 32
+    assert tries == [5, 5, 5]
+    assert capsys.readouterr().out.count("retrying") == 2
+    c = d.opened()
+    assert c.sock.gettimeout() == 130  # the full timeout is back
+    c.close()
+
+
+def test_three_timed_out_connects_fail_the_check(board):
+    _, d = board(whole_body)
+    tries = flaky(d, 3)
+    with pytest.raises(TimeoutError):
+        d.nonce()
+    assert len(tries) == 3
+
+
+def test_another_connect_error_is_not_retried(board):
+    _, d = board(whole_body)
+    tries = flaky(d, 1, ConnectionRefusedError)
+    with pytest.raises(ConnectionRefusedError):
+        d.nonce()
+    assert len(tries) == 1

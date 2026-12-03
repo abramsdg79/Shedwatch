@@ -751,6 +751,15 @@ static void test_http_wifi_helpers(void) {
     CHECK(!strcmp(sw_wifi_state_name(SW_WIFI_NOT_FOUND), "not_found") && !strcmp(sw_wifi_state_name(SW_WIFI_NO_IP), "no_ip"));
 }
 
+static void test_signed_len(void) {
+    CHECK(sw_signed_len(1000, false) == 1068);
+    CHECK(sw_signed_len(1000, true) == 8192);
+    CHECK(sw_signed_len(4096, true) == 8192);
+    CHECK(sw_signed_len(4097, true) == 12288);
+    CHECK(sw_signed_len(UINT32_MAX - 10, false) == 0);
+    CHECK(sw_signed_len(UINT32_MAX - 10, true) == 0);
+}
+
 int main(void) {
     test_vectors();
     test_mac_inputs();
@@ -769,6 +778,7 @@ int main(void) {
     test_auth();
     test_command();
     test_http_wifi_helpers();
+    test_signed_len();
     printf("%d checks, %d failed\n", checks, fails);
     return fails ? 1 : 0;
 }

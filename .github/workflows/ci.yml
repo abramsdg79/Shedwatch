@@ -89,6 +89,14 @@ jobs:
         run: python -m pytest firmware/tools
 
   firmware-build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - chip: esp32
+            dist: dist
+          - chip: esp32s3
+            dist: dist-esp32s3
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -100,10 +108,15 @@ jobs:
       # Signed with a key made here and thrown away. build.sh runs in the pinned
       # espressif/idf image, and fails if the signed app doesn't fit a slot.
       - name: Firmware build and size check
-        run: ./firmware/build.sh --key "$RUNNER_TEMP/throwaway-key/key.pem" --generate-key
+        run: ./firmware/build.sh --chip ${{ matrix.chip }} --key "$RUNNER_TEMP/throwaway-key/key.pem" --generate-key
       - name: Delete the key
         if: always()
         run: rm -rf "$RUNNER_TEMP/throwaway-key"
       - name: Check the bundle as the flash tool does
         working-directory: firmware/tools
-        run: python3 -c "from shedwatch_esp32 import bundle; b = bundle.load('../dist'); print(b.version, b.build_id)"
+        run: |
+          python3 -c "
+          from shedwatch_esp32 import bundle
+          b = bundle.load('../${{ matrix.dist }}')
+          assert (b.chip, set(b.layouts)) == ('${{ matrix.chip }}', {'4mb', '8mb', '16mb'})
+          print(b.chip, b.version, b.build_id)"

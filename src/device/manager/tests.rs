@@ -43,6 +43,9 @@ fn st(running: u8, rec: u8, result: UpdateResult) -> DeviceStatus {
         reset_reason: "poweron".into(),
         rssi: -61,
         heap_free: 100_000,
+        chip: None,
+        flash_bytes: None,
+        log_bytes: None,
     }
 }
 
@@ -487,12 +490,17 @@ async fn slow_device_does_not_delay_others() {
 #[tokio::test(start_paused = true)]
 async fn different_device_id_is_error_and_never_uploaded_to() {
     let mut h = harness();
-    let (id, fake) = h.add(ADDR, Some(ID_A), DeviceStatus { device_id: ID_B.into(), ..trial(1) });
+    let other = DeviceStatus { device_id: ID_B.into(), ..trial(1) };
+    let (id, fake) = h.add(ADDR, Some(ID_A), other.clone());
     h.run();
     tokio::time::sleep(s(1)).await;
     let v = h.view(id).await;
     assert!(!v.online && v.status.is_none() && v.last_seen_ms.is_none());
     assert_eq!(v.error.as_deref(), Some(DIFFERENT_DEVICE));
+    assert_eq!(h.mgr.start_update(id, &build(2)).await, Err(StartError::UnknownChip), "its own device was never seen");
+    fake.status_is(idle(1));
+    tokio::time::sleep(s(30)).await;
+    fake.status_is(other);
     assert_eq!(h.mgr.start_update(id, &build(2)).await, Err(StartError::WrongDevice));
     assert_eq!(h.row(id).pending_build, None);
     assert_eq!(h.row(id).device_id.as_deref(), Some(ID_A));
@@ -649,6 +657,8 @@ async fn an_unpinned_device_edited_during_the_check_is_busy_not_another_device()
     fake.set(|b| b.status = Err(LOST));
     h.run();
     tokio::time::sleep(s(1)).await;
+    // Seen, as far as its chip goes, though not pinned.
+    lock(&lock(&h.mgr.slots)[&id].live).status = Some(idle(1));
     fake.status_is(idle(1));
     fake.set(|b| b.delay = s(3));
     lock(&h.fakes).insert("10.0.0.7".into(), Fake::new(idle(1)));
@@ -734,7 +744,7 @@ async fn a_bad_token_or_address_in_a_row_is_shown_not_fatal() {
     assert_eq!(fake.count("status"), 4);
     let v = h.view(bad).await;
     assert_eq!(v.error.as_deref(), Some("the device did not accept the token"));
-    assert_eq!(h.mgr.start_update(bad, &build(2)).await, Err(StartError::Offline));
+    assert_eq!(h.mgr.start_update(bad, &build(2)).await, Err(StartError::UnknownChip));
 }
 
 #[tokio::test(start_paused = true)]
@@ -831,6 +841,7 @@ async fn another_row_for_the_same_board_is_busy() {
     h.store.begin_update(a, &build(2), BASE_MS).unwrap();
     lock(&h.fakes).get(ADDR).unwrap().set(|b| b.status = Err(LOST));
     h.run();
+    tokio::time::sleep(s(1)).await; // seen
     assert_eq!(h.mgr.start_update(b, &build(3)).await, Err(StartError::Busy));
     assert_eq!(h.row(b).pending_build, None);
     h.store.finish_update(a, "failed", "x").unwrap();
@@ -869,6 +880,120 @@ async fn start_update_refusals() {
     assert_eq!(fake.count("upload"), 0);
     fake.status_is(idle(1));
     assert_eq!(start(id, build(2)).await, Ok(()), "after fresh status");
+}
+
+fn s3_image(seed: u8) -> Vec<u8> {
+    let mut b = image(seed);
+    b[12] = 9;
+    b
+}
+
+fn on_chip(chip: &str, v: DeviceStatus) -> DeviceStatus {
+    DeviceStatus { chip: Some(chip.into()), ..v }
+}
+
+/// The device's status and firmware builds 2 (ESP32) and 4 (ESP32-S3).
+async fn one_with(status: DeviceStatus) -> (H, i64, Arc<Fake>) {
+    let mut h = harness();
+    h.mgr.files().save(&s3_image(4), 3000, &[]).unwrap();
+    let (id, fake) = h.add(ADDR, None, status);
+    h.run();
+    tokio::time::sleep(s(1)).await;
+    (h, id, fake)
+}
+
+#[tokio::test(start_paused = true)]
+async fn firmware_for_another_chip_is_refused_without_a_request() {
+    use StartError::{UnknownChip, WrongChip};
+    for (status, wrong, right) in [(idle(1), 4, 2), (on_chip("esp32", idle(1)), 4, 2), (on_chip("esp32s3", idle(1)), 2, 4)] {
+        let (h, id, fake) = one_with(status).await;
+        assert_eq!(h.mgr.start_update(id, &build(wrong)).await, Err(WrongChip));
+        assert_eq!(fake.count("status"), 1, "only the poll");
+        assert_eq!(h.state(id), ("idle".into(), None));
+        assert_eq!(h.row(id).pending_build, None);
+        assert_eq!(h.mgr.start_update(id, &build(right)).await, Ok(()));
+        tokio::time::sleep(s(1)).await;
+        let sent = if right == 4 { s3_image(4) } else { image(2) };
+        assert_eq!(fake.set(|b| b.uploads.clone()), vec![sent]);
+    }
+    for chip in ["esp32c3", ""] {
+        let (h, id, fake) = one_with(on_chip(chip, idle(1))).await;
+        for b in [2, 4] {
+            assert_eq!(h.mgr.start_update(id, &build(b)).await, Err(UnknownChip));
+        }
+        assert_eq!(fake.count("status"), 1);
+        assert_eq!(h.row(id).pending_build, None);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_device_not_seen_yet_is_refused() {
+    let mut h = harness();
+    let (id, fake) = h.add(ADDR, Some(ID_A), idle(1));
+    fake.set(|b| b.status = Err(LOST));
+    h.run();
+    tokio::time::sleep(s(1)).await;
+    assert_eq!(h.mgr.start_update(id, &build(2)).await, Err(StartError::UnknownChip));
+    assert_eq!(fake.count("status"), 1);
+    // What is known from before a restart of Shedwatch doesn't count.
+    fake.status_is(idle(1));
+    tokio::time::sleep(s(30)).await;
+    h.stop().await;
+    fake.set(|b| b.status = Err(LOST));
+    h.run();
+    tokio::time::sleep(s(1)).await;
+    assert_eq!(h.mgr.start_update(id, &build(2)).await, Err(StartError::UnknownChip));
+}
+
+/// The address answers as another chip by the time of the status that comes
+/// right before the upload.
+#[tokio::test(start_paused = true)]
+async fn a_chip_that_changes_before_the_upload_stops_it() {
+    use StartError::{UnknownChip, WrongChip};
+    for (before, after, b, want) in [
+        (idle(1), "esp32s3", 2, WrongChip),
+        (on_chip("esp32s3", idle(1)), "esp32", 4, WrongChip),
+        (idle(1), "esp32c3", 2, UnknownChip),
+        (idle(1), "", 2, UnknownChip),
+    ] {
+        let (h, id, fake) = one_with(before).await;
+        fake.status_is(on_chip(after, idle(1)));
+        assert_eq!(h.mgr.start_update(id, &build(b)).await, Err(want));
+        assert_eq!(fake.count("status"), 2, "the poll and the fresh status");
+        assert_eq!(h.state(id), ("idle".into(), None));
+        assert_eq!(h.row(id).pending_build, None);
+        tokio::time::sleep(s(60)).await;
+        assert_eq!(fake.count("upload"), 0);
+        assert_eq!(h.row(id).pending_build, None);
+    }
+}
+
+/// A build ID can be replaced by a file for another chip until the update
+/// begins. What counts is the file that would be sent.
+#[tokio::test(start_paused = true)]
+async fn a_file_replaced_by_one_for_another_chip_is_not_sent() {
+    let (h, id, fake) = one().await;
+    fake.set(|b| b.delay = s(3));
+    let m = h.mgr.clone();
+    let call = tokio::spawn(async move { m.start_update(id, &build(2)).await });
+    tokio::time::sleep(s(1)).await;
+    h.mgr.save_firmware(s3_image(2)).await.unwrap();
+    assert_eq!(call.await.unwrap(), Err(StartError::WrongChip));
+    assert_eq!(h.row(id).pending_build, None);
+    assert_eq!(fake.count("upload"), 0);
+}
+
+/// A resumed update only watches: nothing is sent to a board of another chip.
+#[tokio::test(start_paused = true)]
+async fn an_update_resumed_on_another_chip_sends_nothing() {
+    let mut h = harness();
+    let (id, fake) = h.add(ADDR, Some(ID_A), on_chip("esp32s3", idle(1)));
+    h.store.begin_update(id, &build(2), BASE_MS).unwrap();
+    h.run();
+    tokio::time::sleep(s(40)).await;
+    assert_eq!(h.state(id), failed(INTERRUPTED));
+    assert_eq!(h.row(id).pending_build, None);
+    assert_eq!(fake.count("upload"), 0);
 }
 
 #[tokio::test(start_paused = true)]
@@ -927,7 +1052,7 @@ fn an_update_begun_on_an_edited_row_is_ended_in_the_same_step() {
     let (id, _) = h.add(ADDR, Some(ID_A), idle(1));
     let slot = Slot::new(&h.row(id));
     assert!(h.store.edit_device(id, "Shed", "10.0.0.7", None).unwrap());
-    let begun = begin(&h.store, h.mgr.files(), &slot, id, &build(2), ID_A, BASE_MS, &Attempt::default()).unwrap();
+    let begun = begin(&h.store, h.mgr.files(), &slot, id, &build(2), ID_A, Some(Chip::Esp32), BASE_MS, &Attempt::default()).unwrap();
     assert!(matches!(begun, Begin::Edited));
     assert_eq!(h.state(id), failed(EDITED));
     assert_eq!(h.row(id).pending_build, None);
@@ -1455,6 +1580,7 @@ async fn downgrade_to_the_build_in_the_other_slot() {
     let (id, fake) = h.add(ADDR, Some(ID_A), st(3, 2, UpdateResult::Confirmed));
     fake.set(|b| b.after_upload = Some(Ok(st(3, 2, UpdateResult::Pending))));
     h.run();
+    tokio::time::sleep(s(1)).await;
     h.mgr.start_update(id, &build(2)).await.unwrap();
     tokio::time::sleep(s(20)).await;
     assert_eq!(h.state(id).0, "restarting");
@@ -1810,6 +1936,7 @@ async fn firmware_in_use_is_kept_and_not_replaced() {
     let (id, fake) = h.add(ADDR, None, idle(1));
     fake.set(|b| b.after_upload = Some(Err(LOST)));
     h.run();
+    tokio::time::sleep(s(1)).await;
     h.mgr.start_update(id, &build(2)).await.unwrap();
     assert_eq!(h.mgr.delete_firmware(&build(2)).await.unwrap(), FirmwareDelete::InUse);
     for seed in 10..=16u8 {
@@ -2051,6 +2178,7 @@ mod http {
     #[tokio::test]
     async fn stop_cancels_an_upload_in_flight() {
         let mut n = net(TOKEN, Duration::from_secs(90)).await;
+        until("online", async || n.h.view(n.id).await.online).await;
         n.h.mgr.start_update(n.id, &build(2)).await.unwrap();
         until("the upload", async || n.uploads.load(Ordering::SeqCst) == 1).await;
         tokio::time::timeout(Duration::from_secs(30), n.h.stop()).await.expect("stops without waiting for the upload");

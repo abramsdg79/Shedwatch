@@ -1,20 +1,28 @@
 import io
 import re
+import sys
 
 import pytest
-from bundles import write_dir, write_zip
-from conftest import ESP32_OK, Clock, Device, FakeEsptool, FakeSerial
+from bundles import make_files, make_manifest, table, write_dir, write_zip
+from conftest import BLANK, ESP32_OK, S3_OK, Clock, Device, FakeEsptool, FakeSerial
 
-from shedwatch_esp32 import cli
-from shedwatch_esp32.serial_link import Link
+from shedwatch_esp32 import cli, flasher, layouts, serial_link
+from shedwatch_esp32.serial_link import Link, Port
 
 PASSWORD = "hunter2-correct-horse"
 TOKEN_RE = re.compile(r"sw1_[0-9a-f]{64}")
 
 
+def make_bundle(path, chip="esp32", extra=("8mb", "16mb")):
+    files = make_files(chip, extra)
+    return write_dir(path, files, make_manifest(files, chip))
+
+
 class Harness:
     def __init__(self, tmp_path, device=None, esptool=None, ports=("COM7",), inputs=(), password=PASSWORD, reflash=False,
-                 boot_s=3.0, reset_on_open=False, token_answer="yes", interactive=True):
+                 boot_s=3.0, reset_on_open=False, token_answer="yes", interactive=True,
+                 chip="esp32", bundle_layouts=("8mb", "16mb"), layout_answer=None):
+        self.layout_answer = layout_answer  # asked before the token
         self.token_answer = token_answer
         self.reflash = reflash
         self.device = device or Device()
@@ -31,7 +39,7 @@ class Harness:
         self.getpass_calls = []
         self.opened = []
         self.ports = list(ports)
-        self.bundle = write_dir(tmp_path / "bundle")
+        self.bundle = make_bundle(tmp_path / "bundle", chip, bundle_layouts)
 
         def ask(prompt=""):
             self.prompts.append(prompt)
@@ -49,7 +57,7 @@ class Harness:
 
         self.env = cli.Env(
             stdout=self.out, stderr=self.err, input=ask, getpass=getpass, clock=self.clock,
-            sleep=self.clock.sleep, list_ports=lambda: list(self.ports), open_link=open_link,
+            sleep=self.clock.sleep, list_ports=lambda: [p if isinstance(p, Port) else Port(p) for p in self.ports], open_link=open_link,
             esptool=self.esptool, can_ask=lambda: interactive,
         )
 
@@ -59,6 +67,8 @@ class Harness:
             self.device.silent = True
             if self.token_answer is not None:  # "can't tell what the board had: create a token?"
                 self.inputs.insert(0, self.token_answer)
+            if self.layout_answer is not None:
+                self.inputs.insert(0, self.layout_answer)
             inner = self.esptool.on_write
             self.esptool.on_write = lambda: (setattr(self.device, "silent", False), inner and inner())
         return cli.main(list(argv), env=self.env)
@@ -109,14 +119,14 @@ def test_flash_never_touches_nvs(tmp_path):
         assert end <= 0x9000 or start >= 0xF000, (off, path)
 
 
-def test_flash_runs_nothing_but_the_three_commands(tmp_path):
+def test_flash_runs_nothing_but_the_expected_commands(tmp_path):
     h = Harness(tmp_path, inputs=["Home"])
     h.run(*flash_args(h))
     for call in h.esptool.calls:
         assert not any("efuse" in a.lower() for a in call)
         assert "erase-flash" not in call and "erase_flash" not in call
-        assert any(a in ("flash-id", "write-flash") for a in call)
-        if any(a in ("write-flash", "erase-flash") for a in call):
+        assert any(a in ("flash-id", "read-flash", "write-flash") for a in call)
+        if "flash-id" not in call:
             assert call[call.index("--chip") + 1] == "esp32"
 
 
@@ -204,7 +214,7 @@ def test_each_wifi_failure_has_its_own_message(tmp_path, state, expect):
 
 
 @pytest.mark.parametrize("info,msg", [
-    ("Chip type:          ESP32-S3 (QFN56) (revision v0.2)\nDetected flash size: 8MB\n", "ESP32-S3"),
+    ("Chip type:          ESP32-S31 (revision v0.1)\nDetected flash size: 8MB\n", "ESP32-S31"),
     ("Chip type:          ESP32-C3 (revision v0.4)\nDetected flash size: 4MB\n", "ESP32-C3"),
     ("Chip type:          ESP32-S2\nDetected flash size: 4MB\n", "ESP32-S2"),
     ("Chip type:          ESP32-H2\nDetected flash size: 4MB\n", "ESP32-H2"),
@@ -233,10 +243,10 @@ def test_flash_refuses_small_flash(tmp_path, size):
     assert h.esptool.writes() == [] and "4 MB" in h.text
 
 
-@pytest.mark.parametrize("size", ["4MB", "8MB", "16MB"])
-def test_flash_accepts_4mb_and_up(tmp_path, size):
+@pytest.mark.parametrize("size, answer", [("4MB", None), ("8MB", ""), ("16MB", "")])
+def test_flash_accepts_4mb_and_up(tmp_path, size, answer):
     h = Harness(tmp_path, esptool=FakeEsptool(info=f"Chip type: ESP32-D0WD-V3\nDetected flash size: {size}\n"),
-                inputs=["Home"])
+                inputs=["Home"], layout_answer=answer)
     assert h.run(*flash_args(h)) == 0
 
 
@@ -273,7 +283,7 @@ def test_flash_from_zip(tmp_path):
 
 def test_flash_default_bundle_is_dist(tmp_path, monkeypatch):
     h = Harness(tmp_path, inputs=["Home"])
-    monkeypatch.setattr(cli, "default_bundle", lambda *a: h.bundle)
+    monkeypatch.setattr(cli, "default_bundles", lambda *a: {"esp32": h.bundle})
     assert h.run("flash", "--port", "COM7") == 0
 
 
@@ -561,7 +571,7 @@ def test_erase_runs_after_exact_word(tmp_path):
 
 
 def test_erase_refuses_other_chip(tmp_path):
-    h = Harness(tmp_path, esptool=FakeEsptool(info="Chip type: ESP32-S3\nDetected flash size: 8MB\n"), inputs=["erase"])
+    h = Harness(tmp_path, esptool=FakeEsptool(info="Chip type: ESP32-C3\nDetected flash size: 8MB\n"), inputs=["erase"])
     assert h.run("erase", "--port", "COM7") != 0
     assert not any("erase-flash" in c for c in h.esptool.calls)
 
@@ -640,13 +650,13 @@ def test_probe_comes_before_flash_id_and_the_port_is_open_once_afterwards(tmp_pa
     real = h.esptool.run
 
     def logging_run(args, capture=True):
-        h.log.append(("esptool", next(a for a in args if a in ("flash-id", "write-flash"))))
+        h.log.append(("esptool", next(a for a in args if a in ("flash-id", "read-flash", "write-flash"))))
         return real(args, capture)
 
     h.esptool.run = logging_run
     h.run(*flash_args(h))
     kinds = [e[0] if e[0] != "esptool" else e[1] for e in h.log if e[0] in ("open", "close", "esptool")]
-    assert kinds[:3] == ["open", "close", "flash-id"]
+    assert kinds[:6] == ["open", "close", "flash-id", "read-flash", "read-flash", "write-flash"]
     after = kinds[kinds.index("write-flash") + 1:]
     assert after == ["open", "close"]  # one open for the whole rest of the flow, no reopening
 
@@ -947,16 +957,23 @@ def test_default_bundle_only_inside_a_source_checkout(tmp_path):
     (repo / "tools" / "shedwatch_esp32").mkdir(parents=True)
     (repo / "dist").mkdir()
     (repo / "build.py").write_text("")
-    assert cli.default_bundle(repo / "tools" / "shedwatch_esp32" / "cli.py") == repo / "dist"
+    module = repo / "tools" / "shedwatch_esp32" / "cli.py"
+    assert cli.default_bundles(module) == {"esp32": repo / "dist"}
+    (repo / "dist-esp32s3").mkdir()
+    assert cli.default_bundles(module) == {"esp32": repo / "dist", "esp32s3": repo / "dist-esp32s3"}
+    (repo / "dist").rmdir()
+    assert cli.default_bundles(module) == {"esp32s3": repo / "dist-esp32s3"}
+    (repo / "dist-esp32s3").rmdir()
+    assert cli.default_bundles(module) == {"esp32": repo / "dist"}  # for the "isn't a folder" message
     site = tmp_path / "venv" / "Lib" / "site-packages" / "shedwatch_esp32"
     site.mkdir(parents=True)
     (tmp_path / "venv" / "Lib" / "dist").mkdir()
-    assert cli.default_bundle(site / "cli.py") is None
+    assert cli.default_bundles(site / "cli.py") == {}
 
 
 def test_flash_without_bundle_outside_a_checkout_says_so(tmp_path, monkeypatch):
     h = Harness(tmp_path)
-    monkeypatch.setattr(cli, "default_bundle", lambda *a: None)
+    monkeypatch.setattr(cli, "default_bundles", lambda *a: {})
     assert h.run("flash", "--port", "COM7") == 1
     assert "--bundle" in h.text and h.esptool.calls == []
 
@@ -1108,3 +1125,408 @@ def test_a_stray_status_reply_is_not_taken_for_the_answer_to_set_token(tmp_path)
     h.ser.write = write
     assert h.run("rotate-token", "--port", "COM7") == 1
     assert not TOKEN_RE.search(h.text)  # refused, and not shown as accepted
+
+
+# ================= ESP32-S3 and layouts =================
+
+S3_16 = S3_OK
+S3_8 = S3_OK.replace("16MB", "8MB")
+CLASSIC_16 = ESP32_OK.replace("4MB", "16MB")
+
+
+def s3(tmp_path, esptool=None, **kw):
+    return Harness(tmp_path, chip="esp32s3", esptool=esptool or FakeEsptool(info=S3_16), **kw)
+
+
+def option(call, name):
+    return call[call.index(name) + 1]
+
+
+def refused(h, text, *argv):
+    assert h.run(*(argv or flash_args(h))) == 1
+    assert h.esptool.writes() == [] and text in h.text
+    assert "Unexpected" not in h.text
+    assert not any(b'"set_' in w for w in h.sent())
+
+
+# ---- chips ----
+
+@pytest.mark.parametrize("chip, name", [
+    ("ESP32-D0WD-V3", "esp32"), ("ESP32", "esp32"), ("ESP32-S3 (QFN56)", "esp32s3"), ("ESP32-S3", "esp32s3"),
+    ("ESP32-S3-PICO-1 (LGA56)", "esp32s3"), ("ESP32-S31", None), ("ESP32-S3X", None), ("ESP32-S2", None),
+    ("ESP32-C3", None), ("ESP8266EX", None), ("", None)])
+def test_chip_name(chip, name):
+    assert flasher.chip_name(f"esptool v5.0\nChip type:          {chip} (revision v0.2)\n") == name
+
+
+def test_is_octal():
+    assert flasher.is_octal("Flash type set in eFuse: octal (8 data lines)\n") is True
+    assert flasher.is_octal(S3_OK) is False and flasher.is_octal(ESP32_OK) is False and flasher.is_octal("") is False
+
+
+def test_an_s3_bundle_on_a_classic_board_is_refused(tmp_path):
+    h = s3(tmp_path, esptool=FakeEsptool())
+    refused(h, "The bundle is for the ESP32-S3, but this board is an ESP32.")
+
+
+def test_a_classic_bundle_on_an_s3_is_refused(tmp_path):
+    h = Harness(tmp_path, esptool=FakeEsptool(info=S3_16))
+    refused(h, "The bundle is for the ESP32, but this board is an ESP32-S3.")
+
+
+@pytest.mark.parametrize("chip", ["esp32", "esp32s3"])
+def test_a_c3_is_refused(tmp_path, chip):
+    h = Harness(tmp_path, chip=chip, esptool=FakeEsptool(info="Chip type: ESP32-C3\nDetected flash size: 4MB\n"))
+    refused(h, "ESP32-C3")
+
+
+def test_an_octal_s3_is_refused(tmp_path):
+    h = s3(tmp_path, esptool=FakeEsptool(info=S3_16.replace("quad (4", "octal (8")))
+    refused(h, "octal")
+
+
+def test_an_s3_whose_flash_type_is_not_shown_is_refused(tmp_path):
+    h = s3(tmp_path, esptool=FakeEsptool(info=S3_16.split("Flash type")[0], info_rc=2))
+    refused(h, "flash type")
+
+
+def test_an_s3_with_2mb_is_refused(tmp_path):
+    refused(s3(tmp_path, esptool=FakeEsptool(info=S3_OK.replace("16MB", "2MB"))), "at least 4 MB")
+
+
+def test_s3_flash_command(tmp_path):
+    h = s3(tmp_path, inputs=["Home"], layout_answer="")
+    assert h.run(*flash_args(h)) == 0
+    (call,) = h.esptool.writes()
+    assert option(call, "--chip") == "esp32s3" and option(call, "--flash-size") == "16MB"
+    assert option(call, "--flash-mode") == "dio" and option(call, "--flash-freq") == "80m"
+    assert sorted(h.esptool.contents) == [0x0, 0x8000, 0xF000, 0x20000]
+    assert option(call, "0x0").endswith("bootloader.bin")
+    assert h.esptool.contents[0x8000] == table("16mb")
+
+
+@pytest.mark.parametrize("chip, info, start", [("esp32", CLASSIC_16, 0x1000), ("esp32s3", S3_16, 0x0)])
+@pytest.mark.parametrize("layout, size", [("4mb", "4MB"), ("8mb", "8MB"), ("16mb", "16MB")])
+def test_every_chip_and_layout_leaves_nvs_alone(tmp_path, chip, info, start, layout, size):
+    h = Harness(tmp_path, chip=chip, esptool=FakeEsptool(info=info), inputs=["Home"])
+    assert h.run(*flash_args(h, "--layout", layout)) == 0
+    (call,) = h.esptool.writes()
+    assert option(call, "--chip") == chip and option(call, "--flash-size") == size
+    assert h.esptool.contents[0x8000] == table(layout)
+    assert start in h.esptool.contents and len(h.esptool.contents) == 4
+    for at, data in h.esptool.contents.items():
+        end = at + ((len(data) + 0xFFF) & ~0xFFF)
+        assert end <= 0x9000 or at >= 0xF000, hex(at)
+
+
+# ---- reading the table ----
+
+@pytest.mark.parametrize("data, want", [
+    (table("4mb"), ("known", "4mb")), (table("8mb"), ("known", "8mb")), (table("16mb"), ("known", "16mb")),
+    (BLANK, ("blank", None)), (bytes(3072), ("other", None)), (b"\xff" * 3071 + b"\x00", ("other", None))])
+def test_read_layout(tmp_path, data, want):
+    import os
+    h = Harness(tmp_path, esptool=FakeEsptool(table=data))
+    assert cli.read_layout(h.env, "COM7", "esp32s3") == want
+    paths = h.esptool.read_paths
+    assert len(paths) == len(set(paths)) == (1 if want[0] == "known" else 2)
+    assert h.esptool.calls == [
+        ["--port", "COM7", "--chip", "esp32s3", "--no-stub", "read-flash", "0x8000", "0xC00", p] for p in paths]
+    assert not any(os.path.exists(p) or os.path.exists(os.path.dirname(p)) for p in paths)
+
+
+@pytest.mark.parametrize("chip, info", [("esp32", ESP32_OK), ("esp32s3", S3_16)])
+def test_only_the_table_is_read_without_the_stub(tmp_path, chip, info):
+    h = Harness(tmp_path, chip=chip, esptool=FakeEsptool(info=info), inputs=["Home"],
+                layout_answer="" if chip == "esp32s3" else None)
+    assert h.run(*flash_args(h)) == 0
+    flash_id, *reads, write = h.esptool.calls
+    assert len(reads) == 2
+    for read in reads:
+        assert read[:-1] == ["--port", "COM7", "--chip", chip, "--no-stub", "read-flash", "0x8000", "0xC00"]
+    assert "flash-id" in flash_id and "--no-stub" not in flash_id
+    assert "write-flash" in write and "--no-stub" not in write
+
+
+@pytest.mark.parametrize("kw", [
+    {"read_rc": 2}, {"read_rc": 2, "table": table("4mb")}, {"table": None}, {"table": b""}, {"table": BLANK[:-1]},
+    {"table": BLANK + b"\xff"}])
+def test_an_unreadable_table_is_refused(tmp_path, kw):
+    import os
+    h = s3(tmp_path, esptool=FakeEsptool(info=S3_16, **kw))
+    refused(h, "Can't read the board's partition table")
+    (path,) = h.esptool.read_paths
+    assert not os.path.exists(os.path.dirname(path))
+
+
+FLIPPED = b"\xab" + table("8mb")[1:]  # a read error in a known table
+
+
+@pytest.mark.parametrize("extra", [(), ("--layout", "16mb")])
+@pytest.mark.parametrize("kw", [
+    {"table": [FLIPPED, table("8mb")]}, {"table": [BLANK, table("8mb")]}, {"table": [BLANK, FLIPPED]},
+    {"table": [FLIPPED, BLANK]}, {"read_rc": [0, 2]}, {"table": [FLIPPED, FLIPPED], "read_rc": [0, 2]},
+    {"table": [BLANK, None]}, {"table": [BLANK, BLANK[:-1]]}])
+def test_an_unknown_table_must_be_read_the_same_twice(tmp_path, kw, extra):
+    import os
+    # copies: the fake uses the lists up
+    kw = {k: list(v) for k, v in kw.items()}
+    h = s3(tmp_path, esptool=FakeEsptool(info=S3_16, **kw))
+    refused(h, "Can't read the board's partition table", *flash_args(h, *extra))
+    assert "Nothing was written" in h.text and len(h.esptool.read_paths) == 2
+    assert not any(os.path.exists(os.path.dirname(p)) for p in h.esptool.read_paths)
+
+
+def test_layout_option_does_not_skip_an_unreadable_table(tmp_path):
+    h = s3(tmp_path, esptool=FakeEsptool(info=S3_16, read_rc=2))
+    refused(h, "Can't read the board's partition table", *flash_args(h, "--layout", "16mb"))
+
+
+# ---- choosing a layout ----
+
+PROMPT = """ESP32-S3, 16 MB flash. Storage layout:
+  1) 4mb     about 1.4 days
+  2) 8mb     about 8 days
+  3) 16mb    about 21 days  (suggested)
+"""
+
+
+@pytest.mark.parametrize("chip, info", [("esp32", ESP32_OK), ("esp32s3", S3_OK.replace("16MB", "4MB"))])
+@pytest.mark.parametrize("data", [BLANK, bytes(3072)])
+def test_a_4mb_board_is_not_asked(tmp_path, chip, info, data):
+    h = Harness(tmp_path, chip=chip, esptool=FakeEsptool(info=info, table=data), inputs=["Home"])
+    assert h.run(*flash_args(h)) == 0
+    assert h.esptool.contents[0x8000] == table("4mb")
+    assert option(h.esptool.writes()[0], "--flash-size") == "4MB"
+    assert "Choice" not in "".join(h.prompts)
+
+
+@pytest.mark.parametrize("data", [BLANK, bytes(3072)])
+@pytest.mark.parametrize("answer, layout", [("", "16mb"), ("1", "4mb"), ("2", "8mb"), (" 3 ", "16mb")])
+def test_a_16mb_board_is_asked(tmp_path, data, answer, layout):
+    h = s3(tmp_path, esptool=FakeEsptool(info=S3_16, table=data), inputs=["Home"], layout_answer=answer)
+    assert h.run(*flash_args(h)) == 0
+    assert PROMPT in h.out.getvalue() and h.prompts[0] == "Choice [3]: "
+    assert h.esptool.contents[0x8000] == table(layout)
+    assert option(h.esptool.writes()[0], "--flash-size") == layout.upper()
+
+
+@pytest.mark.parametrize("answer", ["9", "x", "0", "-1", "4", "16mb", "\u00b2", "\u0663", "1 2"])
+def test_a_wrong_layout_answer_is_refused(tmp_path, answer):
+    refused(s3(tmp_path, layout_answer=answer), "That isn't one of the listed layouts.")
+
+
+def test_no_layout_answer_is_refused(tmp_path):
+    h = s3(tmp_path)
+    h.env.input = lambda prompt="": (_ for _ in ()).throw(EOFError())
+    refused(h, "No answer was given")
+
+
+def test_an_8mb_board_is_offered_two(tmp_path):
+    h = s3(tmp_path, esptool=FakeEsptool(info=S3_8), inputs=["Home"], layout_answer="")
+    assert h.run(*flash_args(h)) == 0
+    assert "8 MB flash" in h.text and "16mb" not in h.text
+    assert "  2) 8mb     about 8 days  (suggested)" in h.text and h.prompts[0] == "Choice [2]: "
+    assert h.esptool.contents[0x8000] == table("8mb")
+
+
+def test_a_bundle_with_only_4mb_does_not_ask_on_a_larger_board(tmp_path):
+    h = Harness(tmp_path, esptool=FakeEsptool(info=CLASSIC_16), bundle_layouts=(), inputs=["Home"])
+    assert h.run(*flash_args(h)) == 0
+    assert option(h.esptool.writes()[0], "--flash-size") == "4MB"
+
+
+def test_a_known_layout_is_kept_without_a_question(tmp_path):
+    h = s3(tmp_path, device=Device(**SEEN_BEFORE), reflash=True, interactive=False,
+           esptool=FakeEsptool(info=S3_16, table=table("8mb")))
+    assert h.run(*flash_args(h)) == 0
+    assert h.prompts == [] and h.esptool.contents[0x8000] == table("8mb")
+    assert option(h.esptool.writes()[0], "--flash-size") == "8MB"  # the layout's, not the detected size
+
+
+def test_the_boards_own_layout_as_option_asks_nothing(tmp_path):
+    h = s3(tmp_path, device=Device(**SEEN_BEFORE), reflash=True, esptool=FakeEsptool(info=S3_16, table=table("8mb")))
+    assert h.run(*flash_args(h, "--layout", "8mb")) == 0
+    assert h.prompts == [] and "lost" not in h.text
+
+
+def change(tmp_path, **kw):
+    return s3(tmp_path, device=Device(**SEEN_BEFORE), reflash=True,
+              esptool=FakeEsptool(info=S3_16, table=table("4mb")), **kw)
+
+
+def test_a_layout_change_asks_for_yes(tmp_path):
+    h = change(tmp_path, inputs=["yes"])
+    assert h.run(*flash_args(h, "--layout", "16mb")) == 0
+    assert "Stored readings will be lost. Wi-Fi settings and token are kept." in h.out.getvalue()
+    assert h.esptool.contents[0x8000] == table("16mb") and len(h.prompts) == 1
+    assert h.device.token == SEEN_BEFORE["token"] and h.device.ssid == "Old"
+
+
+@pytest.mark.parametrize("answer", ["", "y", "no", "YES", "yes please"])
+def test_a_layout_change_is_cancelled_by_anything_else(tmp_path, answer):
+    h = change(tmp_path, inputs=[answer])
+    refused(h, "Cancelled", *flash_args(h, "--layout", "16mb"))
+
+
+def test_a_layout_change_without_a_console_is_refused(tmp_path):
+    h = change(tmp_path, interactive=False)
+    refused(h, "questions can't be asked here", *flash_args(h, "--layout", "16mb"))
+    assert "Nothing was written" in h.text and h.prompts == []
+
+
+def test_a_question_without_a_console_is_refused(tmp_path):
+    h = s3(tmp_path, device=Device(**SEEN_BEFORE), reflash=True, interactive=False)
+    refused(h, "--layout")
+    assert h.prompts == []
+
+
+def test_a_layout_that_does_not_fit_is_refused(tmp_path):
+    h = Harness(tmp_path)
+    refused(h, "needs 16 MB of flash", *flash_args(h, "--layout", "16mb"))
+
+
+@pytest.mark.parametrize("extra", [(), ("--layout", "16mb")])
+def test_a_kept_layout_the_bundle_lacks_is_refused(tmp_path, extra):
+    h = Harness(tmp_path, esptool=FakeEsptool(info=CLASSIC_16, table=table("16mb")), bundle_layouts=())
+    refused(h, "16mb", *flash_args(h, *extra))
+    assert "doesn't have the 16mb layout" in h.text
+
+
+@pytest.mark.parametrize("extra", [(), ("--layout", "4mb"), ("--layout", "16mb")])
+def test_a_known_layout_larger_than_the_flash_is_refused(tmp_path, extra):
+    h = Harness(tmp_path, esptool=FakeEsptool(table=table("16mb")))
+    refused(h, "needs 16 MB of flash", *flash_args(h, *extra))
+
+
+def test_an_unknown_layout_option(tmp_path):
+    h = Harness(tmp_path)
+    with pytest.raises(SystemExit):
+        h.run(*flash_args(h, "--layout", "32mb"))
+    assert h.esptool.calls == []
+
+
+# ---- the default bundle ----
+
+@pytest.mark.parametrize("info, chip", [(ESP32_OK, "esp32"), (S3_OK.replace("16MB", "4MB"), "esp32s3")])
+def test_with_two_default_bundles_the_boards_chip_decides(tmp_path, monkeypatch, info, chip):
+    h = Harness(tmp_path, esptool=FakeEsptool(info=info), inputs=["Home"])
+    both = {c: make_bundle(tmp_path / c, c) for c in ("esp32", "esp32s3")}
+    monkeypatch.setattr(cli, "default_bundles", lambda *a: both)
+    real, seen = cli.bundle_mod.load, []
+    monkeypatch.setattr(cli.bundle_mod, "load", lambda p: (seen.append((p, len(h.esptool.calls))), real(p))[1])
+    assert h.run("flash", "--port", "COM7") == 0
+    assert seen == [(both[chip], 1)]  # after flash-id, before anything else
+    assert option(h.esptool.writes()[0], "--chip") == chip
+
+
+def test_with_two_default_bundles_the_wrong_one_in_the_folder_is_refused(tmp_path, monkeypatch):
+    h = Harness(tmp_path, esptool=FakeEsptool(info=S3_16))
+    both = {c: make_bundle(tmp_path / c, "esp32") for c in ("esp32", "esp32s3")}
+    monkeypatch.setattr(cli, "default_bundles", lambda *a: both)
+    refused(h, "The bundle is for the ESP32", "flash", "--port", "COM7")
+
+
+def test_one_default_bundle_is_loaded_before_the_board_is_touched(tmp_path, monkeypatch):
+    h = Harness(tmp_path)
+    bad = make_bundle(tmp_path / "bad", "esp32s3")
+    (bad / "bootloader.bin").write_bytes(b"corrupt")
+    monkeypatch.setattr(cli, "default_bundles", lambda *a: {"esp32s3": bad})
+    refused(h, "bootloader.bin", "flash", "--port", "COM7")
+    assert h.esptool.calls == [] and h.opened == []
+
+
+# ---- ports ----
+
+NATIVE = "This is the board's USB port. Use the one marked COM."
+
+
+@pytest.mark.parametrize("command", ["flash", "configure", "rotate-token", "info", "erase"])
+@pytest.mark.parametrize("given", [(), ("--port", "COM8"), ("--port", "com8")])
+def test_the_native_usb_port_is_refused(tmp_path, command, given):
+    h = s3(tmp_path, ports=[Port("COM8", native=True)])
+    extra = ("--bundle", str(h.bundle)) if command == "flash" else ()
+    assert h.run(command, *extra, *given) == 1
+    assert NATIVE in h.text and h.opened == [] and h.esptool.calls == []
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows port names")
+@pytest.mark.parametrize("given", [r"\\.\COM8", r"\\.\com8", "//./COM8", r"\\?\COM8", "COM8:"])
+def test_another_name_of_the_native_usb_port_is_refused_on_windows(tmp_path, given):
+    h = s3(tmp_path, ports=["COM18", Port("COM8", native=True)])
+    assert h.run("info", "--port", given) == 1
+    assert NATIVE in h.text and h.opened == [] and h.esptool.calls == []
+
+
+def test_a_link_to_the_native_usb_port_is_refused(h, monkeypatch):
+    link = "/dev/serial/by-id/usb-Espressif"
+    monkeypatch.setattr(cli.sys, "platform", "linux")
+    monkeypatch.setattr(cli.os.path, "realpath", lambda p: "/dev/ttyACM0" if p == link else p)
+    h.ports = [Port("/dev/ttyACM0", native=True), "/dev/ttyUSB0"]
+    for given in (link, "/dev/ttyACM0"):
+        with pytest.raises(cli.ToolError, match="board's USB port"):
+            cli.choose_port(h.env, given)
+    assert cli.choose_port(h.env, "/dev/ttyUSB0") == "/dev/ttyUSB0"
+
+
+@pytest.mark.parametrize("given", ["COM7", "\\\\.\\COM7"])
+def test_a_given_port_is_used_when_the_ports_cant_be_listed(h, given):
+    def fail():
+        raise OSError("no such device")
+
+    h.env.list_ports = fail
+    assert cli.choose_port(h.env, given) == given
+
+
+def test_the_native_usb_port_is_marked_in_the_list(tmp_path):
+    h = s3(tmp_path, ports=["COM3", Port("COM8", native=True)], inputs=["2"], token_answer=None)
+    assert h.run("flash", "--bundle", str(h.bundle)) == 1
+    lines = h.out.getvalue().splitlines()
+    assert "  1. COM3" in lines and "  2. COM8 (native USB; not supported)" in lines
+    assert NATIVE in h.text and h.opened == [] and h.esptool.calls == []
+
+
+def test_ports_are_listed_with_the_native_one_known_by_its_vendor(monkeypatch):
+    from types import SimpleNamespace as N
+    found = [N(device="COM3", vid=0x1A86), N(device="COM8", vid=0x303A), N(device="COM1", vid=None)]
+    monkeypatch.setattr(serial_link.serial.tools.list_ports, "comports", lambda: found)
+    assert serial_link.list_ports() == [Port("COM3"), Port("COM8", native=True), Port("COM1")]
+
+
+# ---- erase and info ----
+
+@pytest.mark.parametrize("info, chip", [(ESP32_OK, "esp32"), (S3_16, "esp32s3")])
+def test_erase_uses_the_detected_chip(tmp_path, info, chip):
+    h = Harness(tmp_path, esptool=FakeEsptool(info=info), inputs=["erase"])
+    assert h.run("erase", "--port", "COM7") == 0
+    (call,) = [c for c in h.esptool.calls if "erase-flash" in c]
+    assert option(call, "--chip") == chip
+
+
+def info_lines(h):
+    assert h.run("info", "--port", "COM7") == 0
+    assert "Unexpected" not in h.text
+    return dict(re.split(r":\s+", line, maxsplit=1) for line in h.out.getvalue().splitlines() if line.startswith(
+        ("Chip:", "Flash:", "Layout:")))
+
+
+@pytest.mark.parametrize("layout", layouts.LAYOUTS)
+def test_info_shows_chip_flash_and_layout(tmp_path, layout):
+    dev = Device(chip="esp32s3", flash_bytes=16 * 1024 * 1024, log_bytes=layout.log_bytes)
+    assert info_lines(Harness(tmp_path, device=dev)) == {"Chip": "ESP32-S3", "Flash": "16 MB", "Layout": layout.name}
+
+
+def test_info_from_old_firmware(tmp_path):
+    dev = Device(chip=None, flash_bytes=None, log_bytes=None)
+    assert info_lines(Harness(tmp_path, device=dev)) == dict.fromkeys(("Chip", "Flash", "Layout"), "unknown")
+
+
+@pytest.mark.parametrize("value", [["x"], {"a": 1}, True, False, 1.5, float("nan"), -1, 0, 10 ** 400, ""])
+def test_info_odd_types(tmp_path, value):
+    dev = Device(chip=value, flash_bytes=value, log_bytes=value)
+    assert info_lines(Harness(tmp_path, device=dev)) == dict.fromkeys(("Chip", "Flash", "Layout"), "unknown")
+
+
+def test_info_escapes_an_unknown_chip(tmp_path):
+    got = info_lines(Harness(tmp_path, device=Device(chip="esp\x1b[31m", flash_bytes=0xE0000, log_bytes=5)))
+    assert got == {"Chip": "esp\\x1b[31m", "Flash": "0.875 MB", "Layout": "unknown"}

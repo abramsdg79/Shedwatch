@@ -173,6 +173,8 @@ fn start_failed(e: StartError) -> Response {
         StartError::NoFirmware => (StatusCode::NOT_FOUND, NO_FIRMWARE),
         StartError::Busy => (StatusCode::CONFLICT, BUSY),
         StartError::AlreadyRunning => (StatusCode::CONFLICT, "the device already runs this build"),
+        StartError::WrongChip => (StatusCode::CONFLICT, "this firmware is for a different chip"),
+        StartError::UnknownChip => (StatusCode::CONFLICT, "the device's chip isn't known yet"),
         StartError::Offline => (StatusCode::BAD_GATEWAY, UNREACHABLE),
         StartError::WrongDevice => (StatusCode::BAD_GATEWAY, "a different device answers at this address"),
         // Already logged by the manager.
@@ -383,6 +385,8 @@ mod tests {
             (StartError::NoFirmware, 404, "no such firmware"),
             (StartError::Busy, 409, "the device is busy; try again shortly"),
             (StartError::AlreadyRunning, 409, "the device already runs this build"),
+            (StartError::WrongChip, 409, "this firmware is for a different chip"),
+            (StartError::UnknownChip, 409, "the device's chip isn't known yet"),
             (StartError::Offline, 502, "the device could not be reached"),
             (StartError::WrongDevice, 502, "a different device answers at this address"),
             (StartError::Internal, 500, "internal error"),

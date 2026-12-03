@@ -15,6 +15,12 @@ export interface DeviceStatus {
   reset_reason: string
   rssi: number
   heap_free: number
+  /** Absent (null) from old firmware, which is a classic ESP32. "" if the device
+   *  sent something that isn't a chip name. Never test it for truthiness. */
+  chip?: string | null
+  /** Absent, null or 0 if unknown. */
+  flash_bytes?: number | null
+  log_bytes?: number | null
 }
 
 export interface DeviceView {
@@ -37,6 +43,7 @@ export interface FirmwareFile {
   version: string
   size: number
   uploaded_ms: number
+  chip: 'esp32' | 'esp32s3'
 }
 
 export interface DeviceBody {

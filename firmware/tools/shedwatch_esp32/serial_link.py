@@ -7,14 +7,17 @@ with `@SW ` and hold a JSON object with a boolean "ok" count as replies."""
 import json
 import sys
 import time
+from dataclasses import dataclass
 
 import serial
+import serial.tools.list_ports
 
 BAUD = 115200
 PREFIX = b"@SW "
 FRAME_MAX = 512  # "@SW ", the JSON and the line end together
 _LINE_MAX = 4096  # longer received lines are noise
 _POLL = 0.1
+ESPRESSIF_VID = 0x303A
 
 
 class LinkError(Exception):
@@ -23,6 +26,16 @@ class LinkError(Exception):
 
 class LinkTimeout(LinkError):
     pass
+
+
+@dataclass(frozen=True)
+class Port:
+    device: str
+    native: bool = False  # the chip's own USB, where the console isn't
+
+
+def list_ports():
+    return [Port(p.device, p.vid == ESPRESSIF_VID) for p in serial.tools.list_ports.comports()]
 
 
 def _io_errors():

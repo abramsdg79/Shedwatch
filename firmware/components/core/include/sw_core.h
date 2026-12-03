@@ -182,6 +182,12 @@ sw_img sw_read_img(sw_read_pending_fn, void *ctx, unsigned tries);
  * (VALID), and isn't the image of an update that was never confirmed. */
 bool sw_crash_target_ok(bool other_valid, const char *other_build, const char *upd_build, sw_upd upd);
 
+/* --- Images --- */
+
+/* Length of an image once signed: 68 bytes more (ECDSA, V1), or padded to 4096
+ * and one sector more (RSA, V2). 0 if that doesn't fit in 32 bits. */
+uint32_t sw_signed_len(uint32_t image_len, bool v2);
+
 /* --- Serial commands --- */
 
 typedef enum { SW_CMD_BAD, SW_CMD_STATUS, SW_CMD_SET_WIFI, SW_CMD_SET_TOKEN } sw_cmd_type;

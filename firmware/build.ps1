@@ -1,27 +1,36 @@
-# Build and sign the ESP32 firmware into firmware/dist. Uses Docker, or a native
-# ESP-IDF when IDF_PATH is set (run its export.ps1 first).
+# Build and sign the ESP32 firmware into firmware/dist, or dist-esp32s3. Uses
+# Docker, or a native ESP-IDF when IDF_PATH is set (run its export.ps1 first).
 #
 # Options:
+#   --chip NAME         esp32 (default) or esp32s3
 #   --key PATH          signing key (default
-#                       %USERPROFILE%\.shedwatch\esp32-signing-key.pem, created
-#                       if missing)
+#                       %USERPROFILE%\.shedwatch\esp32-signing-key.pem, or
+#                       esp32s3-signing-key.pem; created if missing)
 #   --generate-key      also create the --key file if missing (or -GenerateKey)
-#   --test-image NAME   build a deliberately faulty image into dist-<name>;
+#   --test-image NAME   build a deliberately faulty image into dist-<name>
+#                       (dist-esp32s3-<name> for the S3);
 #                       names are in main/Kconfig.projbuild
 $ErrorActionPreference = 'Stop'
 
 $image = 'espressif/idf:v5.5.1'
-$key = Join-Path $env:USERPROFILE '.shedwatch\esp32-signing-key.pem'
+$chip = 'esp32'
+$key = ''
 $explicit = $false
 $generateKey = $false
 $testImage = 'NONE'
 for ($i = 0; $i -lt $args.Count; $i++) {
     if ($args[$i] -in '--generate-key', '-GenerateKey') { $generateKey = $true; continue }
-    if ($args[$i] -notin '--key', '--test-image') { throw "unknown option: $($args[$i])" }
+    if ($args[$i] -notin '--chip', '--key', '--test-image') { throw "unknown option: $($args[$i])" }
     if (-not $args[$i + 1]) { throw "$($args[$i]) needs a value" }
-    if ($args[$i] -eq '--key') { $key = $args[$i + 1]; $explicit = $true } else { $testImage = $args[$i + 1] }
+    switch ($args[$i]) {
+        '--chip' { $chip = $args[$i + 1] }
+        '--key' { $key = $args[$i + 1]; $explicit = $true }
+        '--test-image' { $testImage = $args[$i + 1] }
+    }
     $i++
 }
+if ($chip -cnotin 'esp32', 'esp32s3') { throw "unknown chip: $chip" }
+if (-not $explicit) { $key = Join-Path $env:USERPROFILE ".shedwatch\$chip-signing-key.pem" }
 
 $key = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($key)
 if ($explicit -and -not $generateKey -and -not (Test-Path -LiteralPath $key)) {
@@ -41,7 +50,7 @@ if (Get-Command git -ErrorAction SilentlyContinue) {
 
 # Invoke-Step none|ro|rw <build.py arguments>: the first says how the key is mounted
 function Invoke-Step($access, [string[]]$stepArgs) {
-    $stepArgs += '--test-image', $testImage
+    $stepArgs += '--chip', $chip, '--test-image', $testImage
     if ($env:IDF_PATH) {
         if ($access -ne 'none') { $stepArgs += '--key', $key }
         & python "$PSScriptRoot\build.py" @stepArgs

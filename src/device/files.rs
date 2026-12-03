@@ -21,10 +21,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, anyhow, bail};
 use serde::Serialize;
 
-use super::image::{ImageError, MAX_IMAGE_BYTES, inspect};
+use super::image::{Chip, ImageError, MAX_IMAGE_BYTES, inspect};
 use super::proto::is_hex64;
 
-/// Newest files kept after a save (plus any in `keep`).
+/// Newest files of each chip kept after a save (plus any in `keep`).
 const KEEP_NEWEST: usize = 5;
 /// A temporary file untouched this long is a leftover and is removed.
 const STALE_TEMP: Duration = Duration::from_secs(3600);
@@ -38,6 +38,7 @@ static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 pub struct FirmwareFile {
     pub build_id: String,
     pub version: String,
+    pub chip: Chip,
     pub size: u64,
     /// The file's modified time, in ms since the Unix epoch.
     pub uploaded_ms: i64,
@@ -144,6 +145,7 @@ impl FirmwareFiles {
         let file = FirmwareFile {
             build_id: info.build_id,
             version: info.version,
+            chip: info.chip,
             size: bytes.len() as u64,
             uploaded_ms: ms_of(meta.modified()?),
         };
@@ -263,7 +265,7 @@ impl FirmwareFiles {
     }
 
     /// Checks and stores an image under its build ID, replacing a file of the
-    /// same build, then removes all but the newest five. Files named in `keep`
+    /// same build, then removes all but the newest five of each chip. Files named in `keep`
     /// (and the one just saved) are never removed, so more than five can remain,
     /// and a file in `keep` is only ever "replaced" by identical bytes (an
     /// update may be reading it); anything else is an error. A build in `keep`
@@ -295,13 +297,17 @@ impl FirmwareFiles {
         let saved = FirmwareFile {
             build_id: info.build_id,
             version: info.version,
+            chip: info.chip,
             size: bytes.len() as u64,
             uploaded_ms: now_ms,
         };
         let mut pruned = false;
-        for old in self.list_unlocked()?.iter().skip(KEEP_NEWEST) {
-            if old.build_id != saved.build_id && !keep.contains(&old.build_id) {
-                pruned |= std::fs::remove_file(self.dir.join(file_name(&old.build_id))).is_ok();
+        let stored = self.list_unlocked()?;
+        for chip in Chip::ALL {
+            for old in stored.iter().filter(|f| f.chip == chip).skip(KEEP_NEWEST) {
+                if old.build_id != saved.build_id && !keep.contains(&old.build_id) {
+                    pruned |= std::fs::remove_file(self.dir.join(file_name(&old.build_id))).is_ok();
+                }
             }
         }
         if pruned {
@@ -398,7 +404,7 @@ mod tests {
         let saved = f.save(&img, 5_000, &[]).unwrap();
         assert_eq!(
             saved,
-            FirmwareFile { build_id: id(1), version: "0.1.0".into(), size: 300, uploaded_ms: 5_000 }
+            FirmwareFile { build_id: id(1), version: "0.1.0".into(), chip: Chip::Esp32, size: 300, uploaded_ms: 5_000 }
         );
         assert_eq!(f.list().unwrap(), vec![saved]);
         assert_eq!(f.read(&id(1)).unwrap(), img);
@@ -456,6 +462,38 @@ mod tests {
         let ids: Vec<String> = f.list().unwrap().into_iter().map(|x| x.build_id).collect();
         assert_eq!(ids, vec![id(6), id(5), id(4), id(3), id(2)]);
         assert_eq!(names(&f).len(), 5);
+    }
+
+    fn s3(seed: u8) -> Vec<u8> {
+        let mut b = image(seed);
+        b[12] = 9;
+        b
+    }
+
+    fn ids(f: &FirmwareFiles, chip: Chip) -> Vec<String> {
+        f.list().unwrap().into_iter().filter(|x| x.chip == chip).map(|x| x.build_id).collect()
+    }
+
+    #[test]
+    fn the_newest_five_are_kept_for_each_chip() {
+        let (_d, f) = files();
+        for s in 1..=5u8 {
+            f.save(&image(s), s as i64 * 1000, &[]).unwrap();
+        }
+        for s in 11..=16u8 {
+            assert_eq!(f.save(&s3(s), s as i64 * 1000, &[]).unwrap().chip, Chip::Esp32S3);
+        }
+        assert_eq!(ids(&f, Chip::Esp32S3), vec![id(16), id(15), id(14), id(13), id(12)]);
+        assert_eq!(ids(&f, Chip::Esp32), vec![id(5), id(4), id(3), id(2), id(1)]);
+        // A kept file counts, but is never removed.
+        f.save(&s3(17), 17_000, &[id(12)]).unwrap();
+        f.save(&s3(18), 18_000, &[id(12)]).unwrap();
+        assert_eq!(ids(&f, Chip::Esp32S3), vec![id(18), id(17), id(16), id(15), id(14), id(12)]);
+        assert_eq!(ids(&f, Chip::Esp32).len(), 5);
+        // No longer kept: gone at the next save, whichever chip that is for.
+        f.save(&image(6), 19_000, &[]).unwrap();
+        assert_eq!(ids(&f, Chip::Esp32S3), vec![id(18), id(17), id(16), id(15), id(14)]);
+        assert_eq!(ids(&f, Chip::Esp32), vec![id(6), id(5), id(4), id(3), id(2)]);
     }
 
     #[test]
