@@ -17,12 +17,21 @@ Shedwatch connects to the device. The device never connects to Shedwatch or to t
 
 ## What has been tested
 
-On one board (ESP32-D0WD-V3 revision 3.1, 4 MB, CP210x USB):
-- USB flashing, saved settings kept over a reflash, and the USB settings protocol.
-- A new image that crashes, resets, or is never confirmed goes back to the old one, including the first update after a USB flash. A firmware that starts crash-looping goes back to the other slot.
-- Images that are unsigned, signed with another key, truncated or altered are refused. (The altered one failed its checksum; one with a repaired checksum hasn't been tried.)
+On one board (ESP32-D0WD-V3 revision 3.1, 4 MB, CP210x USB), set up from Windows, on a real Wi-Fi network and updated from Shedwatch:
+- **USB:** flashing, and Wi-Fi settings and token kept over a reflash.
+- **Updates:** updating, going back to an older version, and restarting Shedwatch in the middle of an update.
+- **Broken firmware:** images that crash at start or after a minute, never join the Wi-Fi, don't serve the API or can't take another update. Each went back to the old firmware by itself; the crash at start was the first update after a USB flash. Firmware that started crashing after its trial went back to the other slot.
+- **Refusals:** images signed with another key, truncated or altered (also with a repaired checksum), wrong tokens, and replayed requests and replies.
+- **Interruptions:** an upload cut off, and the power cut during an upload and during the trial.
+- **Wi-Fi:** a wrong password, a network that doesn't exist, and the Wi-Fi switched off and on again (about a minute or less).
 
-In those tests the update images were copied into place over USB. The HTTP API and updates through it have been run in an emulator and in automated tests only. **Not yet tried on a board:** joining a real Wi-Fi network, updating it from Shedwatch, power cuts during an update, and the `shedwatch-esp32` tool from start to finish. Macs, Linux computers and CH340 adapters haven't been tried at all.
+**Not tried on a board:**
+- A second board, other ESP32 boards, and CH340 adapters. Flashing from Linux or a Mac.
+- A network that gives out no IP address, and a longer Wi-Fi outage.
+- A power cut in the instant between saving a new image and switching to it.
+- A release download (there is none yet), and someone new following this page from start to finish.
+
+In an emulator, the board once refused a valid request (401) for an unknown reason. It didn't happen in 500 requests to the board. Shedwatch tries again once, and logs it.
 
 ## What you need
 

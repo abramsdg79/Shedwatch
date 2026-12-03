@@ -42,7 +42,7 @@ It works the same anywhere the grid goes down. The South African touches are the
 - **Battery**: runtime by load, a night battery planner (what SoC lasts to sunrise), and a grid outage report.
 - **Inverter**: your system (inverters, batteries, solar strings, install dates and warranties), temperatures, grid voltage and frequency (sags and swells), the System Mode time slots, and a history of settings changes. Read-only.
 - **Settings**: describe your system and set up Discord, alerts and the tariff in the app, behind an admin password. An optional second, shared User password locks the dashboard so it can only be viewed after a login.
-- **ESP32 devices** (early): manage ESP32 boards on your Wi-Fi and update their firmware from the app. They don't read the inverter yet. See [docs/esp32.md](docs/esp32.md).
+- **ESP32 devices** (early): manage ESP32 boards on your Wi-Fi and update their firmware from the app. They don't read the inverter yet. See [ESP32 devices](#esp32-devices-early) below.
 - **Discord alerts**: grid lost and restored (with an outage summary), low SoC, faults, comms lost, low backup runtime during an outage, an evening "backup short tonight" check, a daily summary, and notices after a restart.
 
 ## Prerequisites
@@ -179,17 +179,30 @@ Reads the inverter once and prints values; compare with the inverter screen (che
 ## Uninstall
 `sudo make uninstall` removes the binary, unit and udev rule, but keeps `/etc/shedwatch` and `/var/lib/shedwatch`.
 
-## Illusions of grandeur
-*(Partly built.)* The big idea is to read inverters over Wi-Fi, through small ESP32 devices, instead of needing the Shedwatch machine wired to the inverter.
+## ESP32 devices (early)
+The aim is to read inverters over Wi-Fi, through small ESP32 boards placed near them, instead of needing the Shedwatch machine wired to the inverter. The first phase is built: a platform for flashing the boards once over USB and then looking after them from Shedwatch. **The boards don't read an inverter yet**, so the wired RS-485 connection is still how Shedwatch gets its data.
 
-**What exists:** the platform. You can flash an ESP32, add it in Shedwatch by address and token, see whether it is online, and update its firmware from the app, with an automatic return to the old version if the new one fails. See [docs/esp32.md](docs/esp32.md), including what has been tested so far.
+Setup, updates, recovery and security limits are in [docs/esp32.md](docs/esp32.md).
 
-**What doesn't exist yet:**
-- **On the ESP32:** connecting to an inverter and exposing its data through the device's API.
-- **In Shedwatch:** collecting that data periodically.
-- **One or more inverters:** so systems with several inverters can be monitored by a single running Shedwatch.
+### What works now
+- **Flash once over USB.** A command-line tool (`shedwatch-esp32`) flashes the board, asks for the Wi-Fi details and shows the device's IP address and token.
+- **Manage it in Settings → Devices** (Admin only). Add one or more boards by address and token, and see which are online, their firmware version and their signal.
+- **Update over Wi-Fi.** Upload a firmware file to Shedwatch and send it to a board. Each update runs on trial first, and the old firmware comes back by itself if the new one crashes, can't join the Wi-Fi or can't be updated again.
+- **Signed at both ends.** Boards only accept updates signed with the key they were flashed with. The token signs requests and replies and is never sent over the network. Traffic is not encrypted, so keep boards on a private network.
+- **Your own builds.** The firmware (ESP-IDF, in C) and the tools are in [firmware/](firmware/). Building with Docker makes your own signing key.
 
-When, or whether, this happens depends on time, components and other systems to test with.
+### Where it stands
+- **Hardware:** classic ESP32 with at least 4 MB of flash. Tested on one board, an ESP32-D0WD-V3 with a CP210x USB chip, from Windows. Newer chips (S2, S3, C3 and so on) aren't supported.
+- **Tested on that board:** updates and downgrades over Wi-Fi, deliberately broken firmware, refused and interrupted uploads, power cuts, and Wi-Fi problems. [What has been tested, and what hasn't](docs/esp32.md#what-has-been-tested).
+- **No release yet:** there is no ready-made firmware to download, so for now you build it yourself.
+
+### What is next
+1. **First release:** firmware to download and flash without Docker, after a walk-through of the instructions by a newcomer.
+2. **Reading the inverter:** Modbus over RS-485 on the board. Shedwatch sends the list of registers, and the board returns the raw values.
+3. **Logging and catch-up:** the board keeps about a day of readings when Shedwatch can't reach it, and Shedwatch collects them afterwards. Flash space is already set aside for this.
+4. **Shedwatch hosted elsewhere:** for example in the cloud, reaching the boards over a private network such as NetBird.
+
+Monitoring several inverters from one Shedwatch is also wanted, but not yet designed. There are no dates: it depends on time, components and other systems to test with.
 
 ## Licence
 MIT, see [LICENSE](LICENSE) and [NOTICE](NOTICE). Exception: the patched kernel driver in [deploy/uport1150-rs485/](deploy/uport1150-rs485/) is GPL-2.0-or-later, like the Linux driver it is based on (see its [COPYING](deploy/uport1150-rs485/COPYING)).
