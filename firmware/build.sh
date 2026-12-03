@@ -7,7 +7,8 @@
 #   --key PATH          signing key (default ~/.shedwatch/esp32-signing-key.pem,
 #                       or esp32s3-signing-key.pem; created if missing)
 #   --generate-key      also create the --key file if missing
-#   --test-image NAME   build a deliberately faulty image into dist-<name>;
+#   --test-image NAME   build a deliberately faulty image into dist-<name>
+#                       (dist-esp32s3-<name> for the S3);
 #                       names are in main/Kconfig.projbuild
 set -euo pipefail
 

@@ -189,17 +189,18 @@ Setup, updates, recovery and security limits are in [docs/esp32.md](docs/esp32.m
 - **Manage it in Settings → Devices** (Admin only). Add one or more boards by address and token, and see which are online, their firmware version and their signal.
 - **Update over Wi-Fi.** Upload a firmware file to Shedwatch and send it to a board. Each update runs on trial first, and the old firmware comes back by itself if the new one crashes, can't join the Wi-Fi or can't be updated again.
 - **Signed at both ends.** Boards only accept updates signed with the key they were flashed with. The token signs requests and replies and is never sent over the network. Traffic is not encrypted, so keep boards on a private network.
-- **Your own builds.** The firmware (ESP-IDF, in C) and the tools are in [firmware/](firmware/). Building with Docker makes your own signing key.
+- **Your own builds.** The firmware (ESP-IDF, in C) and the tools are in [firmware/](firmware/). Building with Docker makes your own signing key for each chip.
 
 ### Where it stands
-- **Hardware:** classic ESP32 with at least 4 MB of flash. Tested on one board, an ESP32-D0WD-V3 with a CP210x USB chip, from Windows. Newer chips (S2, S3, C3 and so on) aren't supported.
-- **Tested on that board:** updates and downgrades over Wi-Fi, deliberately broken firmware, refused and interrupted uploads, power cuts, and Wi-Fi problems. [What has been tested, and what hasn't](docs/esp32.md#what-has-been-tested).
-- **No release yet:** there is no ready-made firmware to download, so for now you build it yourself.
+- **Hardware:** classic ESP32 or ESP32-S3 (quad flash) with at least 4 MB of flash; other chips (S2, C3 and so on) aren't supported. Tested on an ESP32-S3 (16 MB, CH343 USB) and on a classic ESP32-D0WD-V3 (4 MB, CP210x USB), from Windows.
+- **Storage layouts:** when flashing a board with 8 MB or more you choose how much flash is kept for readings later: about 1.4, 8 or 21 days (`4mb`, `8mb`, `16mb`). Nothing is stored there yet. The classic `8mb` and `16mb` layouts were only tried in an emulator.
+- **Tested:** updates and downgrades over Wi-Fi, deliberately broken firmware, refused and interrupted uploads, power cuts, and Wi-Fi problems, on the S3 with this version. The classic board was tested with the first version of the platform; this version is not yet tested on it. [What has been tested, and what hasn't](docs/esp32.md#what-has-been-tested).
+- **No release yet:** there is no ready-made firmware to download, so for now you build it yourself. A release will have two ZIPs, one per chip, each with its own signing key.
 
 ### What is next
 1. **First release:** firmware to download and flash without Docker, after a walk-through of the instructions by a newcomer.
 2. **Reading the inverter:** Modbus over RS-485 on the board. Shedwatch sends the list of registers, and the board returns the raw values.
-3. **Logging and catch-up:** the board keeps about a day of readings when Shedwatch can't reach it, and Shedwatch collects them afterwards. Flash space is already set aside for this.
+3. **Logging and catch-up:** the board keeps about a day of readings when Shedwatch can't reach it, and Shedwatch collects them afterwards. Flash space is set aside for this, as the storage layouts above.
 4. **Shedwatch hosted elsewhere:** for example in the cloud, reaching the boards over a private network such as NetBird.
 
 Monitoring several inverters from one Shedwatch is also wanted, but not yet designed. There are no dates: it depends on time, components and other systems to test with.
