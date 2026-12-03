@@ -192,9 +192,9 @@ Setup, updates, recovery and security limits are in [docs/esp32.md](docs/esp32.m
 - **Your own builds.** The firmware (ESP-IDF, in C) and the tools are in [firmware/](firmware/). Building with Docker makes your own signing key for each chip.
 
 ### Where it stands
-- **Hardware:** classic ESP32 or ESP32-S3 (quad flash) with at least 4 MB of flash; other chips (S2, C3 and so on) aren't supported. Tested on an ESP32-S3 (16 MB, CH343 USB) and on a classic ESP32-D0WD-V3 (4 MB, CP210x USB), from Windows.
+- **Hardware:** classic ESP32 or ESP32-S3 with quad flash, either with at least 4 MB of flash; other chips (S2, C3 and so on) aren't supported. Tested on an ESP32-S3 (16 MB, CH343 USB) and on a classic ESP32-D0WD-V3 (4 MB, CP210x USB), from Windows. Flashing a classic board with this version of the tool is not yet tested.
 - **Storage layouts:** when flashing a board with 8 MB or more you choose how much flash is kept for readings later: about 1.4, 8 or 21 days (`4mb`, `8mb`, `16mb`). Nothing is stored there yet. The classic `8mb` and `16mb` layouts were only tried in an emulator.
-- **Tested:** updates and downgrades over Wi-Fi, deliberately broken firmware, refused and interrupted uploads, power cuts, and Wi-Fi problems, on the S3 with this version. The classic board was tested with the first version of the platform; this version is not yet tested on it. [What has been tested, and what hasn't](docs/esp32.md#what-has-been-tested).
+- **Tested:** updates and downgrades over Wi-Fi, deliberately broken firmware, refused and interrupted uploads, power cuts, and Wi-Fi problems, on the S3 with this version. The classic board was tested with the first version of the platform; with this version it has had one update over Wi-Fi and refused S3 images, but not a USB flash. [What has been tested, and what hasn't](docs/esp32.md#what-has-been-tested).
 - **No release yet:** there is no ready-made firmware to download, so for now you build it yourself. A release will have two ZIPs, one per chip, each with its own signing key.
 
 ### What is next

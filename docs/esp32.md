@@ -20,7 +20,7 @@ Shedwatch connects to the device. The device never connects to Shedwatch or to t
 
 Two boards, both set up from Windows on a real Wi-Fi network and updated from Shedwatch. An *emulator* below means QEMU, not a board.
 
-**ESP32-S3** (rev 0.2, 16 MB flash, 8 MB PSRAM, CH343 USB; an N16R8-type board), with this version of the firmware:
+**ESP32-S3** (rev 0.2, 16 MB quad flash, 8 MB PSRAM, CH343 USB), with this version of the firmware:
 - **USB:** flashing, and flashing again over a different layout (see [Storage layouts](#storage-layouts)). All three layouts booted and could read and write the start and end of the log area. The `16mb` and `4mb` layouts were also updated over Wi-Fi; `8mb` was only booted and flashed.
 - **Layout change:** `16mb` to `4mb` and back, with the real flash tool (its prompt answered by a script). Wi-Fi settings and token were kept.
 - **Updates:** updating and going back to the first version, on `16mb`. On `4mb` one update was confirmed.
@@ -28,21 +28,23 @@ Two boards, both set up from Windows on a real Wi-Fi network and updated from Sh
 - **Refusals:** images signed with another key, unsigned, built for the classic chip, truncated or altered, on `16mb` and on `4mb`.
 - **Interruptions:** the power cut during an upload and during the trial. The Wi-Fi switched off for about 2.5 minutes: the board joined again by itself, without restarting.
 - **Checks:** the `device_check` script, 13 of 13 passed.
-- **Shedwatch:** adding the board, updating it both ways, the refusals and a broken image, using a Windows test build of the server (a small launcher around the library, not the normal program, and not in Docker or on Linux). The browser pages were looked at at two widths.
+- **Shedwatch:** adding the board, updating it both ways, and through Shedwatch these refusals and failures: an image with the wrong key (the device refused it), the classic image (Shedwatch refused it, 409), and the `CRASH_BOOT` rollback. It used a Windows test build of the server (a small launcher around the library, not the normal program, and not in Docker or on Linux). The browser pages were looked at at two widths.
 
-**Classic ESP32** (ESP32-D0WD-V3 revision 3.1, 4 MB, CP210x USB), with the firmware of the first version of this platform, before the S3 and layouts were added:
-- **USB:** flashing, and Wi-Fi settings and token kept over a reflash.
+**Classic ESP32** (ESP32-D0WD-V3 revision 3.1, 4 MB, CP210x USB), with the firmware of the first version of this platform, before the S3 and layouts were added (everything in this list, except the next paragraph, is from then):
+- **USB:** flashing with the first version of the tool, and Wi-Fi settings and token kept over a reflash.
 - **Updates:** updating, going back to an older version, and restarting Shedwatch in the middle of an update.
 - **Broken firmware:** images that crash at start or after a minute, never join the Wi-Fi, don't serve the API or can't take another update. Each went back to the old firmware by itself; the crash at start was the first update after a USB flash. Firmware that started crashing after its trial went back to the other slot.
 - **Refusals:** images signed with another key, truncated or altered (also with a repaired checksum), wrong tokens, and replayed requests and replies.
 - **Interruptions:** an upload cut off, and the power cut during an upload and during the trial.
 - **Wi-Fi:** a wrong password, a network that doesn't exist, and the Wi-Fi switched off and on again (about a minute or less).
 
-**Classic ESP32, `8mb` and `16mb` layouts:** only in an emulator. There, one app booted, updated, rolled back and wrote the start and end of the log area on all layouts. No classic board with 8 or 16 MB was flashed. The `4mb` layout on the classic is the same as before.
+**Classic ESP32, `8mb` and `16mb` layouts:** only in an emulator. There, one app (a modified test build) booted, updated, rolled back and wrote the start and end of the log area on all layouts. No classic board with 8 or 16 MB was flashed. The `4mb` layout on the classic is the same as before.
 
-**Not yet tested (being tested soon):** the classic board updating over Wi-Fi to this version of the firmware, and a classic board refusing an S3 image.
+**Classic ESP32 with this version** (over Wi-Fi, 4 MB): it updated from the previous firmware (git 0a22fd2) to this version and confirmed it by itself. Its status then reported `esp32`, 4 MB and a 917504-byte log. The device refused S3 images (`bad_image`) before and after that update. Sending an S3 image to the classic through Shedwatch was not done; only automated tests cover that.
 
 **Not tried on a board:**
+- Flashing a classic board with this version of the tool (it reads the board's partition table first).
+- On the S3 again: a wrong Wi-Fi password, a network that doesn't exist, and restarting Shedwatch in the middle of an update.
 - A second board of either kind, other ESP32 boards, an S3 with 4 or 8 MB of flash, an S3 with octal flash, and CH340 adapters. Flashing from Linux or a Mac.
 - A network that gives out no IP address, and a Wi-Fi outage longer than about 2.5 minutes.
 - A power cut in the instant between saving a new image and switching to it.
@@ -247,7 +249,7 @@ While an update is in progress the device can't be edited, removed or updated ag
 | "refused: not signed with the key this device was flashed with" | The firmware is from another [signing key](#signing-keys). Flash over USB instead |
 | "this firmware is for a different chip" | Use the file built for the device's chip (`dist` or `dist-esp32s3`) |
 | The tool says "This is the board's USB port. Use the one marked COM." | Plug into the other USB socket of the S3 board, the one that shows up as a COM port |
-| Flashing an S3 stops with "Can't read the board's partition table" | Run it again, and try another cable or port. Nothing was written |
+| Flashing stops with "Can't read the board's partition table" | Run it again, and try another cable or port. Nothing was written |
 | "refused: the device is still trying out its last update" | Wait up to 10 minutes |
 | The update was undone | Keep Shedwatch running and USB unplugged, check the signal (dBm in the list), and try again |
 | The device doesn't start, or keeps restarting | Flash it again over USB. Wi-Fi and token are kept |
@@ -269,8 +271,9 @@ Every firmware is signed with a private key, and contains the matching public ke
 
 ## Known issues
 
-- **The board ignores a new connection from a port it has just used.** If the board itself closed a connection, a new connection from the same local port is ignored for a while. A Windows client then sees a connect timeout of about 21 seconds, now and then (3 of 969 and 1 of 1056 connections in tests on the S3). Trying again on another port works at once, and Shedwatch's next check does. It was shown on the S3 only; the classic board was not checked.
-- **A damaged file can replace a good one in Shedwatch.** A truncated, unsigned or altered firmware file with the same build ID as a stored one replaces the good copy, because Shedwatch only checks the file's header. The device still refuses it, so nothing bad is installed, but upload the good file again.
+- **The board ignores a new connection from a port it has just used.** If the board itself closed a connection, a new connection from the same local port is ignored for a while. A Windows client then sees a connect timeout of about 21 seconds, now and then (3 of 969 and 1 of 1056 connections in tests on the S3). Trying again on another port works at once. In Shedwatch a status check can then show the board offline for about 5 seconds, and an update that starts at that moment can fail with "could not be reached"; start the update again. Shedwatch doesn't retry by itself. (That update failure is read from the code, not seen; why one of Shedwatch's own 205 connections timed out was not confirmed.) It was shown on the S3 only; the classic board was not checked.
+- **A damaged file can replace a good one in Shedwatch.** A truncated, unsigned or altered firmware file with the same build ID as a stored one replaces the good copy, because Shedwatch only checks the file's header. The device checks the signature itself (tested directly on the device), but through Shedwatch this was not tried for these files. Upload the good file again.
+- **A board stays on the access point it joined, even a weak one.** After the Wi-Fi was switched off and on with several access points, boards stayed on one with -77 and -90 dBm; after a restart the S3 was at about -58 dBm. If the signal in the list is poor and a better access point is near, restart the board by unplugging it for a moment or pressing its reset button, but **not during an update's trial**, when it would go back to its old firmware. (The device has a reboot request in its API, but Shedwatch has no button for it.)
 
 ## Security limits
 
