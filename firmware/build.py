@@ -128,6 +128,8 @@ def check_tables(tables):
         entries, log = data[:6 * 32], data[6 * 32:7 * 32]
         if log[:12] != struct.pack("<HBBII", 0x50AA, 1, 0x40, LOG_OFFSET, LOG_SIZES[layout]):
             sys.exit(f"Unexpected log partition in the {layout} table.")
+        if data[7 * 32:7 * 32 + 2] != b"\xeb\xeb" or data[8 * 32:].strip(b"\xff"):  # the MD5 row, then nothing
+            sys.exit(f"Unexpected entry after the log partition in the {layout} table.")
         if common not in (None, entries):
             sys.exit(f"The {layout} table differs before the log partition.")
         common = entries
