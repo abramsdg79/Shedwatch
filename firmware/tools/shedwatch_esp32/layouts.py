@@ -42,7 +42,7 @@ def _expected(layout):
         struct.pack("<2sBBII16sI", b"\xaa\x50", typ, sub, off, size, name.encode(), 0)
         for name, typ, sub, off, size in rows
     )
-    md5 = b"\xeb\xeb" + b"\xff" * 14 + hashlib.md5(entries).digest()
+    md5 = b"\xeb\xeb" + b"\xff" * 14 + hashlib.md5(entries, usedforsecurity=False).digest()
     return (entries + md5).ljust(TABLE_SIZE, b"\xff")
 
 

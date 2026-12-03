@@ -1,5 +1,6 @@
 import io
 import re
+import sys
 
 import pytest
 from bundles import make_files, make_manifest, table, write_dir, write_zip
@@ -1447,6 +1448,34 @@ def test_the_native_usb_port_is_refused(tmp_path, command, given):
     extra = ("--bundle", str(h.bundle)) if command == "flash" else ()
     assert h.run(command, *extra, *given) == 1
     assert NATIVE in h.text and h.opened == [] and h.esptool.calls == []
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows port names")
+@pytest.mark.parametrize("given", [r"\\.\COM8", r"\\.\com8", "//./COM8", r"\\?\COM8", "COM8:"])
+def test_another_name_of_the_native_usb_port_is_refused_on_windows(tmp_path, given):
+    h = s3(tmp_path, ports=["COM18", Port("COM8", native=True)])
+    assert h.run("info", "--port", given) == 1
+    assert NATIVE in h.text and h.opened == [] and h.esptool.calls == []
+
+
+def test_a_link_to_the_native_usb_port_is_refused(h, monkeypatch):
+    link = "/dev/serial/by-id/usb-Espressif"
+    monkeypatch.setattr(cli.sys, "platform", "linux")
+    monkeypatch.setattr(cli.os.path, "realpath", lambda p: "/dev/ttyACM0" if p == link else p)
+    h.ports = [Port("/dev/ttyACM0", native=True), "/dev/ttyUSB0"]
+    for given in (link, "/dev/ttyACM0"):
+        with pytest.raises(cli.ToolError, match="board's USB port"):
+            cli.choose_port(h.env, given)
+    assert cli.choose_port(h.env, "/dev/ttyUSB0") == "/dev/ttyUSB0"
+
+
+@pytest.mark.parametrize("given", ["COM7", "\\\\.\\COM7"])
+def test_a_given_port_is_used_when_the_ports_cant_be_listed(h, given):
+    def fail():
+        raise OSError("no such device")
+
+    h.env.list_ports = fail
+    assert cli.choose_port(h.env, given) == given
 
 
 def test_the_native_usb_port_is_marked_in_the_list(tmp_path):

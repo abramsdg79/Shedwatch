@@ -3,6 +3,8 @@
 import argparse
 import getpass
 import ipaddress
+import os
+import re
 import signal
 import sys
 import tempfile
@@ -131,11 +133,27 @@ def usable(port):
     return port.device
 
 
+def port_key(name):
+    r"""The same for every name of a port: COM8, com8 and \\.\COM8, or a device and the links to it."""
+    if sys.platform == "win32":  # no realpath: it would open the port
+        name = re.split(r"[\\/]", name)[-1].rstrip(" .:")
+    else:
+        name = os.path.realpath(name)
+    return name.lower()
+
+
+def is_native(env, given):
+    try:
+        return any(p.native and port_key(p.device) == port_key(given) for p in env.list_ports())
+    except Exception:  # the ports can't be listed, but a given port may still work
+        return False
+
+
 def choose_port(env, given):
     if given:
         if given.startswith("-"):
             raise ToolError(f"{safe_text(given)!r} isn't a port name.")
-        if any(p.native and p.device.lower() == given.lower() for p in env.list_ports()):
+        if is_native(env, given):
             raise ToolError(NATIVE_USB)
         return given
     ports = env.list_ports()

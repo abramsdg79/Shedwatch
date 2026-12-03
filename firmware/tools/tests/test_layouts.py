@@ -15,6 +15,13 @@ def test_the_chips():
     assert (s.name, s.label, s.chip_id, s.bootloader_offset) == ("esp32s3", "ESP32-S3", 9, 0x0)
 
 
+def test_md5_works_where_it_is_barred_for_security(monkeypatch):
+    md5 = hashlib.md5
+    monkeypatch.setattr(layouts.hashlib, "md5", lambda data, *, usedforsecurity: md5(data, usedforsecurity=usedforsecurity)
+                        if not usedforsecurity else pytest.fail("barred"))
+    assert layouts._expected(layouts.BY_NAME["4mb"]) == table()
+
+
 def test_the_layouts_smallest_first():
     assert [(l.name, l.flash_bytes, l.log_bytes, l.days_text) for l in layouts.LAYOUTS] == [
         ("4mb", 4 * MB, 0xE0000, "about 1.4 days"),
