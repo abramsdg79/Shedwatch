@@ -174,6 +174,12 @@ def _check_header(data, chip, what):
         raise BundleError(f"The {what} isn't an image for chip {chip.name}.")
 
 
+def _check_signed(data):
+    """An S3 app that isn't signed doesn't start. Only that there is an RSA (V2) signature sector is checked."""
+    if len(data) % SECTOR or data[-SECTOR:][:2] != b"\xe7\x02":
+        raise BundleError("The app isn't signed (no RSA signature sector at its end); an ESP32-S3 wouldn't start it.")
+
+
 def _layouts(entries, read):
     """The extra partition tables (8mb, 16mb) the manifest lists, each checked to be the layout it claims."""
     if not isinstance(entries, list) or len(entries) > MAX_LAYOUTS:
@@ -274,6 +280,8 @@ def _parse(read):
         raise BundleError(f"{TABLE} isn't the 4mb partition table.")
     _check_header(by_name["bootloader.bin"].data, chip, "bootloader")
     _check_header(by_name[APP].data, chip, "app")
+    if chip.name == "esp32s3":
+        _check_signed(by_name[APP].data)
 
     tables = {"4mb": by_name[TABLE]}
     tables.update(_layouts(manifest.get("layouts", []), read))

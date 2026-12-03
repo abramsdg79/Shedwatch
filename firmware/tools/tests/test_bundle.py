@@ -478,8 +478,10 @@ def test_unreadable_file_in_a_folder(tmp_path, monkeypatch):
 
 # ---- chips and layouts ----
 
-def load_s3(tmp_path, mutate=None, **kw):
+def load_s3(tmp_path, mutate=None, app=None, **kw):
     files = make_files("esp32s3", **kw)
+    if app is not None:
+        files["shedwatch-esp32.bin"] = app
     m = make_manifest(files, "esp32s3")
     if mutate:
         mutate(m, files)
@@ -607,6 +609,25 @@ def test_a_bootloader_for_another_chip_than_the_manifest_is_refused(tmp_path, ch
     files = {**make_files(chip), "bootloader.bin": bootloader_image(other)}
     with pytest.raises(BundleError, match="bootloader isn't an image for chip"):
         bundle.load(write_dir(tmp_path / "d", files, make_manifest(files, chip)))
+
+
+SIGNED = app_image("esp32s3")
+
+
+@pytest.mark.parametrize("app", [
+    SIGNED[:-4096], SIGNED[:-1], SIGNED + b"\xff", SIGNED[:-4096] + b"\xe6" + SIGNED[-4095:],
+    SIGNED[:-4095] + b"\x03" + SIGNED[-4094:], SIGNED[:4096],
+], ids=["unsigned", "short", "long", "magic", "version", "one sector"])
+def test_an_s3_app_without_a_signature_sector_is_refused(tmp_path, app):
+    with pytest.raises(BundleError, match="app isn't signed"):
+        load_s3(tmp_path, app=app)
+
+
+def test_the_built_s3_bundle_loads():
+    dist = Path(__file__).resolve().parents[2] / "dist-esp32s3"
+    if not (dist / "manifest.json").is_file():
+        pytest.skip("not built")
+    assert bundle.load(dist).chip == "esp32s3"
 
 
 @pytest.mark.parametrize("data", [b"\xe9" + bytes(5), b"\x00" + bytes(40), b"\xff" * 3000])

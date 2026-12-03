@@ -60,6 +60,21 @@ def test_a_table_that_differs_before_log_is_refused(build, at):
         build.check_tables({"4mb": table(), "16mb": bytes(bad)})
 
 
+@pytest.mark.parametrize("line, refused", [
+    ("# CONFIG_SPI_FLASH_SIZE_OVERRIDE is not set", False), ("CONFIG_SPI_FLASH_SIZE_OVERRIDE=y", True)])
+def test_the_flash_size_override_must_be_off(build, tmp_path, line, refused):
+    """One app serves every layout because the flash size comes from the bootloader's header."""
+    defaults = (build.ROOT / "sdkconfig.defaults").read_text()
+    others = "".join(f"{d}\n" for d in defaults.splitlines() if "FLASH_SIZE_OVERRIDE" not in d)
+    sdkconfig = tmp_path / "sdkconfig"
+    sdkconfig.write_text(others + line + "\n")
+    if refused:
+        with pytest.raises(SystemExit, match="CONFIG_SPI_FLASH_SIZE_OVERRIDE=n did not take effect"):
+            build.check_config(defaults, sdkconfig)
+    else:
+        build.check_config(defaults, sdkconfig)
+
+
 def sector(*blocks):
     return b"".join(blocks).ljust(4096, b"\xff")
 

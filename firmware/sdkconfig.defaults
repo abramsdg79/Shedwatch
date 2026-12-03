@@ -2,6 +2,9 @@
 # rollback and signature options are fixed at a device's first USB flash.
 # build.py fails if any line here, or in the chip's own file, doesn't take effect.
 CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
+# One app serves every layout: the app must not use its own 4 MB over the size in the
+# bootloader's header, which esptool sets to the board's.
+CONFIG_SPI_FLASH_SIZE_OVERRIDE=n
 CONFIG_PARTITION_TABLE_CUSTOM=y
 CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
 

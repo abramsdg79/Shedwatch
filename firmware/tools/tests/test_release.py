@@ -687,7 +687,7 @@ def test_an_s3_build_signed_with_another_key_is_refused(rel, repo):
 def test_an_unsigned_s3_build_is_refused(rel, repo):
     real = repo.app_s3
     repo.app_s3 = lambda elf: real(elf)[:-4096]
-    refused(rel, repo, "signature doesn't verify", built=True)
+    refused(rel, repo, "app isn't signed", built=True)
 
 
 # ---- two chips, all or nothing ----

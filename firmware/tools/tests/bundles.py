@@ -28,16 +28,23 @@ def table(layout="4mb"):
     return bytes.fromhex(TABLES[layout]).ljust(3072, b"\xff")
 
 
-def app_image(chip="esp32", size=50000):
-    """An app header (magic, then the chip ID at byte 12) and filler."""
+def image(chip, size):
+    """A header (magic, then the chip ID at byte 12) and filler."""
     head = bytearray(b"\xe9" + bytes(23))
     head[12:14] = CHIP_IDS[chip].to_bytes(2, "little")
     return bytes(head).ljust(size, b"\x04")
 
 
+def app_image(chip="esp32"):
+    """The S3's has padding to a whole sector and a signature sector (its start only)."""
+    if chip == "esp32s3":
+        return image(chip, 13 * 4096) + b"\xe7\x02".ljust(4096, b"\xff")
+    return image(chip, 50000)
+
+
 def bootloader_image(chip="esp32", size=3000):
     """The same header as an app's."""
-    return app_image(chip, size)
+    return image(chip, size)
 
 
 NAMES = [
