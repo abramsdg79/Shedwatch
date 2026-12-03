@@ -361,6 +361,8 @@ static const char *reset_reason(void)
         return "deepsleep";
     case ESP_RST_BROWNOUT:
         return "brownout";
+    case ESP_RST_USB:
+        return "usb";
     default:
         return "unknown";
     }
@@ -382,12 +384,13 @@ static esp_err_t handle_status(httpd_req_t *req, const auth *a)
                      "{\"device_id\":\"%02x%02x%02x%02x%02x%02x\",\"version\":\"%s\",\"build_id\":\"%s\",\"git\":\"%s\","
                      "\"slot\":\"%s\",\"state\":\"%s\",\"trial_remaining_s\":%u,\"dry_run_ok\":%s,"
                      "\"update\":{\"build_id\":\"%s\",\"result\":\"%s\"},\"uptime_s\":%llu,\"reset_reason\":\"%s\","
-                     "\"rssi\":%d,\"heap_free\":%u}",
+                     "\"rssi\":%d,\"heap_free\":%u,\"chip\":\"%s\",\"flash_bytes\":%u,\"log_bytes\":%u}",
                      mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], esp_app_get_description()->version, ota_build_id(),
                      SW_GIT, ota_running()->label, t.active ? "trial" : "confirmed", (unsigned)t.remaining_s,
                      t.dry_run_ok ? "true" : "false", u.build, sw_upd_name(u.result),
                      (unsigned long long)(now_ms() / 1000), reset_reason(), wifi_rssi(),
-                     (unsigned)esp_get_free_heap_size());
+                     (unsigned)esp_get_free_heap_size(), CONFIG_IDF_TARGET, (unsigned)ota_flash_bytes(),
+                     (unsigned)ota_log_bytes());
     if (n < 0 || n >= (int)sizeof json) {
         return error(req, a, 500, "internal");
     }

@@ -14,6 +14,7 @@
 #include "sdkconfig.h"
 
 #include "nvs_store.h"
+#include "ota.h"
 #include "sw_core.h"
 #include "trial_task.h"
 #include "wifi.h"
@@ -53,12 +54,18 @@ static void status(void)
     mbedtls_platform_zeroize(key, sizeof key);
     esp_efuse_mac_get_default(mac);
     wifi_ip(ip);
-    snprintf(json, sizeof json,
+    int n = snprintf(json, sizeof json,
              "{\"ok\":true,\"device_id\":\"%02x%02x%02x%02x%02x%02x\",\"version\":\"%s\",\"ip\":\"%s\","
-             "\"wifi\":\"%s\",\"has_wifi\":%s,\"has_token\":%s,\"trial\":%s}",
+             "\"wifi\":\"%s\",\"has_wifi\":%s,\"has_token\":%s,\"trial\":%s,"
+             "\"chip\":\"%s\",\"flash_bytes\":%u,\"log_bytes\":%u}",
              mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], esp_app_get_description()->version, ip,
              sw_wifi_state_name(wifi_state()), has_wifi ? "true" : "false", has_token ? "true" : "false",
-             trial_get().active ? "true" : "false");
+             trial_get().active ? "true" : "false", CONFIG_IDF_TARGET, (unsigned)ota_flash_bytes(),
+             (unsigned)ota_log_bytes());
+    if (n < 0 || n >= (int)sizeof json) {
+        error("internal");
+        return;
+    }
     reply(json);
 }
 

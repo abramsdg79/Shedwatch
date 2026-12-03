@@ -6,6 +6,7 @@
 
 #include "esp_app_desc.h"
 #include "esp_app_format.h"
+#include "esp_flash.h"
 #include "esp_image_format.h"
 #include "esp_log.h"
 #include "esp_ota_ops.h"
@@ -98,6 +99,18 @@ static const esp_partition_t *spare(void)
 bool ota_spare_ok(void)
 {
     return spare() != NULL;
+}
+
+uint32_t ota_flash_bytes(void)
+{
+    uint32_t size = 0;
+    return esp_flash_get_physical_size(NULL, &size) == ESP_OK ? size : 0;
+}
+
+uint32_t ota_log_bytes(void)
+{
+    const esp_partition_t *p = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_ANY, "log");
+    return p ? p->size : 0;
 }
 
 // --- boot ---
