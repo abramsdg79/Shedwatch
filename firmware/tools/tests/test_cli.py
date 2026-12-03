@@ -1227,10 +1227,21 @@ def test_read_layout(tmp_path, data, want):
     import os
     h = Harness(tmp_path, esptool=FakeEsptool(table=data))
     assert cli.read_layout(h.env, "COM7", "esp32s3") == want
-    (call,) = h.esptool.calls
-    assert option(call, "--port") == "COM7" and option(call, "--chip") == "esp32s3"
     (path,) = h.esptool.read_paths
+    assert h.esptool.calls == [
+        ["--port", "COM7", "--chip", "esp32s3", "--no-stub", "read-flash", "0x8000", "0xC00", path]]
     assert not os.path.exists(path) and not os.path.exists(os.path.dirname(path))
+
+
+@pytest.mark.parametrize("chip, info", [("esp32", ESP32_OK), ("esp32s3", S3_16)])
+def test_only_the_table_is_read_without_the_stub(tmp_path, chip, info):
+    h = Harness(tmp_path, chip=chip, esptool=FakeEsptool(info=info), inputs=["Home"],
+                layout_answer="" if chip == "esp32s3" else None)
+    assert h.run(*flash_args(h)) == 0
+    flash_id, read, write = h.esptool.calls
+    assert read[:-1] == ["--port", "COM7", "--chip", chip, "--no-stub", "read-flash", "0x8000", "0xC00"]
+    assert "flash-id" in flash_id and "--no-stub" not in flash_id
+    assert "write-flash" in write and "--no-stub" not in write
 
 
 @pytest.mark.parametrize("kw", [

@@ -194,7 +194,9 @@ def read_layout(env, port, chip):
     failed = "Can't read the board's partition table"
     with tempfile.TemporaryDirectory(prefix="shedwatch-table-") as tmp:
         path = Path(tmp).resolve() / "table.bin"
-        code, text = env.esptool.run(["--port", port, "--chip", chip, "read-flash", "0x8000", "0xC00", str(path)])
+        # Without the stub: its reads lose bytes with some USB drivers (CH343 on Windows). Slower, but this is small.
+        code, text = env.esptool.run(
+            ["--port", port, "--chip", chip, "--no-stub", "read-flash", "0x8000", "0xC00", str(path)])
         if code != 0:
             raise ToolError(f"{failed}: {last_lines(code, text)}\nNothing was written to the board.")
         try:
