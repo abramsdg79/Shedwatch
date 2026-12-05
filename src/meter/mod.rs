@@ -1,5 +1,6 @@
 //! Prepaid electricity meter tracking: types and tuning constants.
 
+pub mod alerts;
 pub mod forecast;
 pub mod ledger;
 pub mod vouchers;
