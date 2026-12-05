@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
-import { daysText, fitWithin, maskedOrFull, photoTime, saveWarning, tileTone } from './meter'
-import type { MeterCheck, MeterForecast, MeterStage, MeterView } from './types'
+import { daysText, factorNotice, fitWithin, maskedOrFull, numberField, photoTime, saveWarning, serviceText, tariffText, tileTone } from './meter'
+import type { MeterCheck, MeterForecast, MeterStage, MeterVoucherView, MeterView, VoucherCheck } from './types'
 
 const NOW = new Date(2026, 11, 5, 18, 0).getTime()
 const H = 3_600_000
@@ -103,5 +103,71 @@ describe('maskedOrFull', () => {
     expect(maskedOrFull('•••• 1234')).toBe('•••• 1234')
     expect(maskedOrFull('11112222333344445555')).toBe('1111 2222 3333 4444 5555')
     expect(maskedOrFull(null)).toBe('')
+  })
+})
+
+const voucher = (kwh: number | null, c: Partial<VoucherCheck>): MeterVoucherView =>
+  ({
+    purchased_ms: NOW,
+    kwh,
+    check: {
+      usual_service: null,
+      double_service: false,
+      days_since_service: null,
+      predicted_vat_added: null,
+      predicted_vat_included: null,
+      mismatch: false,
+      better_fit: null,
+      ...c,
+    },
+  }) as MeterVoucherView
+
+describe('tariffText', () => {
+  it('says how far the vendor is off the VAT-added prediction, and which reading fits', () => {
+    expect(tariffText(voucher(362, { predicted_vat_added: 370.4, mismatch: true, better_fit: 'vat_included' }))).toBe(
+      'vendor gave 8 kWh less than your tariff predicts · fits VAT included',
+    )
+    expect(tariffText(voucher(380, { predicted_vat_added: 360, mismatch: true, better_fit: 'vat_added' }))).toBe(
+      'vendor gave 20 kWh more than your tariff predicts · fits VAT added',
+    )
+  })
+  it('shows only the fit without a mismatch, and nothing without a check', () => {
+    expect(tariffText(voucher(370, { predicted_vat_added: 370, better_fit: 'vat_added' }))).toBe('fits VAT added')
+    expect(tariffText(voucher(null, {}))).toBeNull()
+  })
+})
+
+describe('serviceText', () => {
+  it('dates the previous service charge from the days since', () => {
+    expect(serviceText(voucher(1, { days_since_service: 32.4 }))).toBe(
+      `last service charge on ${new Date(2026, 10, 3, 8, 24).toLocaleDateString(undefined, { day: 'numeric', month: 'short' })}; days since: 32`,
+    )
+    expect(serviceText(voucher(1, {}))).toBeNull()
+  })
+})
+
+describe('factorNotice', () => {
+  const f = { ratios: [], bypass: false, under: false }
+  it('explains a bypass with the percentage', () => {
+    expect(factorNotice({ ...f, value: 1.083, bypass: true })).toBe(
+      'The meter falls about 8% faster than the inverter measures. Something may be bypassing the inverter, or the meter over-reads.',
+    )
+  })
+  it('notes an under-count, and is quiet otherwise', () => {
+    expect(factorNotice({ ...f, value: 0.9, under: true })).toBe('The meter counts less than the inverter.')
+    expect(factorNotice({ ...f, value: 1.01 })).toBeNull()
+  })
+})
+
+describe('numberField', () => {
+  it('takes a bound number or a string, empty as null and bad values as undefined', () => {
+    expect(numberField(170)).toBe(170)
+    expect(numberField('12.5')).toBe(12.5)
+    expect(numberField(null)).toBeNull()
+    expect(numberField(undefined)).toBeNull()
+    expect(numberField('  ')).toBeNull()
+    expect(numberField(-1)).toBeUndefined()
+    expect(numberField('abc')).toBeUndefined()
+    expect(numberField(NaN)).toBeUndefined()
   })
 })

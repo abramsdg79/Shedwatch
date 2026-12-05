@@ -1,4 +1,4 @@
-import type { MeterCheck, MeterForecast, MeterView } from './types'
+import type { MeterCheck, MeterFactor, MeterForecast, MeterVoucherView, MeterView } from './types'
 
 /** A photo's EXIF time older than this is not trusted (days). */
 export const EXIF_MAX_AGE_DAYS = 7
@@ -70,4 +70,43 @@ export function maskedOrFull(token: string | null): string {
   if (!token) return ''
   if (token.startsWith('•')) return token
   return token.replace(/[\s-]/g, '').replace(/(\d{4})(?=\d)/g, '$1 ')
+}
+
+/** The tariff check of a voucher: "vendor gave 8 kWh less than your tariff predicts · fits VAT included", or null. */
+export function tariffText(v: MeterVoucherView): string | null {
+  const parts: string[] = []
+  const p = v.check.predicted_vat_added
+  if (v.check.mismatch && v.kwh !== null && p !== null) {
+    const n = Math.round(Math.abs(v.kwh - p))
+    parts.push(`vendor gave ${n} kWh ${v.kwh < p ? 'less' : 'more'} than your tariff predicts`)
+  }
+  if (v.check.better_fit === 'vat_added') parts.push('fits VAT added')
+  else if (v.check.better_fit === 'vat_included') parts.push('fits VAT included')
+  return parts.length ? parts.join(' · ') : null
+}
+
+/** "last service charge on 3 Nov; days since: 32" (the voucher before this one that carried one), or null. */
+export function serviceText(v: MeterVoucherView): string | null {
+  const d = v.check.days_since_service
+  if (d === null || !Number.isFinite(d)) return null
+  const on = new Date(v.purchased_ms - d * 86_400_000).toLocaleDateString(undefined, { day: 'numeric', month: 'short' })
+  return `last service charge on ${on}; days since: ${Math.round(d)}`
+}
+
+/** The notice under the usage chart when the meter and the inverter disagree, or null. */
+export function factorNotice(f: MeterFactor): string | null {
+  if (f.bypass && f.value !== null) {
+    const pct = Math.round((f.value - 1) * 100)
+    return `The meter falls about ${pct}% faster than the inverter measures. Something may be bypassing the inverter, or the meter over-reads.`
+  }
+  if (f.under) return 'The meter counts less than the inverter.'
+  return null
+}
+
+/** A number input's value (Svelte binds a number, or null when empty): null when empty,
+ *  undefined when it is not a number of 0 or more. */
+export function numberField(v: number | string | null | undefined): number | null | undefined {
+  if (v === null || v === undefined || (typeof v === 'string' && !v.trim())) return null
+  const n = typeof v === 'number' ? v : Number(v)
+  return Number.isFinite(n) && n >= 0 ? n : undefined
 }
