@@ -1,6 +1,6 @@
 <script lang="ts">
   import { untrack } from 'svelte'
-  import { maskedOrFull, numberField } from '../../lib/meter'
+  import { maskedOrFull, numberField, timeAfterPhoto } from '../../lib/meter'
   import { meterStore } from '../../lib/meter.svelte'
   import { meterApi } from '../../lib/meterApi'
   import { parseLocalInput, toLocalInput } from '../../lib/range'
@@ -18,6 +18,8 @@
 
   let when = $state(toLocalInput(v0?.purchased_ms ?? Date.now()))
   let timeSource = $state<'photo' | 'check' | null>(null)
+  /** The user changed the time by hand: a photo without a time must not replace it. */
+  let timeSet = false
   let vendor = $state(v0?.vendor ?? '')
   let amount = $state<number | null>(v0?.amount_rand ?? null)
   let kwh = $state<number | null>(v0?.kwh ?? null)
@@ -33,8 +35,11 @@
 
   function onpick(p: PickedPhoto) {
     picked = p
-    when = toLocalInput(p.tsMs)
-    timeSource = p.source
+    const t = timeAfterPhoto(parseLocalInput(when) ?? p.tsMs, timeSet, !!v0, p)
+    when = toLocalInput(t.tsMs)
+    timeSource = t.source
+    // a time taken from a photo is kept if a later photo has none
+    if (t.source === 'photo') timeSet = true
   }
   function onclear() {
     picked = null
@@ -103,7 +108,7 @@
     <div class="fields">
       <label>
         Bought on
-        <input type="datetime-local" bind:value={when} oninput={() => (timeSource = null)} required />
+        <input type="datetime-local" bind:value={when} oninput={() => ((timeSource = null), (timeSet = true))} required />
         {#if timeSource === 'photo'}<span class="tag ok">from the photo</span>{/if}
         {#if timeSource === 'check'}<span class="tag warn">please check</span>{/if}
       </label>

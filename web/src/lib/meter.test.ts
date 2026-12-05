@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { daysText, factorNotice, fitWithin, maskedOrFull, numberField, photoTime, saveWarning, serviceText, tariffText, tileTone } from './meter'
+import { daysText, factorNotice, fitWithin, maskedOrFull, numberField, timeAfterPhoto, photoTime, saveWarning, serviceText, tariffText, tileTone } from './meter'
 import type { MeterCheck, MeterForecast, MeterStage, MeterVoucherView, MeterView, VoucherCheck } from './types'
 
 const NOW = new Date(2026, 11, 5, 18, 0).getTime()
@@ -169,5 +169,24 @@ describe('numberField', () => {
     expect(numberField(-1)).toBeUndefined()
     expect(numberField('abc')).toBeUndefined()
     expect(numberField(NaN)).toBeUndefined()
+  })
+})
+
+describe('timeAfterPhoto', () => {
+  const typed = NOW - 3 * 24 * H
+  const exif = { tsMs: NOW - H, source: 'photo' as const }
+  const check = { tsMs: NOW, source: 'check' as const }
+  it("applies a photo's recent EXIF time, also when editing or after typing", () => {
+    expect(timeAfterPhoto(NOW - 2 * H, false, false, exif)).toEqual({ tsMs: NOW - H, source: 'photo' })
+    expect(timeAfterPhoto(typed, true, true, exif)).toEqual({ tsMs: NOW - H, source: 'photo' })
+  })
+  it('keeps the stored time when editing, for a photo without one', () => {
+    expect(timeAfterPhoto(typed, false, true, check)).toEqual({ tsMs: typed, source: 'check' })
+  })
+  it('keeps a time the user typed, for a photo without one', () => {
+    expect(timeAfterPhoto(typed, true, false, check)).toEqual({ tsMs: typed, source: 'check' })
+  })
+  it('keeps now on a fresh form and flags it', () => {
+    expect(timeAfterPhoto(NOW - 60_000, false, false, check)).toEqual({ tsMs: NOW, source: 'check' })
   })
 })

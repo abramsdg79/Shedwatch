@@ -110,3 +110,16 @@ export function numberField(v: number | string | null | undefined): number | nul
   const n = typeof v === 'number' ? v : Number(v)
   return Number.isFinite(n) && n >= 0 ? n : undefined
 }
+
+/** The form's time after a photo is picked. A recent EXIF time is applied. Without one, a
+ *  stored time (editing) or a time the user set is kept, never replaced by now; a fresh,
+ *  untouched form takes now. Either way, a photo without a time is flagged 'check'. */
+export function timeAfterPhoto(
+  currentMs: number,
+  userSet: boolean,
+  editing: boolean,
+  photo: { tsMs: number; source: 'photo' | 'check' },
+): { tsMs: number; source: 'photo' | 'check' } {
+  if (photo.source === 'photo') return photo
+  return { tsMs: userSet || editing ? currentMs : photo.tsMs, source: 'check' }
+}
