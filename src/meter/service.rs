@@ -2,6 +2,7 @@
 //! store and ties the pure meter modules together into one view and the
 //! alert step.
 
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Mutex;
 
 use anyhow::anyhow;
@@ -20,8 +21,8 @@ use crate::meter::{Entry, GAP_S, MeterSettings, NewEntry, Stage, Voucher, WORST_
 use crate::reports::local_midnights;
 use crate::store::Store;
 
-/// How long the analysed days are reused (ms).
-const DAYS_CACHE_MS: i64 = 3_600_000;
+/// How long the analysed days and the factor are reused (ms).
+const CACHE_MS: i64 = 3_600_000;
 /// Intervals ending within this long before now are kept in the view (ms).
 const KEEP_MS: i64 = 90 * 86_400_000;
 
@@ -60,9 +61,22 @@ pub struct MeterView {
     pub stage: Stage,
 }
 
+/// How much of the history `core` works over.
+#[derive(Clone, Copy, PartialEq)]
+enum Span {
+    /// From the first anchor that still matters: every kept interval and
+    /// check. Refreshes the factor cache.
+    Full,
+    /// As `Full`, but leaves the factor cache alone (entries not stored).
+    Preview,
+    /// From the latest anchor only: enough for the estimate. The factor
+    /// comes from the cache (computed over `Full` when it is stale).
+    Latest,
+}
+
 /// Everything derived from the entries, samples and days.
 struct Core {
-    /// The entries from the first anchor that still matters on.
+    /// The entries the ledger was built on.
     kept: Vec<Entry>,
     samples: Vec<Sample>,
     profile: Profile,
@@ -80,6 +94,31 @@ pub struct MeterService {
     system: SystemConfig,
     /// `(computed at ms, days)`.
     cache: Mutex<Option<(i64, Vec<Day>)>>,
+    /// `(computed at ms, entries fingerprint, factor)`.
+    factor_cache: Mutex<Option<(i64, u64, Factor)>>,
+}
+
+/// Changes whenever anything about the entries the ledger uses changes.
+fn fingerprint(entries: &[Entry]) -> u64 {
+    let mut h = DefaultHasher::new();
+    for e in entries {
+        e.id.hash(&mut h);
+        e.ts_ms.hash(&mut h);
+        (e.kind as u8).hash(&mut h);
+        e.balance_kwh.map(f64::to_bits).hash(&mut h);
+        e.loaded_kwh.map(f64::to_bits).hash(&mut h);
+        e.voucher_id.hash(&mut h);
+        e.label.map(|l| l as u8).hash(&mut h);
+    }
+    h.finish()
+}
+
+/// The entries from `from` on (by `(ts_ms, id)`).
+fn kept_from(entries: &[Entry], from: Option<&Entry>) -> Vec<Entry> {
+    match from {
+        Some(a) => entries.iter().filter(|e| (e.ts_ms, e.id) >= (a.ts_ms, a.id)).cloned().collect(),
+        None => Vec::new(),
+    }
 }
 
 fn secs(ms: i64) -> i64 {
@@ -100,14 +139,14 @@ fn in_hand_kwh(vouchers: &[Voucher], entries: &[Entry]) -> f64 {
 
 impl MeterService {
     pub fn new(store: Store, tariffs: Vec<Tariff>, system: SystemConfig) -> MeterService {
-        MeterService { store, tariffs, system, cache: Mutex::new(None) }
+        MeterService { store, tariffs, system, cache: Mutex::new(None), factor_cache: Mutex::new(None) }
     }
 
     /// The analysed last `WORST_DAYS + 1` local days (today included), reused for an hour.
     fn days(&self, now_ms: i64) -> anyhow::Result<Vec<Day>> {
         let mut cache = self.cache.lock().map_err(|_| anyhow!("meter cache lock poisoned"))?;
         if let Some((t, days)) = cache.as_ref()
-            && (0..DAYS_CACHE_MS).contains(&(now_ms - t))
+            && (0..CACHE_MS).contains(&(now_ms - t))
         {
             return Ok(days.clone());
         }
@@ -125,26 +164,72 @@ impl MeterService {
         Ok(days)
     }
 
+    /// Builds the ledger over the kept entries, loading the samples it needs.
+    fn ledger(
+        &self,
+        entries: &[Entry],
+        from: Option<&Entry>,
+        p: &Profile,
+        now_ms: i64,
+    ) -> anyhow::Result<(Vec<Entry>, Vec<Sample>, Ledger)> {
+        let kept = kept_from(entries, from);
+        let samples = match from {
+            // `used_between` needs a sample at or before the anchor.
+            Some(a) => self.store.history(secs(a.ts_ms) - GAP_S, secs(now_ms), usize::MAX)?,
+            None => Vec::new(),
+        };
+        let ledger = ledger::build(&kept, &samples, p);
+        Ok((kept, samples, ledger))
+    }
+
+    /// The cached factor, if it is for these entries and under an hour old.
+    fn cached_factor(&self, fp: u64, now_ms: i64) -> anyhow::Result<Option<Factor>> {
+        let cache = self.factor_cache.lock().map_err(|_| anyhow!("meter cache lock poisoned"))?;
+        Ok(cache
+            .as_ref()
+            .filter(|(t, f, _)| *f == fp && (0..CACHE_MS).contains(&(now_ms - t)))
+            .map(|(_, _, factor)| factor.clone()))
+    }
+
+    fn store_factor(&self, fp: u64, factor: &Factor, now_ms: i64) -> anyhow::Result<()> {
+        let mut cache = self.factor_cache.lock().map_err(|_| anyhow!("meter cache lock poisoned"))?;
+        *cache = Some((now_ms, fp, factor.clone()));
+        Ok(())
+    }
+
     /// The ledger, factor, rates, estimate and forecast for `entries` (sorted).
-    fn core(&self, entries: &[Entry], settings: &MeterSettings, now_ms: i64) -> anyhow::Result<Core> {
+    fn core(&self, entries: &[Entry], settings: &MeterSettings, span: Span, now_ms: i64) -> anyhow::Result<Core> {
         let days = self.days(now_ms)?;
         // The ledger and gap fills use unscaled rates; the factor ignores gap
         // intervals, so it does not depend on them.
         let worst = forecast::rates(&days, 1.0).map_or(0.0, |r| r.worst_kwh_day);
         let profile = forecast::profile(&days, worst);
 
-        let (kept, samples) = match first_anchor(entries, now_ms) {
-            Some(a) => {
-                let key = (a.ts_ms, a.id);
-                let kept: Vec<Entry> = entries.iter().filter(|e| (e.ts_ms, e.id) >= key).cloned().collect();
-                // `used_between` needs a sample at or before the anchor.
-                let samples = self.store.history(secs(a.ts_ms) - GAP_S, secs(now_ms), usize::MAX)?;
-                (kept, samples)
+        let fp = fingerprint(entries);
+        let full = |this: &Self| this.ledger(entries, first_anchor(entries, now_ms), &profile, now_ms);
+        let (kept, samples, ledger, factor) = match span {
+            Span::Full | Span::Preview => {
+                let (kept, samples, ledger) = full(self)?;
+                let factor = forecast::factor(&ledger.intervals);
+                if span == Span::Full {
+                    self.store_factor(fp, &factor, now_ms)?;
+                }
+                (kept, samples, ledger, factor)
             }
-            None => (Vec::new(), Vec::new()),
+            Span::Latest => {
+                let factor = match self.cached_factor(fp, now_ms)? {
+                    Some(f) => f,
+                    None => {
+                        let f = forecast::factor(&full(self)?.2.intervals);
+                        self.store_factor(fp, &f, now_ms)?;
+                        f
+                    }
+                };
+                let latest = entries.iter().rfind(|e| e.balance_kwh.is_some());
+                let (kept, samples, ledger) = self.ledger(entries, latest, &profile, now_ms)?;
+                (kept, samples, ledger, factor)
+            }
         };
-        let ledger = ledger::build(&kept, &samples, &profile);
-        let factor = forecast::factor(&ledger.intervals);
         let scale = factor.scale();
         let rates = forecast::rates(&days, scale);
         let estimate = forecast::estimate(&ledger, &samples, &profile, scale, now_ms);
@@ -156,7 +241,7 @@ impl MeterService {
         let settings = self.store.meter_settings()?;
         let entries = self.store.meter_entries()?;
         let all_vouchers = self.store.meter_vouchers()?;
-        let c = self.core(&entries, &settings, now_ms)?;
+        let c = self.core(&entries, &settings, Span::Full, now_ms)?;
         let series = forecast::series(&c.ledger, &c.kept, &c.samples, &c.profile, c.scale, now_ms);
 
         let in_hand_kwh = in_hand_kwh(&all_vouchers, &entries);
@@ -215,7 +300,7 @@ impl MeterService {
             role: String::new(),
         });
         entries.sort_by_key(|x| (x.ts_ms, x.id));
-        let c = self.core(&entries, &settings, now_ms)?;
+        let c = self.core(&entries, &settings, Span::Preview, now_ms)?;
         Ok(c.ledger.checks.into_iter().find(|(i, _)| *i == id).map(|(_, ch)| ch))
     }
 
@@ -225,7 +310,8 @@ impl MeterService {
         let settings = self.store.meter_settings()?;
         let entries = self.store.meter_entries()?;
         let (estimate, forecast, in_hand) = if settings.enabled {
-            let c = self.core(&entries, &settings, now_ms)?;
+            // Only the samples since the latest anchor; the factor is cached.
+            let c = self.core(&entries, &settings, Span::Latest, now_ms)?;
             let (Some(e), Some(f)) = (c.estimate, c.forecast) else {
                 return Ok(None);
             };
@@ -478,6 +564,65 @@ mod tests {
         store.put_meter_settings(&MeterSettings { enabled: false, ..Default::default() }).unwrap();
         assert!(svc.alert_tick(now(), summary_at()).unwrap().is_none());
         assert_eq!(store.meter_alert_state().unwrap(), AlertState::default());
+    }
+
+    fn cached(svc: &MeterService) -> (i64, u64, Option<f64>) {
+        let c = svc.factor_cache.lock().unwrap();
+        let (t, fp, f) = c.as_ref().expect("a cached factor");
+        (*t, *fp, f.value)
+    }
+
+    #[test]
+    fn alert_tick_uses_cached_factor() {
+        let (_d, store, svc) = tmp();
+        // 20 kWh an hour from 05:00 to 07:00: 30 kWh between the two readings.
+        let mut t = at(5, 0);
+        while t <= at(7, 0) {
+            store.insert_sample(&sample(t, 50.0 + (t - at(5, 0)) as f64 * 20.0 / 3600.0)).unwrap();
+            t += 30;
+        }
+        store.add_meter_entry(&reading(at(5, 0), 200.0), "admin", 0).unwrap();
+        let id = store.add_meter_entry(&reading(at(6, 30), 167.0), "admin", 0).unwrap();
+
+        // The tick computes the factor over the full ledger once: 33 / 30.
+        svc.alert_tick(now(), summary_at()).unwrap();
+        let (t0, fp0, f0) = cached(&svc);
+        assert_eq!(t0, now());
+        assert!((f0.unwrap() - 1.1).abs() < 1e-3, "{f0:?}");
+        assert_eq!(svc.view(now()).unwrap().factor.value, f0);
+
+        // The next tick reuses it.
+        svc.alert_tick(now() + 60_000, summary_at()).unwrap();
+        assert_eq!(cached(&svc).0, now(), "the view stored it at now(); not recomputed");
+
+        // Editing an entry invalidates it.
+        store.edit_meter_entry(id, &reading(at(6, 30), 170.0), None).unwrap();
+        svc.alert_tick(now() + 120_000, summary_at()).unwrap();
+        let (t1, fp1, f1) = cached(&svc);
+        assert_eq!(t1, now() + 120_000);
+        assert_ne!(fp1, fp0);
+        assert!((f1.unwrap() - 1.0).abs() < 1e-3, "{f1:?}");
+
+        // And it expires after an hour.
+        svc.alert_tick(now() + 120_000 + CACHE_MS, summary_at()).unwrap();
+        assert_eq!(cached(&svc).0, now() + 120_000 + CACHE_MS);
+    }
+
+    #[test]
+    fn tick_estimate_matches_view() {
+        let (_d, store, svc) = tmp();
+        fill(&store);
+        store.add_meter_entry(&reading(at(5, 0), 175.0), "admin", 0).unwrap();
+        store.add_meter_entry(&reading(at(5, 30), 170.0), "admin", 0).unwrap();
+        let entries = store.meter_entries().unwrap();
+        let settings = store.meter_settings().unwrap();
+        let full = svc.core(&entries, &settings, Span::Full, now()).unwrap();
+        let latest = svc.core(&entries, &settings, Span::Latest, now()).unwrap();
+        assert_eq!(latest.estimate, full.estimate);
+        assert_eq!(latest.forecast, full.forecast);
+        // Only the samples since the latest anchor (less `GAP_S`) were loaded.
+        assert!(latest.samples[0].ts >= at(5, 30) - GAP_S);
+        assert!(full.samples[0].ts < at(5, 30) - GAP_S);
     }
 
     #[test]
