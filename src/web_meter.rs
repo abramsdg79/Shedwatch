@@ -55,6 +55,10 @@ const BAD_DAYS: &str = "remind_days must be above 0 and below warn_days, and war
 const TOO_MANY_PHOTOS: &str = "too many photos waiting to be attached; save or discard them first";
 const READING_LOADED: &str = "a reading can't have loaded_kwh";
 const BAD_FLOOR: &str = "floor_kwh must be from 0 to 2000";
+const TOO_MANY_KWH: &str = "That's more than 5000 kWh — check the number.";
+const BAD_LABEL: &str = "label must be discrepancy, unrecorded_topup or null";
+/// The most a balance or a top-up may be (kWh): more is surely a typo.
+const ENTRY_KWH_MAX: f64 = 5000.0;
 
 type Reply = Result<Response, Response>;
 /// A store step's answer: done, or refused with this response.
@@ -122,6 +126,9 @@ fn check_entry(e: &NewEntry, now_ms: i64) -> Result<(), Response> {
     }
     if [e.balance_kwh, e.loaded_kwh, e.amount_rand].into_iter().flatten().any(|x| x < 0.0) {
         return Err(bad_request(NEGATIVE));
+    }
+    if [e.balance_kwh, e.loaded_kwh].into_iter().flatten().any(|x| x > ENTRY_KWH_MAX) {
+        return Err(bad_request(TOO_MANY_KWH));
     }
     if e.ts_ms > now_ms + FUTURE_MS {
         return Err(bad_request(FUTURE));
@@ -248,6 +255,10 @@ pub(crate) async fn entry_edit(State(s): State<AppState>, Path(id): Path<String>
     let b: EditEntryBody = json_body(&s, req).await?;
     let id = parse_id(&id)?;
     check_entry(&b.entry, now_ms())?;
+    // A match is the absence of a label: only the two overrides are stored.
+    if b.label == Some(Label::Match) {
+        return Err(bad_request(BAD_LABEL));
+    }
     let dir = s.meter_photos.clone();
     let edited = db(&s, move |st| {
         if let Err(r) = check_refs(st, &dir, &b.entry, Some(id))? {

@@ -182,6 +182,30 @@ async fn rejects_bad_entries() {
 }
 
 #[tokio::test]
+async fn refuses_more_than_5000_kwh() {
+    let f = fx();
+    let (admin, _) = locked(&f).await;
+    let first = id_of(&send(&f.app, "POST", "/api/meter/entries", Some(reading(120.0)), Some(&admin), true).await);
+    let mut big_topup = topup(5000.5, None);
+    big_topup["balance_kwh"] = json!(10.0);
+    let mut big_balance = topup(10.0, None);
+    big_balance["balance_kwh"] = json!(6000.0);
+    for c in [reading(5001.0), big_topup, big_balance] {
+        let r = send(&f.app, "POST", "/api/meter/entries", Some(c.clone()), Some(&admin), true).await;
+        is(&r, 400, "That's more than 5000 kWh — check the number.");
+        let mut p = c.clone();
+        p["preview"] = json!(true);
+        let r = send(&f.app, "POST", "/api/meter/entries", Some(p), Some(&admin), true).await;
+        is(&r, 400, "That's more than 5000 kWh — check the number.");
+        let r = send(&f.app, "PUT", &format!("/api/meter/entries/{first}"), Some(c), Some(&admin), true).await;
+        is(&r, 400, "That's more than 5000 kWh — check the number.");
+    }
+    // Exactly 5000 is fine.
+    id_of(&send(&f.app, "POST", "/api/meter/entries", Some(reading(5000.0)), Some(&admin), true).await);
+    id_of(&send(&f.app, "POST", "/api/meter/entries", Some(topup(5000.0, None)), Some(&admin), true).await);
+}
+
+#[tokio::test]
 async fn edit_entry_checks_and_relabels() {
     let f = fx();
     let (admin, _) = locked(&f).await;
@@ -201,6 +225,11 @@ async fn edit_entry_checks_and_relabels() {
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
     let e = &view(&f, Some(&admin)).await["entries"][0];
     assert_eq!((e["kind"].clone(), e["label"].clone(), e["voucher_id"].clone()), (json!("reading"), json!("discrepancy"), Value::Null));
+    // "match" is the absence of a label, not one to store.
+    let mut matched = reading(10.0);
+    matched["label"] = json!("match");
+    let r = send(&f.app, "PUT", &uri, Some(matched), Some(&admin), true).await;
+    is(&r, 400, "label must be discrepancy, unrecorded_topup or null");
     let r = send(&f.app, "PUT", "/api/meter/entries/999", Some(reading(1.0)), Some(&admin), true).await;
     is(&r, 404, "no such entry");
     let r = send(&f.app, "PUT", "/api/meter/entries/x", Some(reading(1.0)), Some(&admin), true).await;
