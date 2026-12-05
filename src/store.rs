@@ -8,9 +8,12 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 use crate::aggregate::Sample;
 use crate::auth::Role;
 use crate::event::{Event, EventKind};
+use crate::meter::{
+    AlertState, Entry, EntryKind, Label, MeterSettings, NewEntry, NewVoucher, Voucher,
+};
 
 const SAMPLE_SECS: i64 = 30;
-const SCHEMA_VERSION: i64 = 7;
+const SCHEMA_VERSION: i64 = 8;
 
 /// Grid voltage below this is a sag, above `SWELL_V` a swell (230 V ± 10%, NRS 048).
 pub const SAG_V: f32 = 207.0;
@@ -152,6 +155,27 @@ const MIGRATION_6: &str = "ALTER TABLE devices ADD COLUMN confirmed_build TEXT;"
 /// The same, until the device's record of that update has been seen as confirmed.
 /// A device may run an update confirmed before it could save that.
 const MIGRATION_7: &str = "ALTER TABLE devices ADD COLUMN unrecorded_build TEXT;";
+
+/// Prepaid meter: vouchers, readings and top-ups, settings, and the alert state.
+/// A voucher can be loaded once, and a loaded voucher cannot be deleted.
+const MIGRATION_8: &str = "
+CREATE TABLE meter_vouchers (
+    id INTEGER PRIMARY KEY, purchased_ms INTEGER NOT NULL, vendor TEXT, amount_rand REAL,
+    kwh REAL, service_rand REAL, other_rand REAL, token TEXT, photo TEXT, note TEXT,
+    created_ms INTEGER NOT NULL, role TEXT NOT NULL);
+CREATE TABLE meter_entries (
+    id INTEGER PRIMARY KEY, ts_ms INTEGER NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('topup','reading')),
+    balance_kwh REAL, loaded_kwh REAL, amount_rand REAL,
+    voucher_id INTEGER UNIQUE REFERENCES meter_vouchers(id) ON DELETE RESTRICT,
+    photo TEXT, note TEXT, label TEXT CHECK (label IN ('discrepancy','unrecorded_topup')),
+    created_ms INTEGER NOT NULL, role TEXT NOT NULL,
+    CHECK ((kind = 'reading' AND balance_kwh IS NOT NULL AND loaded_kwh IS NULL)
+        OR (kind = 'topup' AND loaded_kwh IS NOT NULL)));
+CREATE INDEX meter_entries_ts ON meter_entries(ts_ms);
+CREATE TABLE meter_settings (id INTEGER PRIMARY KEY CHECK (id = 1), json TEXT NOT NULL);
+CREATE TABLE meter_alert (id INTEGER PRIMARY KEY CHECK (id = 1), json TEXT NOT NULL);
+";
 
 const RAW_COLS: &str = "ts, n, pv1_w, pv2_w, pv_w, load_w, grid_w, battery_w, inverter_w, soc, \
 battery_v, battery_temp_c, grid_v, grid_hz, grid_connected, inverter_state, dc_temp_c, \
@@ -305,6 +329,7 @@ impl Store {
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
         let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
         if version > SCHEMA_VERSION {
             anyhow::bail!(
@@ -319,6 +344,7 @@ impl Store {
             (5, MIGRATION_5),
             (6, MIGRATION_6),
             (7, MIGRATION_7),
+            (8, MIGRATION_8),
         ] {
             if version < to {
                 apply_migration(&conn, to, migration)
@@ -988,6 +1014,264 @@ impl Store {
         }
         Ok(out)
     }
+
+    // ---- Prepaid meter -------------------------------------------------
+
+    pub fn meter_entries(&self) -> anyhow::Result<Vec<Entry>> {
+        let conn = self.conn.lock().map_err(|_| anyhow!("store lock poisoned"))?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {ENTRY_COLS} FROM meter_entries ORDER BY ts_ms, id"
+        ))?;
+        let rows = stmt.query_map([], entry_row)?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    pub fn add_meter_entry(&self, e: &NewEntry, role: &str, now_ms: i64) -> anyhow::Result<i64> {
+        let conn = self.conn.lock().map_err(|_| anyhow!("store lock poisoned"))?;
+        conn.execute(
+            "INSERT INTO meter_entries (ts_ms, kind, balance_kwh, loaded_kwh, amount_rand, \
+             voucher_id, photo, note, created_ms, role) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+            params![
+                e.ts_ms,
+                kind_str(e.kind),
+                e.balance_kwh,
+                e.loaded_kwh,
+                e.amount_rand,
+                e.voucher_id,
+                e.photo,
+                e.note,
+                now_ms,
+                role
+            ],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    /// Replaces an entry's fields and its Admin label. False if there is no such entry.
+    pub fn edit_meter_entry(
+        &self,
+        id: i64,
+        e: &NewEntry,
+        label: Option<Label>,
+    ) -> anyhow::Result<bool> {
+        let conn = self.conn.lock().map_err(|_| anyhow!("store lock poisoned"))?;
+        let n = conn.execute(
+            "UPDATE meter_entries SET ts_ms=?2, kind=?3, balance_kwh=?4, loaded_kwh=?5, \
+             amount_rand=?6, voucher_id=?7, photo=?8, note=?9, label=?10 WHERE id=?1",
+            params![
+                id,
+                e.ts_ms,
+                kind_str(e.kind),
+                e.balance_kwh,
+                e.loaded_kwh,
+                e.amount_rand,
+                e.voucher_id,
+                e.photo,
+                e.note,
+                label_str(label)?
+            ],
+        )?;
+        Ok(n > 0)
+    }
+
+    /// Deletes an entry and returns it, so its photo can be removed.
+    pub fn delete_meter_entry(&self, id: i64) -> anyhow::Result<Option<Entry>> {
+        let conn = self.conn.lock().map_err(|_| anyhow!("store lock poisoned"))?;
+        let old = conn
+            .query_row(
+                &format!("SELECT {ENTRY_COLS} FROM meter_entries WHERE id = ?1"),
+                [id],
+                entry_row,
+            )
+            .optional()?;
+        if old.is_some() {
+            conn.execute("DELETE FROM meter_entries WHERE id = ?1", [id])?;
+        }
+        Ok(old)
+    }
+
+    pub fn meter_vouchers(&self) -> anyhow::Result<Vec<Voucher>> {
+        let conn = self.conn.lock().map_err(|_| anyhow!("store lock poisoned"))?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {VOUCHER_COLS} FROM meter_vouchers ORDER BY purchased_ms, id"
+        ))?;
+        let rows = stmt.query_map([], voucher_row)?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    pub fn add_meter_voucher(&self, v: &NewVoucher, role: &str, now_ms: i64) -> anyhow::Result<i64> {
+        let conn = self.conn.lock().map_err(|_| anyhow!("store lock poisoned"))?;
+        conn.execute(
+            "INSERT INTO meter_vouchers (purchased_ms, vendor, amount_rand, kwh, service_rand, \
+             other_rand, token, photo, note, created_ms, role) \
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+            params![
+                v.purchased_ms,
+                v.vendor,
+                v.amount_rand,
+                v.kwh,
+                v.service_rand,
+                v.other_rand,
+                v.token,
+                v.photo,
+                v.note,
+                now_ms,
+                role
+            ],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    pub fn edit_meter_voucher(&self, id: i64, v: &NewVoucher) -> anyhow::Result<bool> {
+        let conn = self.conn.lock().map_err(|_| anyhow!("store lock poisoned"))?;
+        let n = conn.execute(
+            "UPDATE meter_vouchers SET purchased_ms=?2, vendor=?3, amount_rand=?4, kwh=?5, \
+             service_rand=?6, other_rand=?7, token=?8, photo=?9, note=?10 WHERE id=?1",
+            params![
+                id,
+                v.purchased_ms,
+                v.vendor,
+                v.amount_rand,
+                v.kwh,
+                v.service_rand,
+                v.other_rand,
+                v.token,
+                v.photo,
+                v.note
+            ],
+        )?;
+        Ok(n > 0)
+    }
+
+    /// Deletes a voucher and returns it. Fails while an entry has loaded it.
+    pub fn delete_meter_voucher(&self, id: i64) -> anyhow::Result<Option<Voucher>> {
+        let conn = self.conn.lock().map_err(|_| anyhow!("store lock poisoned"))?;
+        let old = conn
+            .query_row(
+                &format!("SELECT {VOUCHER_COLS} FROM meter_vouchers WHERE id = ?1"),
+                [id],
+                voucher_row,
+            )
+            .optional()?;
+        if old.is_some() {
+            conn.execute("DELETE FROM meter_vouchers WHERE id = ?1", [id])?;
+        }
+        Ok(old)
+    }
+
+    pub fn meter_settings(&self) -> anyhow::Result<MeterSettings> {
+        let conn = self.conn.lock().map_err(|_| anyhow!("store lock poisoned"))?;
+        let json: Option<String> = conn
+            .query_row("SELECT json FROM meter_settings WHERE id = 1", [], |r| r.get(0))
+            .optional()?;
+        match json {
+            Some(j) => Ok(serde_json::from_str(&j)?),
+            None => Ok(MeterSettings::default()),
+        }
+    }
+
+    pub fn put_meter_settings(&self, s: &MeterSettings) -> anyhow::Result<()> {
+        let conn = self.conn.lock().map_err(|_| anyhow!("store lock poisoned"))?;
+        conn.execute(
+            "INSERT OR REPLACE INTO meter_settings (id, json) VALUES (1, ?1)",
+            [serde_json::to_string(s)?],
+        )?;
+        Ok(())
+    }
+
+    pub fn meter_alert_state(&self) -> anyhow::Result<AlertState> {
+        let conn = self.conn.lock().map_err(|_| anyhow!("store lock poisoned"))?;
+        let json: Option<String> = conn
+            .query_row("SELECT json FROM meter_alert WHERE id = 1", [], |r| r.get(0))
+            .optional()?;
+        match json {
+            Some(j) => Ok(serde_json::from_str(&j)?),
+            None => Ok(AlertState::default()),
+        }
+    }
+
+    pub fn put_meter_alert_state(&self, s: &AlertState) -> anyhow::Result<()> {
+        let conn = self.conn.lock().map_err(|_| anyhow!("store lock poisoned"))?;
+        conn.execute(
+            "INSERT OR REPLACE INTO meter_alert (id, json) VALUES (1, ?1)",
+            [serde_json::to_string(s)?],
+        )?;
+        Ok(())
+    }
+
+    /// Whether any entry or voucher still refers to this photo file.
+    pub fn meter_photo_referenced(&self, name: &str) -> anyhow::Result<bool> {
+        let conn = self.conn.lock().map_err(|_| anyhow!("store lock poisoned"))?;
+        let n: i64 = conn.query_row(
+            "SELECT (SELECT COUNT(*) FROM meter_entries WHERE photo = ?1) \
+                  + (SELECT COUNT(*) FROM meter_vouchers WHERE photo = ?1)",
+            [name],
+            |r| r.get(0),
+        )?;
+        Ok(n > 0)
+    }
+}
+
+const ENTRY_COLS: &str = "id, ts_ms, kind, balance_kwh, loaded_kwh, amount_rand, voucher_id, \
+photo, note, label, created_ms, role";
+const VOUCHER_COLS: &str = "id, purchased_ms, vendor, amount_rand, kwh, service_rand, other_rand, \
+token, photo, note, created_ms, role";
+
+fn kind_str(k: EntryKind) -> &'static str {
+    match k {
+        EntryKind::Topup => "topup",
+        EntryKind::Reading => "reading",
+    }
+}
+
+/// Only the two Admin overrides are stored; a match is the absence of a label.
+fn label_str(l: Option<Label>) -> anyhow::Result<Option<&'static str>> {
+    match l {
+        None => Ok(None),
+        Some(Label::Discrepancy) => Ok(Some("discrepancy")),
+        Some(Label::UnrecordedTopup) => Ok(Some("unrecorded_topup")),
+        Some(Label::Match) => Err(anyhow!("a match is not stored as a label")),
+    }
+}
+
+fn entry_row(r: &Row) -> rusqlite::Result<Entry> {
+    let kind: String = r.get(2)?;
+    let label: Option<String> = r.get(9)?;
+    Ok(Entry {
+        id: r.get(0)?,
+        ts_ms: r.get(1)?,
+        kind: if kind == "topup" { EntryKind::Topup } else { EntryKind::Reading },
+        balance_kwh: r.get(3)?,
+        loaded_kwh: r.get(4)?,
+        amount_rand: r.get(5)?,
+        voucher_id: r.get(6)?,
+        photo: r.get(7)?,
+        note: r.get(8)?,
+        label: label.and_then(|l| match l.as_str() {
+            "discrepancy" => Some(Label::Discrepancy),
+            "unrecorded_topup" => Some(Label::UnrecordedTopup),
+            _ => None,
+        }),
+        created_ms: r.get(10)?,
+        role: r.get(11)?,
+    })
+}
+
+fn voucher_row(r: &Row) -> rusqlite::Result<Voucher> {
+    Ok(Voucher {
+        id: r.get(0)?,
+        purchased_ms: r.get(1)?,
+        vendor: r.get(2)?,
+        amount_rand: r.get(3)?,
+        kwh: r.get(4)?,
+        service_rand: r.get(5)?,
+        other_rand: r.get(6)?,
+        token: r.get(7)?,
+        photo: r.get(8)?,
+        note: r.get(9)?,
+        created_ms: r.get(10)?,
+        role: r.get(11)?,
+    })
 }
 
 #[cfg(test)]
@@ -1878,5 +2162,133 @@ mod tests {
         }
         let rows = store.history(0, 90, 1).unwrap();
         assert_eq!((rows[0].grid_v_min, rows[0].grid_v_max), (Some(205.0), Some(235.0)));
+    }
+
+    fn new_reading(ts_ms: i64, balance: f64) -> NewEntry {
+        NewEntry {
+            ts_ms,
+            kind: EntryKind::Reading,
+            balance_kwh: Some(balance),
+            loaded_kwh: None,
+            amount_rand: None,
+            voucher_id: None,
+            photo: None,
+            note: None,
+        }
+    }
+
+    fn new_topup(ts_ms: i64, loaded: f64, voucher_id: Option<i64>) -> NewEntry {
+        NewEntry {
+            ts_ms,
+            kind: EntryKind::Topup,
+            balance_kwh: None,
+            loaded_kwh: Some(loaded),
+            amount_rand: None,
+            voucher_id,
+            photo: None,
+            note: None,
+        }
+    }
+
+    fn new_voucher() -> NewVoucher {
+        NewVoucher {
+            purchased_ms: 100,
+            vendor: None,
+            amount_rand: Some(100.0),
+            kwh: Some(40.0),
+            service_rand: None,
+            other_rand: None,
+            token: None,
+            photo: None,
+            note: None,
+        }
+    }
+
+    #[test]
+    fn meter_entries_round_trip() {
+        let (_d, store) = open_tmp();
+        let reading = store.add_meter_entry(&new_reading(1_000, 170.0), "admin", 9).unwrap();
+        let topup = store.add_meter_entry(&new_topup(500, 50.0, None), "user", 8).unwrap();
+        let all = store.meter_entries().unwrap();
+        assert_eq!(all.iter().map(|e| e.id).collect::<Vec<_>>(), vec![topup, reading]);
+        assert_eq!((all[0].kind, all[0].loaded_kwh, all[0].role.as_str()), (EntryKind::Topup, Some(50.0), "user"));
+        assert_eq!((all[1].balance_kwh, all[1].role.as_str(), all[1].created_ms), (Some(170.0), "admin", 9));
+        assert!(all.iter().all(|e| e.label.is_none()));
+
+        assert!(store.edit_meter_entry(reading, &new_reading(1_000, 170.0), Some(Label::Discrepancy)).unwrap());
+        let e = &store.meter_entries().unwrap()[1];
+        assert_eq!(e.label, Some(Label::Discrepancy));
+        assert!(!store.edit_meter_entry(999, &new_reading(1, 1.0), None).unwrap());
+
+        let gone = store.delete_meter_entry(reading).unwrap().unwrap();
+        assert_eq!(gone.id, reading);
+        assert!(store.delete_meter_entry(reading).unwrap().is_none());
+    }
+
+    #[test]
+    fn voucher_loaded_once() {
+        let (_d, store) = open_tmp();
+        let v = store.add_meter_voucher(&new_voucher(), "admin", 1).unwrap();
+        store.add_meter_entry(&new_topup(200, 40.0, Some(v)), "admin", 2).unwrap();
+        assert!(store.add_meter_entry(&new_topup(300, 40.0, Some(v)), "admin", 3).is_err());
+        assert!(store.delete_meter_voucher(v).is_err());
+        assert_eq!(store.meter_vouchers().unwrap().len(), 1);
+        let other = store.add_meter_voucher(&new_voucher(), "admin", 1).unwrap();
+        assert_eq!(store.delete_meter_voucher(other).unwrap().unwrap().id, other);
+    }
+
+    #[test]
+    fn meter_settings_default_then_put() {
+        let (_d, store) = open_tmp();
+        assert_eq!(store.meter_settings().unwrap(), MeterSettings::default());
+        let s = MeterSettings { floor_kwh: Some(80.0), ..MeterSettings::default() };
+        store.put_meter_settings(&s).unwrap();
+        assert_eq!(store.meter_settings().unwrap(), s);
+    }
+
+    #[test]
+    fn alert_state_survives_reload() {
+        use crate::meter::Stage;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db.sqlite");
+        let state = AlertState {
+            stage: Stage::Reminding,
+            sent: Stage::Reminding,
+            last_sent_day: chrono::NaiveDate::from_ymd_opt(2026, 12, 5),
+            armed_entry: Some(3),
+        };
+        {
+            let store = Store::open(&path).unwrap();
+            assert_eq!(store.meter_alert_state().unwrap(), AlertState::default());
+            store.put_meter_alert_state(&state).unwrap();
+        }
+        assert_eq!(Store::open(&path).unwrap().meter_alert_state().unwrap(), state);
+    }
+
+    #[test]
+    fn meter_photo_reference_check() {
+        let (_d, store) = open_tmp();
+        let mut r = new_reading(1, 1.0);
+        r.photo = Some("a.jpg".into());
+        store.add_meter_entry(&r, "open", 1).unwrap();
+        assert!(store.meter_photo_referenced("a.jpg").unwrap());
+        assert!(!store.meter_photo_referenced("b.jpg").unwrap());
+    }
+
+    #[test]
+    fn migration_8_from_7() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db.sqlite");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(&format!(
+                "BEGIN; {MIGRATION_1} {MIGRATION_2} {MIGRATION_3} {MIGRATION_4} {MIGRATION_5} \
+                 {MIGRATION_6} {MIGRATION_7} PRAGMA user_version = 7; COMMIT;"
+            ))
+            .unwrap();
+        }
+        let store = Store::open(&path).unwrap();
+        assert_eq!(user_version(&store), 8);
+        assert!(store.meter_entries().unwrap().is_empty());
     }
 }

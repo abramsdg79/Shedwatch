@@ -10,6 +10,7 @@ pub mod discord;
 pub mod energy;
 pub mod event;
 pub mod forecast;
+pub mod meter;
 pub mod outage_summary;
 pub mod outlook;
 pub mod overrides;
