@@ -68,7 +68,7 @@ pub struct Rates {
 }
 
 /// Typical: mean import of the last `TYPICAL_DAYS` full days; worst: the
-/// highest load of the last `WORST_DAYS`. A full day has ended before today's
+/// highest load of the last `WORST_DAYS`, but never below typical. A full day has ended before today's
 /// local midnight and has at least half its samples. With fewer than
 /// `MIN_HISTORY_DAYS` full days both are the typical daily load instead.
 pub fn rates(days: &[Day], scale: f64) -> Option<Rates> {
@@ -82,7 +82,9 @@ pub fn rates(days: &[Day], scale: f64) -> Option<Rates> {
     let typical = &full[full.len().saturating_sub(TYPICAL_DAYS)..];
     let worst = &full[full.len().saturating_sub(WORST_DAYS)..];
     let mean = typical.iter().map(|d| d.totals.import).sum::<f64>() / typical.len() as f64;
-    let max = worst.iter().map(|d| d.totals.load).fold(0.0, f64::max);
+    // Import can exceed the load (charging from the grid): the worst case is
+    // never below the typical rate.
+    let max = worst.iter().map(|d| d.totals.load).fold(mean, f64::max);
     Some(Rates { typical_kwh_day: mean * scale, worst_kwh_day: max * scale, days: full.len() })
 }
 
@@ -438,6 +440,28 @@ mod tests {
         assert_eq!(r.days, 30);
         let r = rates(&v, 1.1).unwrap();
         assert!((r.typical_kwh_day - 26.4).abs() < EPS && (r.worst_kwh_day - 39.6).abs() < EPS);
+    }
+
+    #[test]
+    fn worst_rate_never_below_typical() {
+        // Import above the home load (charging the battery from the grid):
+        // the worst case is at least the typical rate.
+        let v: Vec<Day> = (1..=10).rev().map(|b| day(b, 10.0, 25.0)).collect();
+        let r = rates(&v, 1.2).unwrap();
+        assert!((r.typical_kwh_day - 30.0).abs() < EPS, "{r:?}");
+        assert!((r.worst_kwh_day - 30.0).abs() < EPS, "{r:?}");
+    }
+
+    #[test]
+    fn low_never_above_mid_with_night_import() {
+        // A gap over hours whose typical import beats the flat worst rate.
+        let mut p = flat(0.0, 1000.0);
+        p.typical_w[22] = 3000.0;
+        p.typical_w[23] = 3000.0;
+        let v = vec![sample(at(16, 22, 0, 0), 9.0), sample(at(17, 6, 0, 0), 1.5)];
+        let l = build(&[reading(1, at(16, 21, 59, 0), 170.0)], &v, &p);
+        let e = estimate(&l, &v, &p, 1.0, at(17, 6, 0, 0) * 1000).unwrap();
+        assert!(e.low <= e.mid, "{e:?}");
     }
 
     #[test]

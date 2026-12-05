@@ -27,6 +27,8 @@ pub const FLOOR_DAYS: f64 = 3.0;
 pub const FLOOR_ROUND_KWH: f64 = 5.0;
 pub const DOUBLE_SERVICE: f64 = 1.8;
 pub const TARIFF_TOL: f64 = 0.03;
+/// With no reading for longer than this many days, a daily notice asks for one.
+pub const STALE_ANCHOR_DAYS: i64 = 30;
 pub const PHOTO_MAX_BYTES: usize = 3 * 1024 * 1024;
 /// Browser-side photo downscale (long edge, pixels).
 pub const PHOTO_LONG_EDGE: u32 = 2400;

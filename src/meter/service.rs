@@ -3,7 +3,7 @@
 //! alert step.
 
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use anyhow::anyhow;
 use chrono::{Days, Local, NaiveTime, TimeZone};
@@ -13,11 +13,11 @@ use crate::aggregate::Sample;
 use crate::config::{SystemConfig, Tariff};
 use crate::energy::{Day, SLOT_S, analyse};
 use crate::event::Event;
-use crate::meter::alerts::{AlertInput, step};
+use crate::meter::alerts::{self, AlertInput, NO_FORECAST_TEXT, notice, step};
 use crate::meter::forecast::{self, Estimate, Factor, Forecast, Rates};
 use crate::meter::ledger::{self, Check, Gap, Interval, Ledger, Profile};
 use crate::meter::vouchers::{self, VoucherCheck};
-use crate::meter::{Entry, GAP_S, MeterSettings, NewEntry, Stage, Voucher, WORST_DAYS};
+use crate::meter::{Entry, GAP_S, MeterSettings, NewEntry, STALE_ANCHOR_DAYS, Stage, Voucher, WORST_DAYS};
 use crate::reports::local_midnights;
 use crate::store::Store;
 
@@ -28,7 +28,8 @@ const KEEP_MS: i64 = 90 * 86_400_000;
 /// How far back the ledger, samples and series ever reach (ms). Entries older
 /// than this are left out of `core`, so an old anchor can never make it walk
 /// hours, samples or gap fills over years.
-const REACH_MS: i64 = 120 * 86_400_000;
+const REACH_MS: i64 = 120 * DAY_MS;
+const DAY_MS: i64 = 86_400_000;
 
 #[derive(Clone, Debug, Serialize)]
 pub struct EntryView {
@@ -63,6 +64,8 @@ pub struct MeterView {
     /// kWh on vouchers bought but not yet loaded (not in the balance).
     pub in_hand_kwh: f64,
     pub stage: Stage,
+    /// The latest entry with a balance, over all entries (even out of reach).
+    pub last_anchor_ms: Option<i64>,
 }
 
 /// How much of the history `core` works over.
@@ -137,6 +140,31 @@ fn first_anchor(entries: &[Entry], now_ms: i64) -> Option<&Entry> {
     anchors.clone().rfind(|e| e.ts_ms <= cutoff).or_else(|| anchors.next())
 }
 
+/// Only a cache: a panic while it was held leaves nothing half-written that
+/// matters, so a poisoned lock is used as it is rather than failing for good.
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The time of the latest entry with a balance, over all entries.
+fn last_anchor_ms(entries: &[Entry]) -> Option<i64> {
+    entries.iter().filter(|e| e.balance_kwh.is_some()).map(|e| e.ts_ms).max()
+}
+
+/// What keeps the meter from being checked fully, as the daily notice to
+/// send: no reading yet, or the latest over `STALE_ANCHOR_DAYS` old. `None`
+/// without entries (the meter was never used).
+fn stale_reading(entries: &[Entry], now_ms: i64) -> Option<String> {
+    if entries.is_empty() {
+        return None;
+    }
+    match last_anchor_ms(entries) {
+        None => Some(alerts::no_reading_text(None)),
+        Some(t) if now_ms - t > STALE_ANCHOR_DAYS * DAY_MS => Some(alerts::no_reading_text(Some((now_ms - t) / DAY_MS))),
+        Some(_) => None,
+    }
+}
+
 fn in_hand_kwh(vouchers: &[Voucher], entries: &[Entry]) -> f64 {
     vouchers::in_hand(vouchers, entries).iter().filter_map(|v| v.kwh).sum()
 }
@@ -148,12 +176,12 @@ impl MeterService {
 
     /// The analysed last `WORST_DAYS + 1` local days (today included), reused for an hour.
     fn days(&self, now_ms: i64) -> anyhow::Result<Vec<Day>> {
-        let mut cache = self.cache.lock().map_err(|_| anyhow!("meter cache lock poisoned"))?;
-        if let Some((t, days)) = cache.as_ref()
+        if let Some((t, days)) = lock(&self.cache).as_ref()
             && (0..CACHE_MS).contains(&(now_ms - t))
         {
             return Ok(days.clone());
         }
+        // Worked out without the lock held, so a failure here can't poison it.
         let today = Local
             .timestamp_millis_opt(now_ms)
             .single()
@@ -164,7 +192,7 @@ impl MeterService {
         let samples = self.store.history(edges[0] - SLOT_S, edges[n] - 1, usize::MAX)?;
         // `analyse` gives the days oldest first, as `rates` and `profile` expect.
         let days = analyse(&samples, &edges, &self.system).days;
-        *cache = Some((now_ms, days.clone()));
+        *lock(&self.cache) = Some((now_ms, days.clone()));
         Ok(days)
     }
 
@@ -187,18 +215,15 @@ impl MeterService {
     }
 
     /// The cached factor, if it is for these entries and under an hour old.
-    fn cached_factor(&self, fp: u64, now_ms: i64) -> anyhow::Result<Option<Factor>> {
-        let cache = self.factor_cache.lock().map_err(|_| anyhow!("meter cache lock poisoned"))?;
-        Ok(cache
+    fn cached_factor(&self, fp: u64, now_ms: i64) -> Option<Factor> {
+        lock(&self.factor_cache)
             .as_ref()
             .filter(|(t, f, _)| *f == fp && (0..CACHE_MS).contains(&(now_ms - t)))
-            .map(|(_, _, factor)| factor.clone()))
+            .map(|(_, _, factor)| factor.clone())
     }
 
-    fn store_factor(&self, fp: u64, factor: &Factor, now_ms: i64) -> anyhow::Result<()> {
-        let mut cache = self.factor_cache.lock().map_err(|_| anyhow!("meter cache lock poisoned"))?;
-        *cache = Some((now_ms, fp, factor.clone()));
-        Ok(())
+    fn store_factor(&self, fp: u64, factor: &Factor, now_ms: i64) {
+        *lock(&self.factor_cache) = Some((now_ms, fp, factor.clone()));
     }
 
     /// The ledger, factor, rates, estimate and forecast for `entries` (sorted).
@@ -224,16 +249,16 @@ impl MeterService {
                 let (kept, samples, ledger) = full(self)?;
                 let factor = forecast::factor(&ledger.intervals);
                 if span == Span::Full {
-                    self.store_factor(fp, &factor, now_ms)?;
+                    self.store_factor(fp, &factor, now_ms);
                 }
                 (kept, samples, ledger, factor)
             }
             Span::Latest => {
-                let factor = match self.cached_factor(fp, now_ms)? {
+                let factor = match self.cached_factor(fp, now_ms) {
                     Some(f) => f,
                     None => {
                         let f = forecast::factor(&full(self)?.2.intervals);
-                        self.store_factor(fp, &f, now_ms)?;
+                        self.store_factor(fp, &f, now_ms);
                         f
                     }
                 };
@@ -257,6 +282,7 @@ impl MeterService {
         let series = forecast::series(&c.ledger, &c.kept, &c.samples, &c.profile, c.scale, now_ms);
 
         let in_hand_kwh = in_hand_kwh(&all_vouchers, &entries);
+        let last_anchor_ms = last_anchor_ms(&entries);
         // Vouchers come sorted by purchase: the ones before each are the earlier ones.
         let vouchers = all_vouchers
             .iter()
@@ -288,6 +314,7 @@ impl MeterService {
             vouchers,
             in_hand_kwh,
             stage: self.store.meter_alert_state()?.stage,
+            last_anchor_ms,
         })
     }
 
@@ -317,33 +344,61 @@ impl MeterService {
     }
 
     /// Advances the stored alert state and returns the event to send, if any.
-    /// Without an estimate or forecast (while enabled) nothing changes.
+    ///
+    /// Without an estimate (no anchor within reach) the stage is held as it
+    /// is (R11). An estimate without a forecast (no use to forecast from) is
+    /// still checked against a set floor. Whatever keeps the meter from being
+    /// checked fully (no recent reading; no forecast and no floor set) is said
+    /// in a daily notice when no alert went out, recording only the day sent.
     pub fn alert_tick(&self, now_ms: i64, summary_at: NaiveTime) -> anyhow::Result<Option<Event>> {
         let settings = self.store.meter_settings()?;
         let entries = self.store.meter_entries()?;
-        let (estimate, forecast, in_hand) = if settings.enabled {
+        let prev = self.store.meter_alert_state()?;
+        let input = |estimate, forecast, in_hand_kwh| AlertInput {
+            estimate,
+            forecast,
+            settings: &settings,
+            latest_entry: entries.iter().map(|e| e.id).max(),
+            in_hand_kwh,
+            now_ms,
+            summary_at,
+        };
+        let (next, event) = if !settings.enabled {
+            // Turned off: `step` resets the state.
+            step(&prev, &input(None, None, 0.0))
+        } else {
             // Only the samples since the latest anchor; the factor is cached.
             let c = self.core(&entries, &settings, Span::Latest, now_ms)?;
-            let (Some(e), Some(f)) = (c.estimate, c.forecast) else {
-                return Ok(None);
+            let mut missing = stale_reading(&entries, now_ms);
+            let (next, event) = match (&c.estimate, &c.forecast, settings.floor_kwh) {
+                (Some(e), Some(f), _) => {
+                    let in_hand = in_hand_kwh(&self.store.meter_vouchers()?, &entries);
+                    step(&prev, &input(Some(e), Some(f), in_hand))
+                }
+                // No use to forecast from, but below a set floor is still sent.
+                // With no use the waits are infinite (or already past), which
+                // is never a clear while below the floor.
+                (Some(e), None, Some(floor)) if e.low <= floor => {
+                    let none = forecast::Rates { typical_kwh_day: 0.0, worst_kwh_day: 0.0, days: 0 };
+                    let f = forecast::forecast(e, &none, &settings);
+                    let in_hand = in_hand_kwh(&self.store.meter_vouchers()?, &entries);
+                    step(&prev, &input(Some(e), Some(&f), in_hand))
+                }
+                (Some(_), None, None) => {
+                    missing = missing.or_else(|| Some(NO_FORECAST_TEXT.to_string()));
+                    (prev.clone(), None)
+                }
+                // Nothing to go on: the stage is held as it is.
+                _ => (prev.clone(), None),
             };
-            (Some(e), Some(f), in_hand_kwh(&self.store.meter_vouchers()?, &entries))
-        } else {
-            (None, None, 0.0)
+            match (event, missing) {
+                (None, Some(text)) => match notice(&next, &text, now_ms, summary_at) {
+                    Some((next, ev)) => (next, Some(ev)),
+                    None => (next, None),
+                },
+                (event, _) => (next, event),
+            }
         };
-        let prev = self.store.meter_alert_state()?;
-        let (next, event) = step(
-            &prev,
-            &AlertInput {
-                estimate: estimate.as_ref(),
-                forecast: forecast.as_ref(),
-                settings: &settings,
-                latest_entry: entries.iter().map(|e| e.id).max(),
-                in_hand_kwh: in_hand,
-                now_ms,
-                summary_at,
-            },
-        );
         if next != prev {
             self.store.put_meter_alert_state(&next)?;
         }
@@ -601,13 +656,131 @@ mod tests {
         store.put_meter_alert_state(&held).unwrap();
         let v = svc.view(now()).unwrap();
         assert!(v.estimate.is_some() && v.forecast.is_none());
-        assert!(svc.alert_tick(now(), summary_at()).unwrap().is_none());
+        // No floor set: a daily notice that it can't forecast, and only the
+        // day it was sent is saved.
+        let ev = svc.alert_tick(now(), summary_at()).unwrap().expect("a notice");
+        assert_eq!(ev.kind, crate::event::EventKind::MeterReminder);
+        assert_eq!(ev.data["text"], crate::meter::alerts::NO_FORECAST_TEXT);
+        let day = NaiveDate::from_ymd_opt(2026, 1, 10);
+        assert_eq!(store.meter_alert_state().unwrap(), AlertState { last_sent_day: day, ..held.clone() });
+        assert!(svc.alert_tick(now() + 60_000, summary_at()).unwrap().is_none());
+        // Before the summary time nothing changes.
+        store.put_meter_alert_state(&held).unwrap();
+        assert!(svc.alert_tick(now(), NaiveTime::from_hms_opt(18, 0, 0).unwrap()).unwrap().is_none());
         assert_eq!(store.meter_alert_state().unwrap(), held);
 
         // Turned off: the state resets and is saved.
         store.put_meter_settings(&MeterSettings { enabled: false, ..Default::default() }).unwrap();
         assert!(svc.alert_tick(now(), summary_at()).unwrap().is_none());
         assert_eq!(store.meter_alert_state().unwrap(), AlertState::default());
+    }
+
+    #[test]
+    fn below_a_set_floor_without_forecast_is_sent() {
+        let (_d, store, svc) = tmp();
+        // No samples: an estimate of 170 kWh, but no rates to forecast from.
+        let id = store.add_meter_entry(&reading(at(5, 30), 170.0), "admin", 0).unwrap();
+        store.put_meter_settings(&MeterSettings { floor_kwh: Some(100.0), ..Default::default() }).unwrap();
+        // Above the floor: nothing, and the state is left alone.
+        assert!(svc.alert_tick(now(), summary_at()).unwrap().is_none());
+        assert_eq!(store.meter_alert_state().unwrap(), AlertState::default());
+        // Below it: sent at once, even before the summary time.
+        store.put_meter_settings(&MeterSettings { floor_kwh: Some(200.0), ..Default::default() }).unwrap();
+        let early = NaiveTime::from_hms_opt(18, 0, 0).unwrap();
+        let ev = svc.alert_tick(now(), early).unwrap().expect("below the floor");
+        assert_eq!(ev.kind, crate::event::EventKind::MeterBelowFloor);
+        assert_eq!(ev.data["text"], "Prepaid meter below the 200 kWh floor: about 170 kWh left. Top up now.");
+        let s = store.meter_alert_state().unwrap();
+        assert_eq!((s.stage, s.sent, s.armed_entry), (Stage::BelowFloor, Stage::BelowFloor, Some(id)));
+        assert!(svc.alert_tick(now() + 60_000, early).unwrap().is_none());
+    }
+
+    #[test]
+    fn no_recent_reading_sends_a_daily_notice() {
+        let (_d, store, svc) = tmp();
+        // No entries: nothing to say.
+        assert!(svc.alert_tick(now(), summary_at()).unwrap().is_none());
+        // Only a top-up without a balance: no reading yet.
+        let mut t = reading(at(5, 0), 0.0);
+        t.kind = EntryKind::Topup;
+        t.balance_kwh = None;
+        t.loaded_kwh = Some(50.0);
+        store.add_meter_entry(&t, "admin", 0).unwrap();
+        let ev = svc.alert_tick(now(), summary_at()).unwrap().expect("a notice");
+        assert_eq!(ev.kind, crate::event::EventKind::MeterReminder);
+        assert_eq!(ev.data["text"], crate::meter::alerts::no_reading_text(None));
+        assert!(svc.alert_tick(now() + 60_000, summary_at()).unwrap().is_none());
+    }
+
+    #[test]
+    fn an_anchor_out_of_reach_sends_a_notice_and_keeps_the_stage() {
+        let (_d, store, svc) = tmp();
+        let old = now() - 130 * 86_400_000;
+        store.add_meter_entry(&reading(old / 1000, 170.0), "admin", 0).unwrap();
+        let held = AlertState {
+            stage: Stage::Reminding,
+            sent: Stage::Reminding,
+            last_sent_day: NaiveDate::from_ymd_opt(2026, 1, 9),
+            armed_entry: Some(1),
+        };
+        store.put_meter_alert_state(&held).unwrap();
+        assert_eq!(svc.view(now()).unwrap().estimate, None);
+        assert_eq!(svc.view(now()).unwrap().last_anchor_ms, Some(old));
+        // Before the summary time: nothing, nothing saved.
+        assert!(svc.alert_tick(now(), NaiveTime::from_hms_opt(18, 0, 0).unwrap()).unwrap().is_none());
+        assert_eq!(store.meter_alert_state().unwrap(), held);
+        let ev = svc.alert_tick(now(), summary_at()).unwrap().expect("a notice");
+        assert_eq!(ev.kind, crate::event::EventKind::MeterReminder);
+        assert_eq!(
+            ev.data["text"],
+            "No meter reading for 130 days — log one so Shedwatch can keep warning you before the floor."
+        );
+        // R11: the stage and what was sent are kept; only the day is saved.
+        let day = NaiveDate::from_ymd_opt(2026, 1, 10);
+        assert_eq!(store.meter_alert_state().unwrap(), AlertState { last_sent_day: day, ..held.clone() });
+        assert!(svc.alert_tick(now() + 60_000, summary_at()).unwrap().is_none());
+        // Turned off: no notice.
+        store.put_meter_settings(&MeterSettings { enabled: false, ..Default::default() }).unwrap();
+        store.put_meter_alert_state(&held).unwrap();
+        assert!(svc.alert_tick(now(), summary_at()).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_stale_anchor_within_reach_also_sends_the_notice() {
+        let (_d, store, svc) = tmp();
+        let old = now() - 40 * 86_400_000;
+        store.add_meter_entry(&reading(old / 1000, 170.0), "admin", 0).unwrap();
+        store.put_meter_settings(&MeterSettings { floor_kwh: Some(100.0), ..Default::default() }).unwrap();
+        let v = svc.view(now()).unwrap();
+        assert!(v.estimate.is_some());
+        assert_eq!(v.last_anchor_ms, Some(old));
+        let ev = svc.alert_tick(now(), summary_at()).unwrap().expect("a notice");
+        assert_eq!(ev.data["text"], crate::meter::alerts::no_reading_text(Some(40)));
+        // A fresh reading: no notice.
+        let (_d, store, svc) = tmp();
+        store.add_meter_entry(&reading(at(5, 30), 170.0), "admin", 0).unwrap();
+        store.put_meter_settings(&MeterSettings { floor_kwh: Some(100.0), ..Default::default() }).unwrap();
+        assert!(svc.alert_tick(now(), summary_at()).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_poisoned_cache_does_not_silence_the_meter() {
+        let (_d, store, svc) = tmp();
+        fill(&store);
+        store.add_meter_entry(&reading(at(5, 30), 170.0), "admin", 0).unwrap();
+        std::thread::scope(|s| {
+            let r = s
+                .spawn(|| {
+                    let _a = svc.cache.lock().unwrap();
+                    let _b = svc.factor_cache.lock().unwrap();
+                    panic!("poison the caches");
+                })
+                .join();
+            assert!(r.is_err());
+        });
+        assert!(svc.cache.is_poisoned() && svc.factor_cache.is_poisoned());
+        assert!(svc.view(now()).unwrap().estimate.is_some());
+        svc.alert_tick(now(), summary_at()).unwrap();
     }
 
     fn cached(svc: &MeterService) -> (i64, u64, Option<f64>) {

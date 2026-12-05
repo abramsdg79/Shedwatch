@@ -13,7 +13,8 @@ use crate::reports::local_midnights;
 pub struct Profile {
     /// Mean import (W) per local clock hour.
     pub typical_w: [f64; 24],
-    /// Worst-case import (W): worst daily load kWh × 1000 / 24.
+    /// Worst-case import (W): worst daily load kWh × 1000 / 24. A gap fill
+    /// uses the typical rate instead in any hour where that is higher.
     pub worst_w: f64,
 }
 
@@ -92,18 +93,22 @@ fn midnight(day: NaiveDate) -> i64 {
 
 /// A gap over `[from, to)` whose whole time is filled from the profile:
 /// the typical rate of each local clock hour (partial hours pro-rated), and
-/// the worst-case rate throughout.
+/// the worst-case rate, or the typical one where that is higher (import can
+/// bunch up at night above the worst day's load spread flat), so the worst
+/// case is never below the typical fill.
 fn filled(from: i64, to: i64, p: &Profile) -> Gap {
-    let mut kwh = 0.0;
+    let (mut kwh, mut worst) = (0.0, 0.0);
     let mut t = from;
     while t < to {
         let l = local(t);
         let next = (t - (l.minute() * 60 + l.second()) as i64 + 3600).min(to);
-        kwh += p.typical_w[l.hour() as usize] * (next - t) as f64 / 3_600_000.0;
+        let typical_w = p.typical_w[l.hour() as usize];
+        let kwh_per_w = (next - t) as f64 / 3_600_000.0;
+        kwh += typical_w * kwh_per_w;
+        worst += p.worst_w.max(typical_w) * kwh_per_w;
         t = next;
     }
-    let hours = (to - from).max(0) as f64 / 3600.0;
-    Gap { from_s: from, to_s: to, filled_kwh: kwh, worst_kwh: p.worst_w * hours / 1000.0 }
+    Gap { from_s: from, to_s: to, filled_kwh: kwh, worst_kwh: worst }
 }
 
 /// Grid import in `(from_s, to_s]` from the inverter's daily import counter.
@@ -341,6 +346,25 @@ mod tests {
         assert!((u.gaps[0].worst_kwh - 3.6).abs() < EPS, "{:?}", u.gaps);
         assert!((u.kwh - 3.9).abs() < EPS, "{}", u.kwh);
         assert!((u.widen_kwh - 0.2).abs() < EPS, "{}", u.widen_kwh);
+    }
+
+    #[test]
+    fn worst_fill_is_never_below_typical() {
+        // Typical import at night (3000 W at 22:00 and 23:00) above the
+        // worst daily load spread flat (1000 W): the worst case must not be
+        // lower than the typical fill, so the low side never rises above mid.
+        let mut p = flat(0.0, 1000.0);
+        p.typical_w[22] = 3000.0;
+        p.typical_w[23] = 3000.0;
+        let v = points(&[(at(16, 22, 0, 0), 9.0), (at(17, 6, 0, 0), 1.5)]);
+        let u = used_between(&v, at(16, 22, 0, 0), at(17, 6, 0, 0), &p);
+        let g = &u.gaps[0];
+        assert!((g.filled_kwh - 6.0).abs() < EPS && (g.worst_kwh - 6.0).abs() < EPS, "{g:?}");
+        assert!(u.widen_kwh >= 0.0, "{u:?}");
+        // A mixed hour: the worst rate where it is higher, typical where that is.
+        p.typical_w[21] = 500.0;
+        let g = filled(at(16, 21, 0, 0), at(16, 23, 0, 0), &p);
+        assert!((g.filled_kwh - 3.5).abs() < EPS && (g.worst_kwh - 4.0).abs() < EPS, "{g:?}");
     }
 
     #[test]
