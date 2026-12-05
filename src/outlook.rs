@@ -321,6 +321,7 @@ mod tests {
             pv_hourly: vec![None; 24],
             full_hourly: vec![false; 24],
             load_hourly: vec![None; 24],
+            import_hourly: vec![None; 24],
             ..Default::default()
         }
     }

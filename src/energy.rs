@@ -89,6 +89,8 @@ pub struct Day {
     pub load_hourly: Vec<Option<f64>>,
     /// Mean solar (W) per hour slot, same rule as `load_hourly`.
     pub pv_hourly: Vec<Option<f64>>,
+    /// Mean grid import (W, exports count as zero) per hour slot, same rule as `load_hourly`.
+    pub import_hourly: Vec<Option<f64>>,
     /// Per hour slot: any sample had the battery full (SoC >= FULL_SOC).
     pub full_hourly: Vec<bool>,
     /// Solar per string, integrated from the samples.
@@ -165,8 +167,8 @@ pub fn analyse(samples: &[Sample], edges: &[i64], system: &SystemConfig) -> Anal
     let mut days: Vec<Day> = (0..n_days)
         .map(|i| Day { start: edges[i], end: edges[i + 1], ..Default::default() })
         .collect();
-    // Per hour: (load sum, solar sum, sample count, battery full).
-    let mut hourly = vec![[(0.0f64, 0.0f64, 0u32, false); 24]; n_days];
+    // Per hour: (load sum, solar sum, sample count, battery full, grid import sum).
+    let mut hourly = vec![[(0.0f64, 0.0f64, 0u32, false, 0.0f64); 24]; n_days];
     // Index range of each day's samples.
     let mut ranges = vec![(0usize, 0usize); n_days];
     let day_of = |ts: i64| -> Option<usize> {
@@ -227,6 +229,7 @@ pub fn analyse(samples: &[Sample], edges: &[i64], system: &SystemConfig) -> Anal
             c.1 += pv.max(0.0);
             c.2 += 1;
             c.3 |= s.soc >= FULL_SOC;
+            c.4 += grid.max(0.0);
         }
 
         // Counters: rises since the previous sample; a drop is the daily reset.
@@ -305,11 +308,12 @@ pub fn analyse(samples: &[Sample], edges: &[i64], system: &SystemConfig) -> Anal
     end_run(&mut run);
 
     for ((d, hs), t) in days.iter_mut().zip(&hourly).zip(throttled) {
-        let mean = |pick: fn(&(f64, f64, u32, bool)) -> f64| -> Vec<Option<f64>> {
+        let mean = |pick: fn(&(f64, f64, u32, bool, f64)) -> f64| -> Vec<Option<f64>> {
             hs.iter().map(|c| (c.2 >= HOUR_MIN_SAMPLES).then(|| pick(c) / f64::from(c.2))).collect()
         };
         d.load_hourly = mean(|c| c.0);
         d.pv_hourly = mean(|c| c.1);
+        d.import_hourly = mean(|c| c.4);
         d.full_hourly = hs.iter().map(|c| c.3).collect();
         let slots = ((d.end - d.start) / SLOT_S).max(1) as f64;
         d.coverage = (d.coverage / slots).min(1.0);
@@ -524,6 +528,19 @@ mod tests {
         assert_eq!(d.pv_hourly[11], None);
         assert!(!d.full_hourly[9] && d.full_hourly[10]);
         assert_eq!((d.pv_hourly.len(), d.full_hourly.len()), (24, 24));
+    }
+
+    #[test]
+    fn import_hourly_means_positive_grid() {
+        let h = 3600;
+        let mut v: Vec<Sample> = (0..120).map(|k| s(2 * h + k * SLOT_S, 0.0, 500.0, 1000.0, 0.0, 80)).collect();
+        v.extend((0..120).map(|k| s(3 * h + k * SLOT_S, 0.0, 500.0, -500.0, 0.0, 80)));
+        v.extend((0..48).map(|k| s(5 * h + k * SLOT_S, 0.0, 500.0, 1000.0, 0.0, 80)));
+        let d = &analyse(&v, &[0, DAY], &sys()).days[0];
+        assert_eq!(d.import_hourly.len(), 24);
+        assert_eq!(d.import_hourly[2], Some(1000.0));
+        assert_eq!(d.import_hourly[3], Some(0.0));
+        assert_eq!(d.import_hourly[5], None);
     }
 
     #[test]

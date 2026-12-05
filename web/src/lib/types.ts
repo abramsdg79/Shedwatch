@@ -131,6 +131,8 @@ export interface EnergyDay {
   outage_soc_drop: number
   /** mean home load (W) per hour of the day, null where there is too little data */
   load_hourly: (number | null)[]
+  /** mean grid import (W, exports count as zero) per hour of the day, null where there is too little data */
+  import_hourly: (number | null)[]
   /** solar per string, integrated from the samples (kWh) */
   pv1_kwh: number
   pv2_kwh: number
