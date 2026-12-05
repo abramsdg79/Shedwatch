@@ -24,7 +24,7 @@ use serde_json::json;
 use crate::auth::Role;
 use crate::clock::now_ms;
 use crate::meter::photos::{self, PhotoRefused};
-use crate::meter::{EntryKind, Label, MeterSettings, NewEntry, NewVoucher};
+use crate::meter::{Entry, EntryKind, Label, MeterSettings, NewEntry, NewVoucher, Voucher};
 use crate::store::Store;
 use crate::web::{AppState, api_error, guard_content, guard_write, internal, parse_body, require_admin, session_role};
 use crate::web_devices::{db, json_body, read_body};
@@ -239,15 +239,61 @@ pub(crate) async fn entry_add(State(s): State<AppState>, req: Request) -> Reply 
         .await??;
         return Ok(Json(json!({ "check": check })).into_response());
     }
-    let id = db(&s, move |st| {
+    let added = db(&s, move |st| {
+        // checked first: a repeat of a top-up would otherwise fail as its voucher is loaded
+        if let Some(d) = st.meter_entries()?.into_iter().find(|x| same_entry(x, &e)) {
+            return Ok(Ok(Added::Repeat(d.id)));
+        }
         Ok(match check_refs(st, &dir, &e, None)? {
-            Ok(()) => Ok(st.add_meter_entry(&e, role, now)?),
+            Ok(()) => Ok(Added::New(st.add_meter_entry(&e, role, now)?)),
             Err(r) => Err(r),
         })
     })
     .await??;
-    tracing::info!(entry = id, role, "meter entry added");
-    Ok(created(json!({ "id": id })))
+    Ok(added.reply("entry", role))
+}
+
+/// What an add did: stored a new row, or found the same one already stored.
+enum Added {
+    New(i64),
+    Repeat(i64),
+}
+
+impl Added {
+    /// A new row is 201 with its id; a repeat (a save sent again after the network held it up)
+    /// is 200 with the stored row's id and `"duplicate": true`.
+    fn reply(self, what: &'static str, role: &str) -> Response {
+        match self {
+            Added::New(id) => {
+                tracing::info!(id, role, "meter {what} added");
+                created(json!({ "id": id }))
+            }
+            Added::Repeat(id) => {
+                tracing::info!(id, role, "meter {what} sent again: kept the stored one");
+                Json(json!({ "id": id, "duplicate": true })).into_response()
+            }
+        }
+    }
+}
+
+/// The same entry: kind, time and every number match (note and photo may differ).
+fn same_entry(x: &Entry, e: &NewEntry) -> bool {
+    x.kind == e.kind
+        && x.ts_ms == e.ts_ms
+        && x.balance_kwh == e.balance_kwh
+        && x.loaded_kwh == e.loaded_kwh
+        && x.amount_rand == e.amount_rand
+        && x.voucher_id == e.voucher_id
+}
+
+/// The same voucher: purchase time, amounts, kWh and token match.
+fn same_voucher(x: &Voucher, v: &NewVoucher) -> bool {
+    x.purchased_ms == v.purchased_ms
+        && x.amount_rand == v.amount_rand
+        && x.kwh == v.kwh
+        && x.service_rand == v.service_rand
+        && x.other_rand == v.other_rand
+        && x.token == v.token
 }
 
 /// A photo it no longer refers to is removed unless another row does.
@@ -307,15 +353,17 @@ pub(crate) async fn voucher_add(State(s): State<AppState>, req: Request) -> Repl
     let mut v: NewVoucher = parse_body(&read_body(req, TOO_LARGE).await?)?;
     check_voucher(&mut v, now_ms())?;
     let dir = s.meter_photos.clone();
-    let id = db(&s, move |st| {
+    let added = db(&s, move |st| {
+        if let Some(d) = st.meter_vouchers()?.into_iter().find(|x| same_voucher(x, &v)) {
+            return Ok(Ok(Added::Repeat(d.id)));
+        }
         Ok(match check_photo(&dir, v.photo.as_deref())? {
-            Ok(()) => Ok(st.add_meter_voucher(&v, role, now_ms())?),
+            Ok(()) => Ok(Added::New(st.add_meter_voucher(&v, role, now_ms())?)),
             Err(r) => Err(r),
         })
     })
     .await??;
-    tracing::info!(voucher = id, role, "meter voucher added");
-    Ok(created(json!({ "id": id })))
+    Ok(added.reply("voucher", role))
 }
 
 /// A photo it no longer refers to is removed unless another row does.

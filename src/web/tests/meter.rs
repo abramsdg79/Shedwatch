@@ -275,14 +275,15 @@ async fn delete_entry_removes_photo() {
     let dir = f.state.meter_photos.clone();
     let shared = upload(&f, Some(&admin), JPEG).await;
     let own = upload(&f, Some(&admin), JPEG).await;
-    let add = |photo: &str| {
-        let mut b = reading(50.0);
+    // different balances: identical entries are stored once
+    let add = |photo: &str, balance: f64| {
+        let mut b = reading(balance);
         b["photo"] = json!(photo);
         b
     };
-    let a = id_of(&send(&f.app, "POST", "/api/meter/entries", Some(add(&shared)), Some(&admin), true).await);
-    let b = id_of(&send(&f.app, "POST", "/api/meter/entries", Some(add(&shared)), Some(&admin), true).await);
-    let c = id_of(&send(&f.app, "POST", "/api/meter/entries", Some(add(&own)), Some(&admin), true).await);
+    let a = id_of(&send(&f.app, "POST", "/api/meter/entries", Some(add(&shared, 50.0)), Some(&admin), true).await);
+    let b = id_of(&send(&f.app, "POST", "/api/meter/entries", Some(add(&shared, 51.0)), Some(&admin), true).await);
+    let c = id_of(&send(&f.app, "POST", "/api/meter/entries", Some(add(&own, 52.0)), Some(&admin), true).await);
     for (id, gone) in [(c, Some(&own)), (a, None), (b, Some(&shared))] {
         let r = send(&f.app, "DELETE", &format!("/api/meter/entries/{id}"), None, Some(&admin), true).await;
         assert_eq!(r.status, StatusCode::OK, "{}", r.body);
@@ -468,4 +469,45 @@ async fn too_many_unattached_photos_is_429() {
     upload(&f, Some(&user), JPEG).await;
     assert!(!path.exists());
     assert!(f.state.meter_photos.join(&names[0]).exists());
+}
+
+/// A save the network held up and the user sent again arrives twice: the copy is not stored.
+#[tokio::test]
+async fn a_repeated_entry_is_stored_once() {
+    let f = fx();
+    let (admin, _) = locked(&f).await;
+    let e = json!({"ts_ms": now_ms() - 60_000, "kind": "reading", "balance_kwh": 79.04});
+    let id = id_of(&send(&f.app, "POST", "/api/meter/entries", Some(e.clone()), Some(&admin), true).await);
+    let r = send(&f.app, "POST", "/api/meter/entries", Some(e.clone()), Some(&admin), true).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let body: Value = serde_json::from_str(&r.body).unwrap();
+    assert_eq!((body["id"].as_i64(), body["duplicate"].as_bool()), (Some(id), Some(true)));
+    assert_eq!(view(&f, Some(&admin)).await["entries"].as_array().unwrap().len(), 1);
+    // another number at the same time is a new entry
+    let mut other = e.clone();
+    other["balance_kwh"] = json!(79.05);
+    assert_ne!(id_of(&send(&f.app, "POST", "/api/meter/entries", Some(other), Some(&admin), true).await), id);
+    // a repeated top-up of a loaded voucher returns the first, not a conflict
+    let v = id_of(&send(&f.app, "POST", "/api/meter/vouchers", Some(voucher(None)), Some(&admin), true).await);
+    let t = topup(40.0, Some(v));
+    let first = id_of(&send(&f.app, "POST", "/api/meter/entries", Some(t.clone()), Some(&admin), true).await);
+    let r = send(&f.app, "POST", "/api/meter/entries", Some(t), Some(&admin), true).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(serde_json::from_str::<Value>(&r.body).unwrap()["id"].as_i64(), Some(first));
+}
+
+#[tokio::test]
+async fn a_repeated_voucher_is_stored_once() {
+    let f = fx();
+    let (admin, _) = locked(&f).await;
+    let v = voucher(Some(TOKEN));
+    let id = id_of(&send(&f.app, "POST", "/api/meter/vouchers", Some(v.clone()), Some(&admin), true).await);
+    let r = send(&f.app, "POST", "/api/meter/vouchers", Some(v.clone()), Some(&admin), true).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let body: Value = serde_json::from_str(&r.body).unwrap();
+    assert_eq!((body["id"].as_i64(), body["duplicate"].as_bool()), (Some(id), Some(true)));
+    assert_eq!(view(&f, Some(&admin)).await["vouchers"].as_array().unwrap().len(), 1);
+    let mut other = v.clone();
+    other["amount_rand"] = json!(101.0);
+    assert_ne!(id_of(&send(&f.app, "POST", "/api/meter/vouchers", Some(other), Some(&admin), true).await), id);
 }
