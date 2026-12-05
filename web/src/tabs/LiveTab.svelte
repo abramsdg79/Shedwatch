@@ -1,6 +1,7 @@
 <script lang="ts">
   import { untrack } from 'svelte'
   import EventLog from '../components/EventLog.svelte'
+  import MeterTile from '../components/MeterTile.svelte'
   import PowerFlow from '../components/PowerFlow.svelte'
   import RuntimeCard from '../components/RuntimeCard.svelte'
   import Timeline from '../components/Timeline.svelte'
@@ -100,6 +101,7 @@
   <PowerFlow {reading} {stale} forecast={shownForecast} />
   <div class="side">
     <TodayTiles {reading} {now} />
+    <MeterTile />
     <div class="runtime" class:first={outage}>
       <RuntimeCard {reading} {now} {downSince} />
     </div>

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { daysText, factorNotice, fitWithin, maskedOrFull, numberField, timeAfterPhoto, photoTime, saveWarning, serviceText, tariffText, tileTone } from './meter'
+import { daysText, factorNotice, fitWithin, maskedOrFull, numberField, timeAfterPhoto, photoTime, saveWarning, serviceText, tariffText, tileTone, validMeterSettings, defaultFloor } from './meter'
 import type { MeterCheck, MeterForecast, MeterStage, MeterVoucherView, MeterView, VoucherCheck } from './types'
 
 const NOW = new Date(2026, 11, 5, 18, 0).getTime()
@@ -189,4 +189,42 @@ describe('timeAfterPhoto', () => {
   it('keeps now on a fresh form and flags it', () => {
     expect(timeAfterPhoto(NOW - 60_000, false, false, check)).toEqual({ tsMs: NOW, source: 'check' })
   })
+})
+
+describe('validMeterSettings', () => {
+  const ok = { enabled: true, floor: '' as number | string | null, warn_days: 7, remind_days: 3 }
+  it('turns an empty floor into null', () => {
+    expect(validMeterSettings(ok)).toEqual({ ok: true, settings: { enabled: true, floor_kwh: null, warn_days: 7, remind_days: 3 } })
+    expect(validMeterSettings({ ...ok, floor: null })).toMatchObject({ ok: true, settings: { floor_kwh: null } })
+  })
+  it('keeps a floor from 0 to 2000', () => {
+    expect(validMeterSettings({ ...ok, floor: 25 })).toMatchObject({ ok: true, settings: { floor_kwh: 25 } })
+    expect(validMeterSettings({ ...ok, floor: 0 })).toMatchObject({ ok: true, settings: { floor_kwh: 0 } })
+    expect(validMeterSettings({ ...ok, floor: 2000 })).toMatchObject({ ok: true })
+    expect(validMeterSettings({ ...ok, floor: 2001 })).toEqual({ ok: false, error: 'Floor must be from 0 to 2000 kWh' })
+    expect(validMeterSettings({ ...ok, floor: -1 })).toMatchObject({ ok: false })
+  })
+  it('wants the reminder before the warning', () => {
+    const msg = 'Reminder days must be fewer than warning days'
+    expect(validMeterSettings({ ...ok, remind_days: 8 })).toEqual({ ok: false, error: msg })
+    expect(validMeterSettings({ ...ok, remind_days: 7 })).toEqual({ ok: false, error: msg })
+  })
+  it('wants days above 0 and warning days at most 30', () => {
+    expect(validMeterSettings({ ...ok, remind_days: 0 })).toMatchObject({ ok: false })
+    expect(validMeterSettings({ ...ok, warn_days: 31 })).toEqual({ ok: false, error: 'Warning days must be more than 0 and at most 30' })
+    expect(validMeterSettings({ ...ok, warn_days: 30 })).toMatchObject({ ok: true })
+    expect(validMeterSettings({ ...ok, warn_days: Number.NaN })).toMatchObject({ ok: false })
+  })
+})
+
+describe('defaultFloor', () => {
+  const v = (forecast: unknown, rates: unknown) => ({ forecast, rates }) as unknown as MeterView
+  it('prefers the forecast floor when it is the default', () => {
+    expect(defaultFloor(v({ floor_default: true, floor_kwh: 15 }, { worst_kwh_day: 9 }))).toBe(15)
+  })
+  it('falls back to 3 days of the worst use, rounded up to 5', () => {
+    expect(defaultFloor(v({ floor_default: false, floor_kwh: 40 }, { worst_kwh_day: 4.1 }))).toBe(15)
+    expect(defaultFloor(v(null, { worst_kwh_day: 5 }))).toBe(15)
+  })
+  it('is null with nothing to go on', () => expect(defaultFloor(v(null, null))).toBeNull())
 })

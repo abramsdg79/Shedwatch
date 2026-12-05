@@ -1,4 +1,4 @@
-import type { MeterCheck, MeterFactor, MeterForecast, MeterVoucherView, MeterView } from './types'
+import type { MeterCheck, MeterFactor, MeterForecast, MeterSettings, MeterVoucherView, MeterView } from './types'
 
 /** A photo's EXIF time older than this is not trusted (days). */
 export const EXIF_MAX_AGE_DAYS = 7
@@ -122,4 +122,28 @@ export function timeAfterPhoto(
 ): { tsMs: number; source: 'photo' | 'check' } {
   if (photo.source === 'photo') return photo
   return { tsMs: userSet || editing ? currentMs : photo.tsMs, source: 'check' }
+}
+
+/** The settings form checked as the server checks it (0 < remind < warn <= 30, floor empty or 0..=2000).
+ *  An empty floor means the default and is sent as null. */
+export function validMeterSettings(f: {
+  enabled: boolean
+  floor: number | string | null | undefined
+  warn_days: number
+  remind_days: number
+}): { ok: true; settings: MeterSettings } | { ok: false; error: string } {
+  const floor = numberField(f.floor)
+  if (floor === undefined || (floor !== null && floor > 2000)) return { ok: false, error: 'Floor must be from 0 to 2000 kWh' }
+  if (!(f.warn_days > 0 && f.warn_days <= 30)) return { ok: false, error: 'Warning days must be more than 0 and at most 30' }
+  if (!(f.remind_days > 0)) return { ok: false, error: 'Reminder days must be more than 0' }
+  if (!(f.remind_days < f.warn_days)) return { ok: false, error: 'Reminder days must be fewer than warning days' }
+  return { ok: true, settings: { enabled: f.enabled, floor_kwh: floor, warn_days: f.warn_days, remind_days: f.remind_days } }
+}
+
+/** The floor used when none is set: the forecast's own if it is the default, else the server's rule
+ *  (3 days of the worst use, rounded up to 5 kWh); null without a forecast or rates. */
+export function defaultFloor(view: MeterView): number | null {
+  if (view.forecast?.floor_default) return view.forecast.floor_kwh
+  if (!view.rates) return null
+  return Math.ceil((3 * view.rates.worst_kwh_day) / 5) * 5
 }
