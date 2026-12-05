@@ -123,7 +123,7 @@ async fn preview_does_not_store() {
     assert!(v.as_object().unwrap().contains_key("check"), "{v}");
     assert_eq!(view(&f, Some(&admin)).await["entries"], json!([]));
     // A preview is validated as a save is.
-    let r = send(&f.app, "POST", "/api/meter/entries", Some(json!({"ts_ms": 0, "kind": "reading", "preview": true})), Some(&admin), true).await;
+    let r = send(&f.app, "POST", "/api/meter/entries", Some(json!({"ts_ms": now_ms() - 60_000, "kind": "reading", "preview": true})), Some(&admin), true).await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
 }
 
@@ -135,27 +135,46 @@ async fn rejects_bad_entries() {
     id_of(&send(&f.app, "POST", "/api/meter/entries", Some(topup(40.0, Some(loaded))), Some(&admin), true).await);
     let missing_photo = format!("{}.jpg", "ab".repeat(16));
     let mut cases = vec![
-        json!({"ts_ms": 0, "kind": "reading"}),
-        json!({"ts_ms": 0, "kind": "topup"}),
-        json!({"ts_ms": 0, "kind": "reading", "balance_kwh": -1.0}),
-        json!({"ts_ms": 0, "kind": "topup", "loaded_kwh": -5.0}),
-        json!({"ts_ms": 0, "kind": "topup", "loaded_kwh": 5.0, "balance_kwh": -1.0}),
+        json!({"ts_ms": now_ms() - 60_000, "kind": "reading"}),
+        json!({"ts_ms": now_ms() - 60_000, "kind": "topup"}),
+        json!({"ts_ms": now_ms() - 60_000, "kind": "reading", "balance_kwh": -1.0}),
+        json!({"ts_ms": now_ms() - 60_000, "kind": "topup", "loaded_kwh": -5.0}),
+        json!({"ts_ms": now_ms() - 60_000, "kind": "topup", "loaded_kwh": 5.0, "balance_kwh": -1.0}),
         json!({"ts_ms": now_ms() + 11 * 60_000, "kind": "reading", "balance_kwh": 1.0}),
-        json!({"ts_ms": 0, "kind": "reading", "balance_kwh": 1.0, "photo": "../t.db"}),
-        json!({"ts_ms": 0, "kind": "reading", "balance_kwh": 1.0, "photo": missing_photo}),
-        json!({"ts_ms": 0, "kind": "topup", "loaded_kwh": 5.0, "voucher_id": 999}),
-        json!({"ts_ms": 0, "kind": "topup", "loaded_kwh": 5.0, "voucher_id": loaded}),
+        json!({"ts_ms": now_ms() - 60_000, "kind": "reading", "balance_kwh": 1.0, "photo": "../t.db"}),
+        json!({"ts_ms": now_ms() - 60_000, "kind": "reading", "balance_kwh": 1.0, "photo": missing_photo}),
+        json!({"ts_ms": now_ms() - 60_000, "kind": "topup", "loaded_kwh": 5.0, "voucher_id": 999}),
+        json!({"ts_ms": now_ms() - 60_000, "kind": "topup", "loaded_kwh": 5.0, "voucher_id": loaded}),
         // A reading never loads a voucher.
-        json!({"ts_ms": 0, "kind": "reading", "balance_kwh": 1.0, "voucher_id": loaded}),
+        json!({"ts_ms": now_ms() - 60_000, "kind": "reading", "balance_kwh": 1.0, "voucher_id": loaded}),
     ];
-    cases.push(json!({"ts_ms": 0, "kind": "nope", "balance_kwh": 1.0}));
+    cases.push(json!({"ts_ms": now_ms() - 60_000, "kind": "nope", "balance_kwh": 1.0}));
+    // More than a year ago; a note over 500 characters.
+    cases.push(json!({"ts_ms": now_ms() - 366 * 86_400_000, "kind": "reading", "balance_kwh": 1.0}));
+    cases.push(json!({"ts_ms": now_ms() - 60_000, "kind": "reading", "balance_kwh": 1.0, "note": "é".repeat(501)}));
+    // The same refusals apply to a preview and to an edit.
+    let first = view(&f, Some(&admin)).await["entries"][0]["id"].as_i64().unwrap();
+    for c in cases.clone() {
+        let mut p = c.clone();
+        p["preview"] = json!(true);
+        let r = send(&f.app, "POST", "/api/meter/entries", Some(p), Some(&admin), true).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "preview {c}: {}", r.body);
+        if c["kind"] == "topup" && c["voucher_id"] == json!(loaded) {
+            continue; // The entry being edited may keep its own voucher.
+        }
+        let r = send(&f.app, "PUT", &format!("/api/meter/entries/{first}"), Some(c.clone()), Some(&admin), true).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "edit {c}: {}", r.body);
+    }
     for c in cases {
         let r = send(&f.app, "POST", "/api/meter/entries", Some(c.clone()), Some(&admin), true).await;
         assert_eq!(r.status, StatusCode::BAD_REQUEST, "{c}: {}", r.body);
         assert!(!error_of(&r).is_empty(), "{c}");
     }
     assert_eq!(view(&f, Some(&admin)).await["entries"].as_array().unwrap().len(), 1);
-    // Within 10 minutes ahead is fine (a clock slightly fast).
+    // Exactly 500 characters, a time just under a year ago and within 10
+    // minutes ahead (a clock slightly fast) are fine.
+    let ok = json!({"ts_ms": now_ms() - 364 * 86_400_000, "kind": "reading", "balance_kwh": 1.0, "note": "é".repeat(500)});
+    id_of(&send(&f.app, "POST", "/api/meter/entries", Some(ok), Some(&admin), true).await);
     let soon = json!({"ts_ms": now_ms() + 5 * 60_000, "kind": "reading", "balance_kwh": 1.0});
     id_of(&send(&f.app, "POST", "/api/meter/entries", Some(soon), Some(&admin), true).await);
 }
@@ -270,7 +289,21 @@ async fn voucher_token_checked_and_edited() {
         let r = send(&f.app, "POST", "/api/meter/vouchers", Some(voucher(Some(bad))), Some(&admin), true).await;
         assert_eq!(r.status, StatusCode::BAD_REQUEST, "{bad}: {}", r.body);
     }
+    let mut old = voucher(None);
+    old["purchased_ms"] = json!(now_ms() - 366 * 86_400_000);
+    let mut long_vendor = voucher(None);
+    long_vendor["vendor"] = json!("v".repeat(501));
+    let mut long_note = voucher(None);
+    long_note["note"] = json!("n".repeat(501));
+    for bad in [old, long_vendor, long_note] {
+        let r = send(&f.app, "POST", "/api/meter/vouchers", Some(bad.clone()), Some(&admin), true).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{bad}: {}", r.body);
+    }
     let v = id_of(&send(&f.app, "POST", "/api/meter/vouchers", Some(voucher(Some(TOKEN))), Some(&admin), true).await);
+    let mut long_vendor = voucher(None);
+    long_vendor["vendor"] = json!("v".repeat(501));
+    let r = send(&f.app, "PUT", &format!("/api/meter/vouchers/{v}"), Some(long_vendor), Some(&admin), true).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
     assert_eq!(view(&f, Some(&admin)).await["vouchers"][0]["token"], "00001111222233336789");
     let mut body = voucher(None);
     body["kwh"] = json!(41.5);
@@ -332,4 +365,47 @@ async fn settings_validation() {
     edge["floor_kwh"] = json!(2000.0);
     let r = send(&f.app, "PUT", "/api/meter/settings", Some(edge), Some(&admin), true).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+}
+
+#[tokio::test]
+async fn edit_replacing_a_photo_removes_the_old_one() {
+    let f = fx();
+    let (admin, _) = locked(&f).await;
+    let dir = f.state.meter_photos.clone();
+    let (a, b, c, shared) = (
+        upload(&f, Some(&admin), JPEG).await,
+        upload(&f, Some(&admin), JPEG).await,
+        upload(&f, Some(&admin), JPEG).await,
+        upload(&f, Some(&admin), JPEG).await,
+    );
+    let with = |mut body: Value, photo: &str| {
+        body["photo"] = json!(photo);
+        body
+    };
+    let e = id_of(&send(&f.app, "POST", "/api/meter/entries", Some(with(reading(50.0), &a)), Some(&admin), true).await);
+    let other = id_of(&send(&f.app, "POST", "/api/meter/entries", Some(with(reading(40.0), &shared)), Some(&admin), true).await);
+    // Same photo kept: nothing removed.
+    let r = send(&f.app, "PUT", &format!("/api/meter/entries/{e}"), Some(with(reading(51.0), &a)), Some(&admin), true).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert!(dir.join(&a).exists());
+    // Replaced: the old file goes.
+    let r = send(&f.app, "PUT", &format!("/api/meter/entries/{e}"), Some(with(reading(51.0), &shared)), Some(&admin), true).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert!(!dir.join(&a).exists());
+    // Still referenced by the other entry: kept.
+    let r = send(&f.app, "PUT", &format!("/api/meter/entries/{e}"), Some(reading(51.0)), Some(&admin), true).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert!(dir.join(&shared).exists());
+    let r = send(&f.app, "PUT", &format!("/api/meter/entries/{other}"), Some(reading(40.0)), Some(&admin), true).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert!(!dir.join(&shared).exists());
+    // A refused edit removes nothing.
+    let v = id_of(&send(&f.app, "POST", "/api/meter/vouchers", Some(with(voucher(None), &b)), Some(&admin), true).await);
+    let r = send(&f.app, "PUT", &format!("/api/meter/vouchers/{v}"), Some(with(voucher(Some("12")), &c)), Some(&admin), true).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    assert!(dir.join(&b).exists());
+    // Vouchers too.
+    let r = send(&f.app, "PUT", &format!("/api/meter/vouchers/{v}"), Some(with(voucher(None), &c)), Some(&admin), true).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert!(!dir.join(&b).exists() && dir.join(&c).exists());
 }

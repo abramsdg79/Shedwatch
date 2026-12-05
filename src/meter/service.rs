@@ -25,6 +25,10 @@ use crate::store::Store;
 const CACHE_MS: i64 = 3_600_000;
 /// Intervals ending within this long before now are kept in the view (ms).
 const KEEP_MS: i64 = 90 * 86_400_000;
+/// How far back the ledger, samples and series ever reach (ms). Entries older
+/// than this are left out of `core`, so an old anchor can never make it walk
+/// hours, samples or gap fills over years.
+const REACH_MS: i64 = 120 * 86_400_000;
 
 #[derive(Clone, Debug, Serialize)]
 pub struct EntryView {
@@ -198,7 +202,15 @@ impl MeterService {
     }
 
     /// The ledger, factor, rates, estimate and forecast for `entries` (sorted).
+    ///
+    /// Only entries from `REACH_MS` before now on are used: every look-back
+    /// (sample loading, ledger, gap fills, series) starts at an anchor within
+    /// reach, the oldest one that still matters. With no anchor within reach
+    /// there is no estimate (it would be stale anyway) rather than one built
+    /// over a span the samples no longer cover.
     fn core(&self, entries: &[Entry], settings: &MeterSettings, span: Span, now_ms: i64) -> anyhow::Result<Core> {
+        let reach: Vec<Entry> = entries.iter().filter(|e| e.ts_ms >= now_ms - REACH_MS).cloned().collect();
+        let entries = &reach[..];
         let days = self.days(now_ms)?;
         // The ledger and gap fills use unscaled rates; the factor ignores gap
         // intervals, so it does not depend on them.
@@ -446,6 +458,38 @@ mod tests {
         assert!(v.entries.is_empty() && v.intervals.is_empty() && v.series.is_empty());
         assert!(v.gaps.is_empty() && v.vouchers.is_empty());
         assert_eq!(v.in_hand_kwh, 0.0);
+    }
+
+    #[test]
+    fn an_ancient_anchor_is_out_of_reach() {
+        let (_d, store, svc) = tmp();
+        fill(&store);
+        store.add_meter_entry(&reading(0, 170.0), "admin", 0).unwrap();
+        store.add_meter_entry(&reading(3_600, 160.0), "admin", 0).unwrap();
+        let started = std::time::Instant::now();
+        let v = svc.view(now()).unwrap();
+        assert_eq!(svc.alert_tick(now(), NaiveTime::from_hms_opt(18, 0, 0).unwrap()).unwrap(), None);
+        assert!(started.elapsed() < std::time::Duration::from_secs(2), "{:?}", started.elapsed());
+        assert_eq!(v.estimate, None);
+        assert!(v.series.is_empty() && v.intervals.is_empty());
+        // Still listed.
+        assert_eq!(v.entries.len(), 2);
+    }
+
+    #[test]
+    fn the_oldest_anchor_within_reach_is_used() {
+        let (_d, store, svc) = tmp();
+        fill(&store);
+        store.add_meter_entry(&reading(0, 999.0), "admin", 0).unwrap();
+        store.add_meter_entry(&reading(at(5, 30), 170.0), "admin", 0).unwrap();
+        let started = std::time::Instant::now();
+        let v = svc.view(now()).unwrap();
+        assert!(started.elapsed() < std::time::Duration::from_secs(2), "{:?}", started.elapsed());
+        let e = v.estimate.expect("estimate");
+        assert!((e.mid - 160.0).abs() < 1e-3, "{e:?}");
+        assert!(v.series.iter().all(|p| p[0] >= (at(5, 30) * 1000) as f64), "{:?}", v.series.first());
+        // The ancient anchor is not checked against.
+        assert_eq!(v.entries[1].check, None);
     }
 
     #[test]

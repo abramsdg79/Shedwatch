@@ -30,6 +30,10 @@ use crate::web_devices::{db, json_body, read_body};
 
 /// How far ahead of the server's clock an entry's time may be (ms).
 const FUTURE_MS: i64 = 10 * 60_000;
+/// How far back an entry's or a voucher's time may be (ms).
+const PAST_MS: i64 = 365 * 86_400_000;
+/// The longest note or vendor (characters).
+const TEXT_MAX: usize = 500;
 
 const TOO_LARGE: &str = "the request is too large";
 const BAD_ID: &str = "invalid id";
@@ -40,6 +44,8 @@ const NO_BALANCE: &str = "a reading needs balance_kwh";
 const NO_LOADED: &str = "a top-up needs loaded_kwh";
 const NEGATIVE: &str = "kWh and amounts can't be negative";
 const FUTURE: &str = "the time is more than 10 minutes in the future";
+const PAST: &str = "the time is more than a year ago";
+const TOO_LONG: &str = "note and vendor must be at most 500 characters";
 const READING_VOUCHER: &str = "only a top-up can load a voucher";
 const ALREADY_LOADED: &str = "this voucher has already been loaded";
 const VOUCHER_LOADED: &str = "this voucher was loaded; delete the top-up first";
@@ -116,11 +122,26 @@ fn check_entry(e: &NewEntry, now_ms: i64) -> Result<(), Response> {
     if e.ts_ms > now_ms + FUTURE_MS {
         return Err(bad_request(FUTURE));
     }
-    Ok(())
+    check_time(e.ts_ms, now_ms)?;
+    check_text(&[&e.note])
+}
+
+fn check_time(ts_ms: i64, now_ms: i64) -> Result<(), Response> {
+    if ts_ms < now_ms - PAST_MS { Err(bad_request(PAST)) } else { Ok(()) }
+}
+
+fn check_text(texts: &[&Option<String>]) -> Result<(), Response> {
+    if texts.iter().any(|t| t.as_ref().is_some_and(|t| t.chars().count() > TEXT_MAX)) {
+        Err(bad_request(TOO_LONG))
+    } else {
+        Ok(())
+    }
 }
 
 /// Stores the token as its 20 digits.
-fn check_voucher(v: &mut NewVoucher) -> Result<(), Response> {
+fn check_voucher(v: &mut NewVoucher, now_ms: i64) -> Result<(), Response> {
+    check_time(v.purchased_ms, now_ms)?;
+    check_text(&[&v.note, &v.vendor])?;
     if [v.amount_rand, v.kwh, v.service_rand, v.other_rand].into_iter().flatten().any(|x| x < 0.0) {
         return Err(bad_request(NEGATIVE));
     }
@@ -218,16 +239,22 @@ pub(crate) async fn entry_add(State(s): State<AppState>, req: Request) -> Reply 
     Ok(created(json!({ "id": id })))
 }
 
+/// A photo it no longer refers to is removed unless another row does.
 pub(crate) async fn entry_edit(State(s): State<AppState>, Path(id): Path<String>, req: Request) -> Reply {
     let b: EditEntryBody = json_body(&s, req).await?;
     let id = parse_id(&id)?;
     check_entry(&b.entry, now_ms())?;
     let dir = s.meter_photos.clone();
     let edited = db(&s, move |st| {
-        Ok(match check_refs(st, &dir, &b.entry, Some(id))? {
-            Ok(()) => Ok(st.edit_meter_entry(id, &b.entry, b.label)?),
-            Err(r) => Err(r),
-        })
+        if let Err(r) = check_refs(st, &dir, &b.entry, Some(id))? {
+            return Ok(Err(r));
+        }
+        let old = st.meter_entries()?.into_iter().find(|e| e.id == id).and_then(|e| e.photo);
+        let edited = st.edit_meter_entry(id, &b.entry, b.label)?;
+        if edited && old != b.entry.photo {
+            drop_photo(st, &dir, old.as_deref())?;
+        }
+        Ok(Ok(edited))
     })
     .await??;
     if !edited {
@@ -263,7 +290,7 @@ pub(crate) async fn voucher_add(State(s): State<AppState>, req: Request) -> Repl
     guard_write(req.headers())?;
     let role = writer_role(&s, req.headers())?;
     let mut v: NewVoucher = parse_body(&read_body(req, TOO_LARGE).await?)?;
-    check_voucher(&mut v)?;
+    check_voucher(&mut v, now_ms())?;
     let dir = s.meter_photos.clone();
     let id = db(&s, move |st| {
         Ok(match check_photo(&dir, v.photo.as_deref())? {
@@ -276,16 +303,22 @@ pub(crate) async fn voucher_add(State(s): State<AppState>, req: Request) -> Repl
     Ok(created(json!({ "id": id })))
 }
 
+/// A photo it no longer refers to is removed unless another row does.
 pub(crate) async fn voucher_edit(State(s): State<AppState>, Path(id): Path<String>, req: Request) -> Reply {
     let mut v: NewVoucher = json_body(&s, req).await?;
     let id = parse_id(&id)?;
-    check_voucher(&mut v)?;
+    check_voucher(&mut v, now_ms())?;
     let dir = s.meter_photos.clone();
     let edited = db(&s, move |st| {
-        Ok(match check_photo(&dir, v.photo.as_deref())? {
-            Ok(()) => Ok(st.edit_meter_voucher(id, &v)?),
-            Err(r) => Err(r),
-        })
+        if let Err(r) = check_photo(&dir, v.photo.as_deref())? {
+            return Ok(Err(r));
+        }
+        let old = st.meter_vouchers()?.into_iter().find(|x| x.id == id).and_then(|x| x.photo);
+        let edited = st.edit_meter_voucher(id, &v)?;
+        if edited && old != v.photo {
+            drop_photo(st, &dir, old.as_deref())?;
+        }
+        Ok(Ok(edited))
     })
     .await??;
     if !edited {
