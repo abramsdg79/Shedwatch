@@ -18,6 +18,10 @@ describe('eventStyle', () => {
     expect(eventStyle('backup_short')).toEqual({ icon: 'battery', tone: 'warn' })
     expect(eventStyle('daily_summary').icon).toBe('summary')
     expect(eventStyle('daily_summary').tone).toBe('good')
+    expect(eventStyle('meter_low')).toEqual({ icon: 'meter', tone: 'warn' })
+    expect(eventStyle('meter_reminder')).toEqual({ icon: 'meter', tone: 'warn' })
+    expect(eventStyle('meter_below_floor')).toEqual({ icon: 'meter', tone: 'bad' })
+    expect(eventStyle('meter_ok')).toEqual({ icon: 'meter', tone: 'good' })
   })
 })
 
