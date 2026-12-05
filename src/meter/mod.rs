@@ -1,5 +1,7 @@
 //! Prepaid electricity meter tracking: types and tuning constants.
 
+pub mod ledger;
+
 use serde::{Deserialize, Serialize};
 
 /// A gap between samples longer than this (seconds) is not counted as continuous.
