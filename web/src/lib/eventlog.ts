@@ -1,7 +1,7 @@
 import type { Event, EventKind } from './types'
 
 export type Tone = 'bad' | 'good' | 'warn'
-export type Icon = 'grid' | 'battery' | 'fault' | 'comms' | 'summary'
+export type Icon = 'grid' | 'battery' | 'fault' | 'comms' | 'summary' | 'meter'
 
 const STYLE: Record<EventKind, { icon: Icon; tone: Tone }> = {
   grid_lost: { icon: 'grid', tone: 'bad' },
@@ -15,6 +15,10 @@ const STYLE: Record<EventKind, { icon: Icon; tone: Tone }> = {
   runtime_low: { icon: 'battery', tone: 'bad' },
   backup_short: { icon: 'battery', tone: 'warn' },
   daily_summary: { icon: 'summary', tone: 'good' },
+  meter_low: { icon: 'meter', tone: 'warn' },
+  meter_reminder: { icon: 'meter', tone: 'warn' },
+  meter_below_floor: { icon: 'meter', tone: 'bad' },
+  meter_ok: { icon: 'meter', tone: 'good' },
 }
 
 export function eventStyle(kind: EventKind): { icon: Icon; tone: Tone } {

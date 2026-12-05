@@ -90,6 +90,10 @@ export type EventKind =
   | 'runtime_low'
   | 'backup_short'
   | 'daily_summary'
+  | 'meter_low'
+  | 'meter_reminder'
+  | 'meter_below_floor'
+  | 'meter_ok'
 
 export interface Event {
   id: number | null
@@ -131,6 +135,8 @@ export interface EnergyDay {
   outage_soc_drop: number
   /** mean home load (W) per hour of the day, null where there is too little data */
   load_hourly: (number | null)[]
+  /** mean grid import (W, exports count as zero) per hour of the day, null where there is too little data */
+  import_hourly: (number | null)[]
   /** solar per string, integrated from the samples (kWh) */
   pv1_kwh: number
   pv2_kwh: number
@@ -364,4 +370,171 @@ export interface Health {
   extremes_samples: number
   /** first sample (unix s) in the range with grid extremes */
   extremes_since: number | null
+}
+
+// GET /api/meter: mirrors the Rust serde output (src/meter/*). Times are ms.
+export type MeterLabel = 'match' | 'discrepancy' | 'unrecorded_topup'
+export type MeterStage = 'quiet' | 'warned' | 'reminding' | 'below_floor'
+export type MeterEntryKind = 'topup' | 'reading'
+
+export interface MeterSettings {
+  enabled: boolean
+  /** null means the default floor. */
+  floor_kwh: number | null
+  warn_days: number
+  remind_days: number
+}
+
+export interface MeterCheck {
+  expected_kwh: number
+  actual_kwh: number
+  /** actual - expected. */
+  discrepancy_kwh: number
+  import_kwh: number
+  label: MeterLabel
+  gap: boolean
+}
+
+export interface MeterEntry {
+  id: number
+  ts_ms: number
+  kind: MeterEntryKind
+  balance_kwh: number | null
+  loaded_kwh: number | null
+  amount_rand: number | null
+  voucher_id: number | null
+  photo: string | null
+  note: string | null
+  /** Only an Admin override. */
+  label: 'discrepancy' | 'unrecorded_topup' | null
+  created_ms: number
+  role: 'admin' | 'user' | 'open'
+}
+
+/** An entry with the check of its reading against the one before. */
+export interface MeterEntryView extends MeterEntry {
+  check: MeterCheck | null
+}
+
+export interface MeterVoucher {
+  id: number
+  purchased_ms: number
+  vendor: string | null
+  amount_rand: number | null
+  kwh: number | null
+  service_rand: number | null
+  other_rand: number | null
+  /** Masked ("•••• 1234") unless the session is Admin. */
+  token: string | null
+  photo: string | null
+  note: string | null
+  created_ms: number
+  role: 'admin' | 'user' | 'open'
+}
+
+export interface VoucherCheck {
+  usual_service: number | null
+  double_service: boolean
+  days_since_service: number | null
+  predicted_vat_added: number | null
+  predicted_vat_included: number | null
+  mismatch: boolean
+  better_fit: string | null
+}
+
+export interface MeterVoucherView extends MeterVoucher {
+  /** The entry that loaded it, if any. */
+  loaded_entry: number | null
+  check: VoucherCheck
+}
+
+export interface MeterEstimate {
+  ts_ms: number
+  mid: number
+  low: number
+  high: number
+  stale_since_ms: number | null
+}
+
+export interface MeterRates {
+  typical_kwh_day: number
+  worst_kwh_day: number
+  days: number
+}
+
+/** The days and times are null when the floor is not reached (or already is: then the times are now). */
+export interface MeterForecast {
+  floor_kwh: number
+  floor_default: boolean
+  typical_days: number | null
+  pess_days: number | null
+  typical_at_ms: number | null
+  pess_at_ms: number | null
+}
+
+export interface MeterFactor {
+  value: number | null
+  ratios: number[]
+  bypass: boolean
+  under: boolean
+}
+
+export interface MeterInterval {
+  from_ms: number
+  to_ms: number
+  inverter_kwh: number
+  meter_kwh: number
+  loaded_kwh: number
+  gap: boolean
+  label: MeterLabel
+  to_entry: number
+}
+
+export interface MeterGap {
+  from_s: number
+  to_s: number
+  filled_kwh: number
+  worst_kwh: number
+}
+
+export interface MeterView {
+  settings: MeterSettings
+  estimate: MeterEstimate | null
+  rates: MeterRates | null
+  forecast: MeterForecast | null
+  factor: MeterFactor
+  entries: MeterEntryView[]
+  intervals: MeterInterval[]
+  /** [ts_ms, mid, low] */
+  series: [number, number, number][]
+  gaps: MeterGap[]
+  vouchers: MeterVoucherView[]
+  in_hand_kwh: number
+  stage: MeterStage
+  /** The latest entry with a balance (ms), over all entries; null without one. */
+  last_anchor_ms: number | null
+}
+
+export interface NewMeterEntry {
+  ts_ms: number
+  kind: MeterEntryKind
+  balance_kwh: number | null
+  loaded_kwh: number | null
+  amount_rand: number | null
+  voucher_id: number | null
+  photo: string | null
+  note: string | null
+}
+
+export interface NewMeterVoucher {
+  purchased_ms: number
+  vendor: string | null
+  amount_rand: number | null
+  kwh: number | null
+  service_rand: number | null
+  other_rand: number | null
+  /** null, never "": the server rejects an empty token. */
+  token: string | null
+  photo: string | null
+  note: string | null
 }

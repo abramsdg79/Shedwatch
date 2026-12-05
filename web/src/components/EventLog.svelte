@@ -51,6 +51,8 @@
                     <path d="M12 4 2.8 19.5h18.4z" /><path d="M12 10v4.5M12 17v.01" />
                   {:else if st.icon === 'summary'}
                     <rect x="4" y="5" width="16" height="15" rx="2" /><path d="M4 10h16M8 3v4M16 3v4" />
+                  {:else if st.icon === 'meter'}
+                    <rect x="5" y="3" width="14" height="18" rx="2" /><path d="M8 8h8M9 13h.01M12 13h.01M15 13h.01M9 17h.01M12 17h.01M15 17h.01" />
                   {:else}
                     <path d="M12 13v8M8.5 9.5a5 5 0 0 1 7 0M5.5 6.5a9.2 9.2 0 0 1 13 0" /><circle cx="12" cy="13" r="1" />
                   {/if}

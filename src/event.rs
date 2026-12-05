@@ -14,6 +14,10 @@ pub enum EventKind {
     RuntimeLow,
     BackupShort,
     DailySummary,
+    MeterLow,
+    MeterReminder,
+    MeterBelowFloor,
+    MeterOk,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

@@ -3,6 +3,7 @@
   import AlertsSettings from '../components/settings/AlertsSettings.svelte'
   import DevicesSettings from '../components/settings/DevicesSettings.svelte'
   import DiscordSettings from '../components/settings/DiscordSettings.svelte'
+  import MeterSettings from '../components/settings/MeterSettings.svelte'
   import SystemSettings from '../components/settings/SystemSettings.svelte'
   import TariffSettings from '../components/settings/TariffSettings.svelte'
   import { api } from '../lib/api'
@@ -133,6 +134,7 @@
     />
     <AlertsSettings value={cfg.alerts} source={cfg.sources.alerts} onSave={save('alerts')} onReset={reset('alerts')} />
     <TariffSettings value={cfg.tariff} source={cfg.sources.tariff} onSave={save('tariff')} onReset={reset('tariff')} />
+    <MeterSettings />
     <DevicesSettings />
     <section class="panel box" aria-labelledby="file-h">
       <h2 id="file-h">Connection <span class="sub">config file only</span></h2>

@@ -59,7 +59,14 @@ fn description_for(e: &Event) -> Option<String> {
             let load = d["load_w"].as_f64()?;
             Some(format!("Battery {soc}% · home {}", format_power(load)))
         }
-        EventKind::GridRestored | EventKind::RuntimeLow | EventKind::BackupShort | EventKind::DailySummary => {
+        EventKind::GridRestored
+        | EventKind::RuntimeLow
+        | EventKind::BackupShort
+        | EventKind::DailySummary
+        | EventKind::MeterLow
+        | EventKind::MeterReminder
+        | EventKind::MeterBelowFloor
+        | EventKind::MeterOk => {
             d["text"].as_str().map(String::from)
         }
         _ => None,
@@ -72,12 +79,14 @@ pub fn embed_for(e: &Event) -> Value {
         EventKind::GridLost
         | EventKind::FaultSet
         | EventKind::CommsLost
-        | EventKind::RuntimeLow => RED,
+        | EventKind::RuntimeLow
+        | EventKind::MeterBelowFloor => RED,
         EventKind::GridRestored
         | EventKind::FaultCleared
         | EventKind::CommsRestored
-        | EventKind::SocAbove => GREEN,
-        EventKind::SocBelow | EventKind::BackupShort => AMBER,
+        | EventKind::SocAbove
+        | EventKind::MeterOk => GREEN,
+        EventKind::SocBelow | EventKind::BackupShort | EventKind::MeterLow | EventKind::MeterReminder => AMBER,
         EventKind::DailySummary => BLUE,
     };
     let mut embed = json!({
@@ -367,6 +376,10 @@ mod tests {
             (EventKind::BackupShort, 0xF39C12),
             (EventKind::DailySummary, 0x3498DB),
             (EventKind::GridRestored, 0x2ECC71),
+            (EventKind::MeterLow, 0xF39C12),
+            (EventKind::MeterReminder, 0xF39C12),
+            (EventKind::MeterBelowFloor, 0xE74C3C),
+            (EventKind::MeterOk, 0x2ECC71),
         ] {
             let v = embed_for(&ev_data(k, "t", json!({"text": "hello"})));
             assert_eq!(v["embeds"][0]["color"], c, "{k:?}");
