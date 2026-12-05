@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { daysText, entryKwhError, readingPrompt, factorNotice, fitWithin, maskedOrFull, numberField, numText, timeAfterPhoto, photoTime, saveWarning, serviceText, tariffText, tileTone, validMeterSettings, defaultFloor } from './meter'
+import { daysText, entryKwhError, readingPrompt, factorNotice, fitWithin, maskedOrFull, numberField, numText, enteredKwh, timeAfterPhoto, photoTime, saveWarning, serviceText, tariffText, tileTone, validMeterSettings, defaultFloor } from './meter'
 import type { MeterCheck, MeterForecast, MeterStage, MeterVoucherView, MeterView, VoucherCheck } from './types'
 
 const NOW = new Date(2026, 11, 5, 18, 0).getTime()
@@ -191,6 +191,15 @@ describe('factorNotice', () => {
   it('notes an under-count, and is quiet otherwise', () => {
     expect(factorNotice({ ...f, value: 0.9, under: true })).toBe('The meter counts less than the inverter.')
     expect(factorNotice({ ...f, value: 1.01 })).toBeNull()
+  })
+})
+
+describe('enteredKwh', () => {
+  it('shows a number as entered, to at most 2 decimals', () => {
+    expect(enteredKwh(79.04)).toBe('79.04 kWh')
+    expect(enteredKwh(79.5)).toBe('79.5 kWh')
+    expect(enteredKwh(80)).toBe('80 kWh')
+    expect(enteredKwh(12.345)).toBe('12.35 kWh')
   })
 })
 

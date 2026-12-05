@@ -129,6 +129,12 @@ export function factorNotice(f: MeterFactor): string | null {
   return null
 }
 
+/** A kWh value the owner typed (a reading or a top-up), as entered: up to 2 decimals, no
+ *  trailing zeros. Estimates keep their own rounding. */
+export function enteredKwh(v: number): string {
+  return `${Number(v.toFixed(2))} kWh`
+}
+
 /** A stored number as the text a form field starts with: '' when there is none. */
 export function numText(v: number | null | undefined): string {
   return v === null || v === undefined ? '' : String(v)

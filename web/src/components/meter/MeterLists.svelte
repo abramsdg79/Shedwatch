@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { maskedOrFull, serviceText, tariffText } from '../../lib/meter'
+  import { enteredKwh, maskedOrFull, serviceText, tariffText } from '../../lib/meter'
   import { meterStore } from '../../lib/meter.svelte'
   import { meterApi, type EditMeterEntry } from '../../lib/meterApi'
   import { entryLabel, signedKwh } from '../../lib/meterChart'
@@ -94,7 +94,7 @@
           <div class="line">
             <b>{e.kind === 'reading' ? 'Reading' : 'Top-up'}</b>
             <span class="mono">
-              {#if e.kind === 'topup'}+{k(e.loaded_kwh ?? 0)}{#if e.balance_kwh !== null}, then {k(e.balance_kwh)}{/if}{:else}{k(e.balance_kwh ?? 0)}{/if}
+              {#if e.kind === 'topup'}+{enteredKwh(e.loaded_kwh ?? 0)}{#if e.balance_kwh !== null}, then {enteredKwh(e.balance_kwh)}{/if}{:else}{enteredKwh(e.balance_kwh ?? 0)}{/if}
             </span>
             {#if e.amount_rand !== null}<span class="mono muted">{rand(e.amount_rand)}</span>{/if}
           </div>
