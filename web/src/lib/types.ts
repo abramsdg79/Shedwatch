@@ -511,6 +511,8 @@ export interface MeterView {
   vouchers: MeterVoucherView[]
   in_hand_kwh: number
   stage: MeterStage
+  /** The latest entry with a balance (ms), over all entries; null without one. */
+  last_anchor_ms: number | null
 }
 
 export interface NewMeterEntry {

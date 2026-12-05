@@ -2,7 +2,7 @@
   import { tick } from 'svelte'
   import { dayEdges } from '../../lib/analysis'
   import { energyData } from '../../lib/energyData.svelte'
-  import { daysText } from '../../lib/meter'
+  import { daysText, readingPrompt } from '../../lib/meter'
   import { meterStore } from '../../lib/meter.svelte'
   import { chartWindow, showRange } from '../../lib/meterChart'
   import { session } from '../../lib/session.svelte'
@@ -37,6 +37,8 @@
   const days = $derived(fc ? daysText(fc) : null)
   /** "5–8 days to the floor", but "below floor" as it is. */
   const toFloor = $derived(days !== null && /\bdays?$/.test(days))
+  // Re-evaluated with each 5 min store refresh, like the chart window.
+  const prompt = $derived(view ? readingPrompt(view, Date.now()) : null)
 
   async function open(s: Sheet) {
     sheet = s
@@ -63,7 +65,7 @@
     </header>
 
     {#if est?.stale_since_ms}
-      <p class="banner" role="status">No data since {when(est.stale_since_ms)}: the estimate is not counting down.</p>
+      <p class="banner" role="status">No data since {when(est.stale_since_ms)}: the estimate assumes typical use; the low end assumes the worst case.</p>
     {/if}
 
     {#if est}
@@ -78,7 +80,10 @@
           {#if !view.rates}Not enough data yet{:else if days}<b>{days}</b>{toFloor ? ' to the floor' : ''}{/if}
         </div>
       </div>
-    {:else}
+    {/if}
+    {#if prompt}
+      <p class="start prompt" role="status">{prompt}</p>
+    {:else if !est}
       <p class="start">Log a reading to start.</p>
     {/if}
     {#if view.in_hand_kwh > 0}
@@ -187,6 +192,9 @@
   }
   .in-hand {
     color: var(--grid);
+  }
+  .prompt {
+    color: var(--pv);
   }
   .link {
     font: inherit;

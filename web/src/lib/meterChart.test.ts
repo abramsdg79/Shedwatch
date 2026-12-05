@@ -69,6 +69,7 @@ const view = (over: Partial<MeterView> = {}): MeterView => ({
   vouchers: [],
   in_hand_kwh: 0,
   stage: 'quiet',
+  last_anchor_ms: null,
   ...over,
 })
 

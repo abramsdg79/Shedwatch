@@ -66,8 +66,8 @@
       </div>
       <div class="grid">
         <label>Floor (kWh) <input type="number" min="0" max="2000" step="any" bind:value={floor} {placeholder} /></label>
-        <label>Warning days <input type="number" min="1" max="30" step="any" bind:value={warnDays} /></label>
-        <label>Reminder days <input type="number" min="1" max="30" step="any" bind:value={remindDays} /></label>
+        <label>Warning days <input type="number" min="0.1" max="30" step="any" bind:value={warnDays} /></label>
+        <label>Reminder days <input type="number" min="0.1" max="30" step="any" bind:value={remindDays} /></label>
       </div>
       <p class="hint">Leave the floor empty to use the default. Warn when the forecast is within the warning days; remind within the reminder days.</p>
       {#if error}<p class="error" role="alert">{error}</p>{/if}

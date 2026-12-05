@@ -51,18 +51,44 @@ export function tileTone(view: MeterView): 'ok' | 'warn' | 'bad' | 'none' {
   }
 }
 
-/** How long until the floor, as a range: "5–8 days" (pessimistic rounded down to typical rounded up). */
+/** How long until the floor, as a range: "5–8 days" (pessimistic rounded down to typical rounded up).
+ *  A worst case under a day away is "under a day – 3 days" (or just "under a day"), not "below floor":
+ *  that is only said once the worst case has reached the floor. */
 export function daysText(f: MeterForecast): string {
   // A null day count is "never" (no use), or "already below" when its time is now rather than null.
   const nullBelow = (days: number | null, at: number | null) => days === null && at !== null
   if (nullBelow(f.pess_days, f.pess_at_ms) || nullBelow(f.typical_days, f.typical_at_ms)) return 'below floor'
+  if (f.pess_days !== null && f.pess_days <= 0) return 'below floor'
   const lo = f.pess_days === null ? null : Math.floor(f.pess_days)
   const hi = f.typical_days === null ? null : Math.ceil(f.typical_days)
-  if ((lo !== null && lo <= 0) || (hi !== null && hi <= 0)) return 'below floor'
+  if (lo === 0) return hi !== null && hi > 1 ? `under a day – ${hi} days` : 'under a day'
   if (lo === null && hi === null) return 'not expected to reach the floor'
   if (lo === null) return `more than ${hi} days`
   if (hi === null) return `more than ${lo} days`
   return lo === hi ? `${lo} ${lo === 1 ? 'day' : 'days'}` : `${lo}–${hi} days`
+}
+
+/** With no reading for longer than this, the panel asks for one (the server sends a daily notice). */
+export const STALE_ANCHOR_DAYS = 30
+
+/** The panel's prompt for a reading, or null. Only once there are entries (before that the panel
+ *  says "Log a reading to start"): when there is no reading at all, none in `STALE_ANCHOR_DAYS`,
+ *  or no estimate. */
+export function readingPrompt(view: MeterView, nowMs: number): string | null {
+  if (!view.entries.length) return null
+  if (view.last_anchor_ms === null) return 'No meter reading yet — log one.'
+  const age = nowMs - view.last_anchor_ms
+  if (age <= STALE_ANCHOR_DAYS * 86_400_000 && view.estimate) return null
+  const n = Math.max(0, Math.floor(age / 86_400_000))
+  return `No meter reading for ${n} ${n === 1 ? 'day' : 'days'} — log one.`
+}
+
+/** The most a balance or a top-up may be (kWh), as the server checks it. */
+export const ENTRY_KWH_MAX = 5000
+
+/** The entry form's refusal of a balance or a top-up over `ENTRY_KWH_MAX`, or null. */
+export function entryKwhError(balance: number | null, loaded: number | null): string | null {
+  return [balance, loaded].some((x) => x !== null && x > ENTRY_KWH_MAX) ? "That's more than 5000 kWh — check the number." : null
 }
 
 /** A voucher token for display: a masked one as it came, a full one in groups of four. */

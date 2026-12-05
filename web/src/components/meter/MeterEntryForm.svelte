@@ -1,6 +1,6 @@
 <script lang="ts">
   import { untrack } from 'svelte'
-  import { numberField, saveWarning, timeAfterPhoto } from '../../lib/meter'
+  import { entryKwhError, numberField, saveWarning, timeAfterPhoto } from '../../lib/meter'
   import { meterStore } from '../../lib/meter.svelte'
   import { meterApi } from '../../lib/meterApi'
   import { parseLocalInput, toLocalInput } from '../../lib/range'
@@ -64,6 +64,8 @@
     if (b === undefined || l === undefined || a === undefined) return 'kWh and rand must be numbers, 0 or more.'
     if (kind === 'reading' && b === null) return 'Enter the balance the meter shows.'
     if (kind === 'topup' && l === null) return 'Enter the kWh loaded.'
+    const tooMany = entryKwhError(b, kind === 'topup' ? l : null)
+    if (tooMany) return tooMany
     return {
       ts_ms: ts,
       kind,

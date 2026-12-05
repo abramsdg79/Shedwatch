@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { daysText, factorNotice, fitWithin, maskedOrFull, numberField, timeAfterPhoto, photoTime, saveWarning, serviceText, tariffText, tileTone, validMeterSettings, defaultFloor } from './meter'
+import { daysText, entryKwhError, readingPrompt, factorNotice, fitWithin, maskedOrFull, numberField, timeAfterPhoto, photoTime, saveWarning, serviceText, tariffText, tileTone, validMeterSettings, defaultFloor } from './meter'
 import type { MeterCheck, MeterForecast, MeterStage, MeterVoucherView, MeterView, VoucherCheck } from './types'
 
 const NOW = new Date(2026, 11, 5, 18, 0).getTime()
@@ -64,8 +64,14 @@ const fc = (o: Partial<MeterForecast>): MeterForecast => ({
 describe('daysText', () => {
   it('gives a range, pessimistic rounded down and typical up', () => expect(daysText(fc({}))).toBe('5–8 days'))
   it('collapses an equal range', () => expect(daysText(fc({ pess_days: 5, typical_days: 5 }))).toBe('5 days'))
-  it('says below floor when either end is 0 or less', () => {
-    expect(daysText(fc({ pess_days: 0.6 }))).toBe('below floor')
+  it('says under a day when the worst case is less than a day away, not below the floor', () => {
+    expect(daysText(fc({ pess_days: 0.6 }))).toBe('under a day – 8 days')
+    expect(daysText(fc({ pess_days: 0.6, typical_days: 0.9 }))).toBe('under a day')
+    expect(daysText(fc({ pess_days: 0.6, typical_days: 1 }))).toBe('under a day')
+    expect(daysText(fc({ pess_days: 0.6, typical_days: null, typical_at_ms: null }))).toBe('under a day')
+  })
+  it('says below floor when the worst case is 0 or less', () => {
+    expect(daysText(fc({ pess_days: 0 }))).toBe('below floor')
     expect(daysText(fc({ pess_days: -2, typical_days: -1 }))).toBe('below floor')
     // already below with no use: null days but a time of now
     expect(daysText(fc({ pess_days: null, typical_days: null }))).toBe('below floor')
@@ -75,6 +81,35 @@ describe('daysText', () => {
     expect(daysText(fc(far))).toBe('not expected to reach the floor')
     expect(daysText(fc({ ...far, pess_days: 5.3 }))).toBe('more than 5 days')
     expect(daysText(fc({ ...far, typical_days: 7.2 }))).toBe('more than 8 days')
+  })
+})
+
+const DAY = 24 * H
+
+describe('readingPrompt', () => {
+  const v = (o: Partial<MeterView>): MeterView =>
+    ({ entries: [{}], estimate: { ts_ms: 1, mid: 1, low: 1, high: 1, stale_since_ms: null }, last_anchor_ms: NOW - DAY, ...o }) as MeterView
+  it('is null with no entries, or a recent reading and an estimate', () => {
+    expect(readingPrompt(v({ entries: [], last_anchor_ms: null, estimate: null }), NOW)).toBeNull()
+    expect(readingPrompt(v({}), NOW)).toBeNull()
+    expect(readingPrompt(v({ last_anchor_ms: NOW - 30 * DAY }), NOW)).toBeNull()
+  })
+  it('asks for a reading when the last one is over 30 days old', () => {
+    expect(readingPrompt(v({ last_anchor_ms: NOW - 31 * DAY - H }), NOW)).toBe('No meter reading for 31 days — log one.')
+    expect(readingPrompt(v({ last_anchor_ms: NOW - 130 * DAY, estimate: null }), NOW)).toBe('No meter reading for 130 days — log one.')
+  })
+  it('asks for a reading when there is none, or no estimate', () => {
+    expect(readingPrompt(v({ last_anchor_ms: null, estimate: null }), NOW)).toBe('No meter reading yet — log one.')
+    expect(readingPrompt(v({ last_anchor_ms: NOW - DAY - H, estimate: null }), NOW)).toBe('No meter reading for 1 day — log one.')
+  })
+})
+
+describe('entryKwhError', () => {
+  it('refuses more than 5000 kWh, as the server does', () => {
+    expect(entryKwhError(5000, null)).toBeNull()
+    expect(entryKwhError(null, 5000)).toBeNull()
+    expect(entryKwhError(5000.5, null)).toBe("That's more than 5000 kWh — check the number.")
+    expect(entryKwhError(10, 6000)).toBe("That's more than 5000 kWh — check the number.")
   })
 })
 
