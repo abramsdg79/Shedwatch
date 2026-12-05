@@ -36,3 +36,15 @@ export function advance(offset: number, f: Flow, dtMs: number, speed = flowSpeed
   const next = f.dir === 'in' ? offset - step : offset + step
   return ((next % DOT_PERIOD) + DOT_PERIOD) % DOT_PERIOD
 }
+
+/** The flow animation's frame rate: dots don't need the display's 120 Hz, and 30 divides
+ *  60 and 120 evenly, so frames stay evenly spaced. */
+export const FPS = 30
+const FRAME_MS = 1000 / FPS
+/** Slack for display frames landing a little early (half a 120 Hz frame). */
+const FRAME_SLACK_MS = 4
+
+/** Whether to draw at time `t` (ms), given the last drawn frame at `last`. */
+export function frameDue(t: number, last: number): boolean {
+  return t - last >= FRAME_MS - FRAME_SLACK_MS
+}

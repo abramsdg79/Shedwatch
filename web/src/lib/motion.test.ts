@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { DOT_PERIOD, advance, flowSpeed, flowWidth } from './motion'
+import { DOT_PERIOD, advance, flowSpeed, flowWidth, frameDue } from './motion'
 
 describe('flowSpeed', () => {
   it('idle does not move', () => expect(flowSpeed({ dir: 'idle', w: 5 })).toBe(0))
@@ -39,4 +39,29 @@ describe('advance', () => {
   })
   it('idle holds still', () => expect(advance(4, { dir: 'idle', w: 0 }, 1000)).toBe(4))
   it('speed override sets the pace', () => expect(advance(10, { dir: 'in', w: 0 }, 1000, 6)).toBe(4))
+})
+
+describe('frameDue', () => {
+  // frames a display of the given refresh rate would offer in one second
+  const drawn = (hz: number) => {
+    let last = 0
+    let n = 0
+    for (let i = 1; i <= hz; i++) {
+      const t = (i * 1000) / hz
+      if (frameDue(t, last)) {
+        last = t
+        n++
+      }
+    }
+    return n
+  }
+  it('draws about 30 frames a second whatever the refresh rate', () => {
+    expect(drawn(120)).toBe(30)
+    expect(drawn(60)).toBe(30)
+    expect(drawn(144)).toBeGreaterThanOrEqual(28)
+    expect(drawn(144)).toBeLessThanOrEqual(30)
+  })
+  it('draws every frame of a display slower than 30 Hz', () => {
+    expect(drawn(24)).toBe(24)
+  })
 })

@@ -2,7 +2,7 @@
   import { flows, type Flow } from '../lib/flow'
   import { forecastLines, type Forecast } from '../lib/forecast'
   import { power } from '../lib/format'
-  import { DOT_PERIOD, TRICKLE_SPEED, advance, flowWidth } from '../lib/motion'
+  import { DOT_PERIOD, TRICKLE_SPEED, advance, flowWidth, frameDue } from '../lib/motion'
   import { flowSummary } from '../lib/summary'
   import type { Reading } from '../lib/types'
   import NodeIcon from './NodeIcon.svelte'
@@ -54,15 +54,18 @@
   })
 
   // One rAF loop advances every line by its own speed, so a change in watts
-  // changes the pace smoothly instead of restarting a CSS animation.
+  // changes the pace smoothly instead of restarting a CSS animation. It draws
+  // at most FPS frames a second, not at the display's refresh rate.
   $effect(() => {
     if (reduced) return
     let prev = performance.now()
     let raf = requestAnimationFrame(function step(t) {
-      const dt = Math.min(t - prev, 100)
-      prev = t
-      for (const k of KEYS)
-        offsets[k] = advance(offsets[k], motionOf(k), dt, trickle(k) ? TRICKLE_SPEED : undefined)
+      if (frameDue(t, prev)) {
+        const dt = Math.min(t - prev, 100)
+        prev = t
+        for (const k of KEYS)
+          offsets[k] = advance(offsets[k], motionOf(k), dt, trickle(k) ? TRICKLE_SPEED : undefined)
+      }
       raf = requestAnimationFrame(step)
     })
     return () => cancelAnimationFrame(raf)
