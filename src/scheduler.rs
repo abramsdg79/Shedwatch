@@ -18,6 +18,8 @@ use crate::discord::DiscordHandle;
 use crate::energy::{Analysis, analyse};
 use crate::event::{Event, EventKind};
 use crate::forecast::{ForecastService, Held};
+use crate::meter::alerts::summary_line;
+use crate::meter::service::MeterService;
 use crate::outlook::{Outlook, day_radiation, morning_data, morning_text, refill, solar_factor, typical_load};
 use crate::poller::SettingsSnapshot;
 use crate::reports::{MIN_NIGHT_COVERAGE, daily_summary, due, evening_check, local_midnights};
@@ -123,7 +125,14 @@ fn evening(
 
 /// The daily summary event for the local day before `now_ms`. Analyses from
 /// the 1st of that day's month so the tariff blocks start in the right place.
-fn summary(store: &Store, system: &SystemConfig, tariffs: &[Tariff], now_ms: i64) -> anyhow::Result<Event> {
+/// With the meter enabled and an estimate to give, a meter line follows.
+fn summary(
+    store: &Store,
+    system: &SystemConfig,
+    tariffs: &[Tariff],
+    meter: &MeterService,
+    now_ms: i64,
+) -> anyhow::Result<Event> {
     let today = local_day(now_ms).ok_or_else(|| anyhow::anyhow!("invalid time {now_ms}"))?;
     let yesterday = today.pred_opt().ok_or_else(|| anyhow::anyhow!("no day before {today}"))?;
     let first = yesterday.with_day(1).expect("day 1 exists");
@@ -140,8 +149,24 @@ fn summary(store: &Store, system: &SystemConfig, tariffs: &[Tariff], now_ms: i64
     let without = priced(|d| d.totals.load);
     let day = a.days.last().ok_or_else(|| anyhow::anyhow!("no day analysed"))?;
     let outages: Vec<_> = a.outages.iter().filter(|o| o.start >= day.start && o.start < day.end).cloned().collect();
-    let (message, data) = daily_summary(day, grid, without, &outages, yesterday);
+    let (message, mut data) = daily_summary(day, grid, without, &outages, yesterday);
+    if let Some(line) = meter_line(meter, now_ms) {
+        let text = format!("{}\n{line}", data["text"].as_str().unwrap_or(""));
+        data["text"] = serde_json::Value::String(text);
+    }
     Ok(Event { id: None, ts_ms: now_ms, kind: EventKind::DailySummary, message, data })
+}
+
+/// The meter line for the summary; a meter failure only drops the line.
+fn meter_line(meter: &MeterService, now_ms: i64) -> Option<String> {
+    match meter.view(now_ms) {
+        Ok(v) if v.settings.enabled => summary_line(v.estimate.as_ref(), v.forecast.as_ref()),
+        Ok(_) => None,
+        Err(e) => {
+            tracing::error!("scheduler: meter estimate for the summary failed: {e:#}");
+            None
+        }
+    }
 }
 
 /// Today's outlook from a held forecast, the battery capacity (kWh), the
@@ -257,6 +282,7 @@ async fn blocking<T: Send + 'static>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn run(
     store: Store,
     discord: DiscordHandle,
@@ -264,6 +290,7 @@ pub async fn run(
     cfg: Config,
     est_tx: watch::Sender<Option<f64>>,
     forecast: Arc<ForecastService>,
+    meter: Arc<MeterService>,
     mut stop: watch::Receiver<bool>,
 ) {
     let system = cfg.system.clone();
@@ -309,6 +336,13 @@ pub async fn run(
         let now = now_ms();
         let Some(local_now) = Local.timestamp_millis_opt(now).single() else { continue };
         let local_now = local_now.naive_local();
+        let m = meter.clone();
+        if let Some(Some(event)) = blocking("meter alerts", move || m.alert_tick(now, summary_at)).await {
+            tracing::info!("scheduler: meter: {}", event.message);
+            let (st, e) = (store.clone(), event.clone());
+            blocking("storing meter event", move || st.insert_event(&e)).await;
+            discord.notify(event);
+        }
         if due(local_now, evening_at, last_evening) {
             let reg = settings.borrow().as_ref().map(|s| s.settings.battery_shutdown_soc);
             let (st, sys, check) = (store.clone(), system.clone(), cfg.alerts.evening_check);
@@ -329,8 +363,8 @@ pub async fn run(
             }
         }
         if cfg.alerts.daily_summary && due(local_now, summary_at, last_summary) {
-            let (st, sys, tariffs) = (store.clone(), system.clone(), cfg.tariff.clone());
-            let Some(event) = blocking("daily summary", move || summary(&st, &sys, &tariffs, now)).await else {
+            let (st, sys, tariffs, m) = (store.clone(), system.clone(), cfg.tariff.clone(), meter.clone());
+            let Some(event) = blocking("daily summary", move || summary(&st, &sys, &tariffs, &m, now)).await else {
                 continue; // retried next minute while still due
             };
             last_summary = Some(local_now.date());
@@ -459,7 +493,8 @@ mod tests {
         let (stop_tx, stop_rx) = watch::channel(false);
         let discord = crate::discord::DiscordNotifier::spawn(None);
         let forecast = forecast_svc(&store, None);
-        let task = tokio::spawn(run(store, discord, set_rx, Config::default(), est_tx, forecast, stop_rx));
+        let m = meter(&store);
+        let task = tokio::spawn(run(store, discord, set_rx, Config::default(), est_tx, forecast, m, stop_rx));
         tokio::time::timeout(Duration::from_secs(5), async {
             while est_rx.borrow().is_some() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -475,7 +510,7 @@ mod tests {
     fn summary_of_yesterday_without_data() {
         let (_d, store) = tmp();
         let now = now_ms();
-        let ev = summary(&store, &SystemConfig::default(), &[], now).unwrap();
+        let ev = summary(&store, &SystemConfig::default(), &[], &meter(&store), now).unwrap();
         assert_eq!(ev.kind, EventKind::DailySummary);
         assert_eq!(ev.ts_ms, now);
         let yesterday = local_day(now).unwrap().pred_opt().unwrap();
@@ -512,12 +547,48 @@ mod tests {
             fixed_daily: 0.0,
             blocks: vec![(350.0, 2.9046), (150.0, 3.3318), (0.0, 3.7964)],
         };
-        let ev = summary(&store, &SystemConfig::default(), &[t], now).unwrap();
+        let ev = summary(&store, &SystemConfig::default(), &[t], &meter(&store), now).unwrap();
         assert_eq!(ev.data["date"], "2026-11-02");
         let cost = ev.data["cost"].as_f64().expect("priced");
         let expect = (10.0 * 2.9046 + 10.0 * 3.3318) * 1.15;
         assert!((cost - expect).abs() < 1e-6, "{cost} vs {expect}");
         assert_eq!(ev.data["outages"], 1, "{}", ev.data);
+    }
+
+    fn meter(store: &Store) -> Arc<MeterService> {
+        Arc::new(MeterService::new(store.clone(), Vec::new(), SystemConfig::default()))
+    }
+
+    #[test]
+    fn summary_includes_meter_line() {
+        let (_d, store) = tmp();
+        let now = now_ms();
+        let now_s = now / 1000;
+        // Two hours of 500 W load (12 kWh a day) and a reading of 150 kWh.
+        let mut t = now_s - 7200;
+        while t <= now_s {
+            store.insert_sample(&sample(t, 60)).unwrap();
+            t += SLOT_S;
+        }
+        let reading = crate::meter::NewEntry {
+            ts_ms: (now_s - 3600) * 1000,
+            kind: crate::meter::EntryKind::Reading,
+            balance_kwh: Some(150.0),
+            loaded_kwh: None,
+            amount_rand: None,
+            voucher_id: None,
+            photo: None,
+            note: None,
+        };
+        store.add_meter_entry(&reading, "admin", now).unwrap();
+        let ev = summary(&store, &SystemConfig::default(), &[], &meter(&store), now).unwrap();
+        let text = ev.data["text"].as_str().unwrap();
+        assert!(text.contains("\nPrepaid meter: ~"), "{text}");
+
+        // Turned off: no line.
+        store.put_meter_settings(&crate::meter::MeterSettings { enabled: false, ..Default::default() }).unwrap();
+        let ev = summary(&store, &SystemConfig::default(), &[], &meter(&store), now).unwrap();
+        assert!(!ev.data["text"].as_str().unwrap().contains("Prepaid meter"));
     }
 
     fn forecast_svc(store: &Store, location: Option<crate::config::Location>) -> Arc<ForecastService> {
@@ -539,7 +610,7 @@ mod tests {
             .await
             .expect("bounded");
         assert!(o.is_none());
-        let ev = summary(&store, &sys, &[], now).unwrap();
+        let ev = summary(&store, &sys, &[], &meter(&store), now).unwrap();
         let ev = with_forecast(ev, &store, &sys, &svc, now).await;
         let text = ev.data["text"].as_str().unwrap();
         assert!(text.ends_with("\n\nToday: forecast unavailable"), "{text}");
@@ -553,7 +624,7 @@ mod tests {
         let svc = forecast_svc(&store, None);
         let now = now_ms();
         let sys = SystemConfig::default();
-        let plain = summary(&store, &sys, &[], now).unwrap();
+        let plain = summary(&store, &sys, &[], &meter(&store), now).unwrap();
         let ev = with_forecast(plain.clone(), &store, &sys, &svc, now).await;
         assert_eq!(ev.message, plain.message);
         assert_eq!(ev.data, plain.data);
@@ -616,7 +687,7 @@ mod tests {
         assert!(o.refill.is_some());
         // 9 hours × 600 Wh/m² × 0.004 kWh per Wh/m².
         assert!((o.solar_kwh.unwrap() - 21.6).abs() < 1e-9, "{o:?}");
-        let ev = summary(&store, &sys, &[], now).unwrap();
+        let ev = summary(&store, &sys, &[], &meter(&store), now).unwrap();
         let ev = with_forecast(ev, &store, &sys, &svc, now).await;
         let text = ev.data["text"].as_str().unwrap();
         assert!(text.contains("\n\nToday: Clear"), "{text}");

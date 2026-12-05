@@ -469,6 +469,13 @@ pub async fn start(cfg: Config) -> anyhow::Result<RunningApp> {
     let devices =
         crate::device::manager::DeviceManager::new(store.clone(), crate::device::files::FirmwareFiles::new(firmware_dir));
     let device_task = tokio::spawn(devices.clone().run(stop_rx.clone()));
+    // The scheduler runs the meter alerts; the web handlers read the view.
+    let meter = Arc::new(crate::meter::service::MeterService::new(
+        store.clone(),
+        cfg.tariff.clone(),
+        cfg.system.clone(),
+    ));
+    let meter_photos = cfg.storage.path.parent().unwrap_or(std::path::Path::new("")).join("meter-photos");
     // The scheduler sends the capacity estimate; the alert task uses it.
     let (capacity_est, capacity_est_rx) = watch::channel::<Option<f64>>(None);
     let scheduler = tokio::spawn(crate::scheduler::run(
@@ -478,6 +485,7 @@ pub async fn start(cfg: Config) -> anyhow::Result<RunningApp> {
         cfg.clone(),
         capacity_est,
         forecast.clone(),
+        meter.clone(),
         stop_rx.clone(),
     ));
     let alerts = tokio::spawn(alert_task(
@@ -525,6 +533,8 @@ pub async fn start(cfg: Config) -> anyhow::Result<RunningApp> {
         restart: restart_tx,
         forecast,
         devices,
+        meter,
+        meter_photos,
     });
     let (http_stop, http_stop_rx) = oneshot::channel::<()>();
     let http = tokio::spawn(async move {

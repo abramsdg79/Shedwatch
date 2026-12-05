@@ -62,6 +62,10 @@ pub struct AppState {
     pub forecast: std::sync::Arc<ForecastService>,
     /// The ESP32 devices and their firmware.
     pub devices: std::sync::Arc<crate::device::manager::DeviceManager>,
+    /// The prepaid meter view and checks.
+    pub meter: std::sync::Arc<crate::meter::service::MeterService>,
+    /// Where meter photos are kept: `<db dir>/meter-photos`.
+    pub meter_photos: std::path::PathBuf,
 }
 
 /// Every `/api` route is in exactly one group: `read` (behind the viewing
@@ -901,6 +905,11 @@ mod tests {
         let (restart_tx, restart_rx) = tokio::sync::mpsc::unbounded_channel();
         let forecast =
             ForecastService::new(Client::new(), effective.system.location.clone(), store.clone(), effective.system.clone());
+        let meter = std::sync::Arc::new(crate::meter::service::MeterService::new(
+            store.clone(),
+            effective.tariff.clone(),
+            effective.system.clone(),
+        ));
         let state = AppState {
             hub_tx: hub.tx,
             latest: hub.latest,
@@ -919,6 +928,8 @@ mod tests {
                 store.clone(),
                 crate::device::files::FirmwareFiles::new(dir.path().join("firmware")),
             ),
+            meter,
+            meter_photos: dir.path().join("meter-photos"),
         };
         let app = router(state.clone());
         Fx { app, state, store, writer, restart_rx, _dir: dir }

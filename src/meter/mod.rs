@@ -3,6 +3,7 @@
 pub mod alerts;
 pub mod forecast;
 pub mod ledger;
+pub mod service;
 pub mod vouchers;
 
 use serde::{Deserialize, Serialize};

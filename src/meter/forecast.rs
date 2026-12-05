@@ -5,6 +5,7 @@
 //! (never below 1) and gaps widen only the low side.
 
 use chrono::{DateTime, Local, Timelike};
+use serde::{Serialize, Serializer};
 
 use crate::aggregate::Sample;
 use crate::energy::Day;
@@ -19,7 +20,7 @@ use crate::reports::local_midnights;
 const DAY_MS: f64 = 86_400_000.0;
 
 /// How the meter's count compares with the inverter's import.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Factor {
     /// Import-weighted mean of meter kWh / inverter kWh; `None` without usable intervals.
     pub value: Option<f64>,
@@ -58,7 +59,7 @@ pub fn factor(intervals: &[Interval]) -> Factor {
 }
 
 /// Daily rates (kWh), already multiplied by the scale they were asked for.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Rates {
     pub typical_kwh_day: f64,
     pub worst_kwh_day: f64,
@@ -112,7 +113,7 @@ pub fn default_floor(worst_kwh_day: f64) -> f64 {
     (FLOOR_DAYS * worst_kwh_day / FLOOR_ROUND_KWH).ceil() * FLOOR_ROUND_KWH
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Estimate {
     pub ts_ms: i64,
     /// Balance with import scaled by the factor, gaps filled typically.
@@ -241,17 +242,31 @@ pub fn series(
     out
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Forecast {
     pub floor_kwh: f64,
     /// The floor is the default (no floor set).
     pub floor_default: bool,
     /// Days until `mid` reaches the floor at the typical rate (negative: below it).
+    /// Infinite without use; serialized as `null` then.
+    #[serde(serialize_with = "finite_or_null")]
     pub typical_days: f64,
     /// Days until `low` reaches the floor at the worst rate (negative: below it).
+    #[serde(serialize_with = "finite_or_null")]
     pub pess_days: f64,
+    /// `i64::MAX` when never reached; serialized as `null` then.
+    #[serde(serialize_with = "ms_or_null")]
     pub typical_at_ms: i64,
+    #[serde(serialize_with = "ms_or_null")]
     pub pess_at_ms: i64,
+}
+
+fn finite_or_null<S: Serializer>(v: &f64, s: S) -> Result<S::Ok, S::Error> {
+    if v.is_finite() { s.serialize_f64(*v) } else { s.serialize_none() }
+}
+
+fn ms_or_null<S: Serializer>(v: &i64, s: S) -> Result<S::Ok, S::Error> {
+    if *v == i64::MAX { s.serialize_none() } else { s.serialize_i64(*v) }
 }
 
 /// Days from `bal` down to `floor` at `rate` per day. Without any use the
