@@ -30,6 +30,29 @@ fn through_blocks(mut used: f64, mut kwh: f64, t: &Tariff) -> f64 {
     cost
 }
 
+/// kWh bought with `rand` (excl. VAT) after `used` kWh this month: the
+/// inverse of `through_blocks`.
+pub fn kwh_for(mut used: f64, mut rand: f64, t: &Tariff) -> f64 {
+    let mut kwh = 0.0;
+    let mut floor = 0.0;
+    for (i, &(size, price)) in t.blocks.iter().enumerate() {
+        if rand <= 0.0 {
+            break;
+        }
+        let last = i == t.blocks.len() - 1;
+        let ceil = if last { f64::INFINITY } else { floor + size };
+        let room = (ceil - used.max(floor)).max(0.0);
+        if room > 0.0 && price > 0.0 {
+            let take = if last { rand / price } else { (rand / price).min(room) };
+            kwh += take;
+            rand -= take * price;
+            used += take;
+        }
+        floor = ceil;
+    }
+    kwh
+}
+
 /// Energy cost incl. VAT per `(local date, kWh)` day. Days must be in date
 /// order and include every earlier day of their month that is wanted in the
 /// block position: it carries across days and resets when the month changes.
@@ -78,6 +101,14 @@ mod tests {
     fn close(a: Option<f64>, b: f64) {
         let a = a.expect("priced");
         assert!((a - b).abs() < 1e-6, "{a} vs {b}");
+    }
+
+    #[test]
+    fn kwh_for_inverts_blocks() {
+        for used in [0.0, 300.0, 600.0] {
+            let kwh = kwh_for(used, 500.0, &t());
+            assert!((through_blocks(used, kwh, &t()) - 500.0).abs() < 1e-6, "used {used}");
+        }
     }
 
     #[test]
