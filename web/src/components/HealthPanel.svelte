@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte'
   import { api } from '../lib/api'
-  import { MAX_EVENTS, clockDrift, driftText, eventCount, extremesPartialSince, faultCodes, faultHex, sparkSegments, stateName } from '../lib/health'
+  import { MAX_EVENTS, clockDrift, clockRead, driftText, eventCount, extremesPartialSince, faultCodes, faultHex, sparkSegments, stateName } from '../lib/health'
   import { live } from '../lib/live.svelte'
   import { clock } from '../lib/runtime'
   import type { Health, MinMax, Sample, SettingsSnapshot } from '../lib/types'
@@ -75,6 +75,8 @@
 
   const r = $derived(live.reading)
   const drift = $derived(snapshot?.clock ? clockDrift(snapshot.clock, snapshot.ts_ms) : NaN)
+  // The inverter's full date and time, shown only when it is off.
+  const read = $derived(snapshot?.clock && Math.abs(drift) > 60 ? clockRead(snapshot.clock, snapshot.ts_ms) : null)
 
   const fix = (v: number | null | undefined, d: number, unit: string) =>
     v == null || !Number.isFinite(v) ? '—' : `${v.toFixed(d)}${unit}`
@@ -141,7 +143,7 @@
 
   {#if snapshot?.clock && Number.isFinite(drift)}
     <p class="clockline" class:off={Math.abs(drift) > 60}>
-      Inverter clock <b>{driftText(drift)}</b>; the time slots run on the inverter's clock.
+      Inverter clock <b>{driftText(drift)}</b>{#if read}&nbsp;({read}){/if}; the time slots run on the inverter's clock.
     </p>
   {/if}
 

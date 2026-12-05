@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { clockDrift, eventCount, extremesPartialSince, driftText, faultCodes, sparkSegments, stateName } from './health'
+import { clockDrift, clockRead, eventCount, extremesPartialSince, driftText, faultCodes, sparkSegments, stateName } from './health'
 
 describe('clockDrift', () => {
   it('reads the clock as local time, inverter minus real', () => {
@@ -25,6 +25,20 @@ describe('driftText', () => {
   })
   it('uses hours for large drift', () => {
     expect(driftText(-2 * 3600)).toBe('2 h slow')
+  })
+})
+
+describe('clockRead', () => {
+  it("gives the inverter's full date and time, and the real time it was read", () => {
+    const real = new Date(2026, 10, 17, 14, 51, 35).getTime()
+    expect(clockRead('2026-11-17T14:42:05', real)).toBe('it read Tue 17 Nov 2026, 14:42:05 at 14:51:35')
+  })
+  it('gives the real date too when the inverter is on another day', () => {
+    const real = new Date(2026, 10, 17, 0, 5, 0).getTime()
+    expect(clockRead('2026-11-16T23:50:00', real)).toBe('it read Mon 16 Nov 2026, 23:50:00 at Tue 17 Nov 2026, 00:05:00')
+  })
+  it('is null for a string it cannot read', () => {
+    expect(clockRead('nonsense', 0)).toBeNull()
   })
 })
 

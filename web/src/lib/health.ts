@@ -11,6 +11,28 @@ export function clockDrift(clock: string, snapshotMs: number): number {
   return Math.round((t - snapshotMs) / 1000)
 }
 
+const DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat']
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']
+const two = (n: number) => String(n).padStart(2, '0')
+const dateText = (d: Date) => `${DAYS[d.getDay()]} ${d.getDate()} ${MONTHS[d.getMonth()]} ${d.getFullYear()}`
+const timeText = (d: Date) => `${two(d.getHours())}:${two(d.getMinutes())}:${two(d.getSeconds())}`
+
+/**
+ * What the inverter's clock read and the real time it was read:
+ * "it read Tue 17 Nov 2026, 14:42:05 at 14:51:35", with the real date too
+ * when the two are on different days. The inverter's own figures are shown
+ * as they are (no time zone applied). Null if `clock` can't be read.
+ */
+export function clockRead(clock: string, snapshotMs: number): string | null {
+  const m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})$/.exec(clock)
+  if (!m) return null
+  const [y, mo, d, h, mi, s] = m.slice(1).map(Number)
+  const inv = new Date(y, mo - 1, d)
+  const real = new Date(snapshotMs)
+  const at = dateText(real) === dateText(inv) ? timeText(real) : `${dateText(real)}, ${timeText(real)}`
+  return `it read ${dateText(inv)}, ${two(h)}:${two(mi)}:${two(s)} at ${at}`
+}
+
 /** "9 min slow", "2 min fast", "2 h slow"; "on time" within ±60 s. */
 export function driftText(s: number): string {
   if (Math.abs(s) <= 60) return 'on time'
