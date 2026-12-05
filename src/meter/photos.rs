@@ -6,10 +6,16 @@
 
 use std::io::Write;
 use std::path::Path;
+use std::time::{Duration, SystemTime};
 
 use anyhow::Context;
 
 use crate::meter::PHOTO_MAX_BYTES;
+
+/// An unattached photo older than this is removed by `sweep`.
+pub const UNATTACHED_MAX_AGE: Duration = Duration::from_secs(24 * 3600);
+/// No upload while this many unattached photos are waiting.
+pub const UNATTACHED_MAX: usize = 20;
 
 /// Why a photo was not saved.
 #[derive(Debug, PartialEq, thiserror::Error)]
@@ -123,6 +129,44 @@ pub fn remove(dir: &Path, name: &str) {
     }
 }
 
+/// Removes the photos no row refers to (`referenced` says) that were last
+/// modified more than `max_age` before `now`, and returns how many
+/// unreferenced photos remain. Only valid names of plain files are looked at;
+/// a missing folder has none.
+pub fn sweep(
+    dir: &Path,
+    max_age: Duration,
+    now: SystemTime,
+    referenced: impl Fn(&str) -> anyhow::Result<bool>,
+) -> anyhow::Result<usize> {
+    let rd = match std::fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(e).with_context(|| format!("listing {}", dir.display())),
+    };
+    let mut waiting = 0;
+    for f in rd {
+        let f = f?;
+        let Some(name) = f.file_name().to_str().map(str::to_owned) else { continue };
+        if !valid_name(&name) {
+            continue;
+        }
+        let meta = std::fs::symlink_metadata(f.path())?;
+        if !meta.is_file() || referenced(&name)? {
+            continue;
+        }
+        // A time in the future (clock change) counts as fresh.
+        let age = now.duration_since(meta.modified()?).unwrap_or_default();
+        if age > max_age {
+            remove(dir, &name);
+            tracing::info!(photo = name, "unattached meter photo removed");
+        } else {
+            waiting += 1;
+        }
+    }
+    Ok(waiting)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -188,5 +232,28 @@ mod tests {
         let name = format!("{}.jpg", "a".repeat(32));
         std::os::unix::fs::symlink(t.path().join("secret"), t.path().join(&name)).unwrap();
         assert!(read(t.path(), &name).unwrap().is_none());
+    }
+
+    #[test]
+    fn sweep_removes_old_unreferenced_only() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path();
+        let old = save(dir, JPEG).unwrap();
+        let old_kept = save(dir, JPEG).unwrap();
+        let fresh = save(dir, JPEG).unwrap();
+        let now = SystemTime::now();
+        let two_days_ago = now - Duration::from_secs(48 * 3600);
+        for n in [&old, &old_kept] {
+            std::fs::File::options().write(true).open(dir.join(n)).unwrap().set_modified(two_days_ago).unwrap();
+        }
+        // Not ours: never touched.
+        std::fs::write(dir.join("other.jpg"), b"x").unwrap();
+        std::fs::File::options().write(true).open(dir.join("other.jpg")).unwrap().set_modified(two_days_ago).unwrap();
+        let waiting = sweep(dir, UNATTACHED_MAX_AGE, now, |n| Ok(n == old_kept)).unwrap();
+        assert_eq!(waiting, 1);
+        assert!(!dir.join(&old).exists());
+        assert!(dir.join(&old_kept).exists() && dir.join(&fresh).exists() && dir.join("other.jpg").exists());
+        assert_eq!(sweep(&dir.join("missing"), UNATTACHED_MAX_AGE, now, |_| Ok(false)).unwrap(), 0);
+        assert!(sweep(dir, UNATTACHED_MAX_AGE, now, |_| anyhow::bail!("db")).is_err());
     }
 }

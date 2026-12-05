@@ -149,6 +149,8 @@ async fn rejects_bad_entries() {
         json!({"ts_ms": now_ms() - 60_000, "kind": "reading", "balance_kwh": 1.0, "voucher_id": loaded}),
     ];
     cases.push(json!({"ts_ms": now_ms() - 60_000, "kind": "nope", "balance_kwh": 1.0}));
+    // The schema refuses it; the API must say 400, not 500.
+    cases.push(json!({"ts_ms": now_ms() - 60_000, "kind": "reading", "balance_kwh": 1.0, "loaded_kwh": 5.0}));
     // More than a year ago; a note over 500 characters.
     cases.push(json!({"ts_ms": now_ms() - 366 * 86_400_000, "kind": "reading", "balance_kwh": 1.0}));
     cases.push(json!({"ts_ms": now_ms() - 60_000, "kind": "reading", "balance_kwh": 1.0, "note": "é".repeat(501)}));
@@ -408,4 +410,33 @@ async fn edit_replacing_a_photo_removes_the_old_one() {
     let r = send(&f.app, "PUT", &format!("/api/meter/vouchers/{v}"), Some(with(voucher(None), &c)), Some(&admin), true).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
     assert!(!dir.join(&b).exists() && dir.join(&c).exists());
+}
+
+#[tokio::test]
+async fn too_many_unattached_photos_is_429() {
+    let f = fx();
+    let (_, user) = locked(&f).await;
+    let names: Vec<String> = {
+        let mut v = Vec::new();
+        for _ in 0..crate::meter::photos::UNATTACHED_MAX {
+            v.push(upload(&f, Some(&user), JPEG).await);
+        }
+        v
+    };
+    let (status, _, _, body) = raw(&f, "POST", "/api/meter/photos", Some(&user), Some("image/jpeg"), JPEG.to_vec()).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    let v: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["error"], "too many photos waiting to be attached; save or discard them first");
+    // Attaching one makes room.
+    let mut b = reading(50.0);
+    b["photo"] = json!(names[0]);
+    id_of(&send(&f.app, "POST", "/api/meter/entries", Some(b), Some(&user), true).await);
+    upload(&f, Some(&user), JPEG).await;
+    // An unattached photo over a day old is swept by the next upload.
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(25 * 3600);
+    let path = f.state.meter_photos.join(&names[1]);
+    std::fs::File::options().write(true).open(&path).unwrap().set_modified(old).unwrap();
+    upload(&f, Some(&user), JPEG).await;
+    assert!(!path.exists());
+    assert!(f.state.meter_photos.join(&names[0]).exists());
 }

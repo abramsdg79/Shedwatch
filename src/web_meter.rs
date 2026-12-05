@@ -12,6 +12,7 @@
 #![allow(clippy::result_large_err)]
 
 use std::path::Path as FsPath;
+use std::time::SystemTime;
 
 use axum::Json;
 use axum::extract::{Path, Request, State};
@@ -51,6 +52,8 @@ const ALREADY_LOADED: &str = "this voucher has already been loaded";
 const VOUCHER_LOADED: &str = "this voucher was loaded; delete the top-up first";
 const BAD_TOKEN: &str = "token must be 20 digits";
 const BAD_DAYS: &str = "remind_days must be above 0 and below warn_days, and warn_days at most 30";
+const TOO_MANY_PHOTOS: &str = "too many photos waiting to be attached; save or discard them first";
+const READING_LOADED: &str = "a reading can't have loaded_kwh";
 const BAD_FLOOR: &str = "floor_kwh must be from 0 to 2000";
 
 type Reply = Result<Response, Response>;
@@ -113,6 +116,7 @@ fn check_entry(e: &NewEntry, now_ms: i64) -> Result<(), Response> {
     match e.kind {
         EntryKind::Reading if e.balance_kwh.is_none() => return Err(bad_request(NO_BALANCE)),
         EntryKind::Reading if e.voucher_id.is_some() => return Err(bad_request(READING_VOUCHER)),
+        EntryKind::Reading if e.loaded_kwh.is_some() => return Err(bad_request(READING_LOADED)),
         EntryKind::Topup if e.loaded_kwh.is_none() => return Err(bad_request(NO_LOADED)),
         _ => {}
     }
@@ -348,12 +352,18 @@ pub(crate) async fn voucher_remove(State(s): State<AppState>, Path(id): Path<Str
     Ok(ok())
 }
 
-/// A JPEG as `image/jpeg`. 201 `{"name"}`.
+/// A JPEG as `image/jpeg`. 201 `{"name"}`. Unattached photos over a day old
+/// are removed first; 429 while `UNATTACHED_MAX` unattached ones are waiting.
 pub(crate) async fn photo_add(State(s): State<AppState>, req: Request) -> Reply {
     guard_content(req.headers(), "image/jpeg")?;
     let body = read_body(req, &PhotoRefused::TooLarge.to_string()).await?;
     let dir = s.meter_photos.clone();
-    let name = db(&s, move |_| {
+    let name = db(&s, move |st| {
+        let waiting =
+            photos::sweep(&dir, photos::UNATTACHED_MAX_AGE, SystemTime::now(), |n| st.meter_photo_referenced(n))?;
+        if waiting >= photos::UNATTACHED_MAX {
+            return Ok(Err(api_error(StatusCode::TOO_MANY_REQUESTS, TOO_MANY_PHOTOS)));
+        }
         Ok(match photos::save(&dir, &body) {
             Ok(name) => Ok(name),
             Err(e) => match e.downcast_ref::<PhotoRefused>() {

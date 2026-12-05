@@ -403,6 +403,15 @@ pub async fn start(cfg: Config) -> anyhow::Result<RunningApp> {
     // Next to the database (as the firmware folder), never in its backups; 0700.
     let meter_photos = cfg.storage.path.parent().unwrap_or(std::path::Path::new("")).join("meter-photos");
     crate::meter::photos::ensure_dir(&meter_photos).context("creating the meter photo folder")?;
+    let swept = crate::meter::photos::sweep(
+        &meter_photos,
+        crate::meter::photos::UNATTACHED_MAX_AGE,
+        std::time::SystemTime::now(),
+        |n| store.meter_photo_referenced(n),
+    );
+    if let Err(e) = swept {
+        tracing::warn!("removing unattached meter photos failed: {e:#}");
+    }
     // Sections saved in the app replace those of the file; the env webhook wins.
     let mut cfg = cfg;
     let rows = store.get_overrides().unwrap_or_else(|e| {
