@@ -129,12 +129,20 @@ export function factorNotice(f: MeterFactor): string | null {
   return null
 }
 
-/** A number input's value (Svelte binds a number, or null when empty): null when empty,
- *  undefined when it is not a number of 0 or more. */
+/** A stored number as the text a form field starts with: '' when there is none. */
+export function numText(v: number | null | undefined): string {
+  return v === null || v === undefined ? '' : String(v)
+}
+
+/** A typed number (a bound number, or text with "," or "." as the decimal mark): null when
+ *  empty, undefined when it is not a number of 0 or more. */
 export function numberField(v: number | string | null | undefined): number | null | undefined {
   if (v === null || v === undefined || (typeof v === 'string' && !v.trim())) return null
-  const n = typeof v === 'number' ? v : Number(v)
-  return Number.isFinite(n) && n >= 0 ? n : undefined
+  if (typeof v === 'number') return Number.isFinite(v) && v >= 0 ? v : undefined
+  // typed text: spaces between digit groups, then one decimal mark, "," or "."
+  const s = v.replace(/\s/g, '')
+  if (!/^\d*[.,]?\d*$/.test(s) || !/\d/.test(s)) return undefined
+  return Number(s.replace(',', '.'))
 }
 
 /** The form's time after a photo is picked. A recent EXIF time is applied. Without one, a

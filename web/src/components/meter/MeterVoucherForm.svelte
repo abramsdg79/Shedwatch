@@ -1,6 +1,6 @@
 <script lang="ts">
   import { untrack } from 'svelte'
-  import { maskedOrFull, numberField, timeAfterPhoto } from '../../lib/meter'
+  import { maskedOrFull, numberField, numText, timeAfterPhoto } from '../../lib/meter'
   import { meterStore } from '../../lib/meter.svelte'
   import { meterApi } from '../../lib/meterApi'
   import { parseLocalInput, toLocalInput } from '../../lib/range'
@@ -21,10 +21,10 @@
   /** The user changed the time by hand: a photo without a time must not replace it. */
   let timeSet = false
   let vendor = $state(v0?.vendor ?? '')
-  let amount = $state<number | null>(v0?.amount_rand ?? null)
-  let kwh = $state<number | null>(v0?.kwh ?? null)
-  let service = $state<number | null>(v0?.service_rand ?? null)
-  let other = $state<number | null>(v0?.other_rand ?? null)
+  let amount = $state(numText(v0?.amount_rand))
+  let kwh = $state(numText(v0?.kwh))
+  let service = $state(numText(v0?.service_rand))
+  let other = $state(numText(v0?.other_rand))
   let token = $state(maskedOrFull(v0?.token ?? null))
   let note = $state(v0?.note ?? '')
   let picked = $state<PickedPhoto | null>(null)
@@ -119,19 +119,19 @@
       <div class="pair">
         <label>
           Amount paid (R)
-          <input type="number" inputmode="decimal" step="any" min="0" bind:value={amount} />
+          <input type="text" inputmode="decimal" autocomplete="off" bind:value={amount} />
         </label>
         <label>
           kWh on the voucher
-          <input type="number" inputmode="decimal" step="any" min="0" bind:value={kwh} />
+          <input type="text" inputmode="decimal" autocomplete="off" bind:value={kwh} />
         </label>
         <label>
           Service charge (R)
-          <input type="number" inputmode="decimal" step="any" min="0" bind:value={service} />
+          <input type="text" inputmode="decimal" autocomplete="off" bind:value={service} />
         </label>
         <label>
           Other charges (R)
-          <input type="number" inputmode="decimal" step="any" min="0" bind:value={other} />
+          <input type="text" inputmode="decimal" autocomplete="off" bind:value={other} />
         </label>
       </div>
       <label>

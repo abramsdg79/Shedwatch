@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { defaultFloor, validMeterSettings } from '../../lib/meter'
+  import { defaultFloor, numText, validMeterSettings } from '../../lib/meter'
   import { meterStore } from '../../lib/meter.svelte'
   import { meterApi } from '../../lib/meterApi'
 
@@ -7,7 +7,7 @@
 
   const view = $derived(meterStore.view)
   let enabled = $state(true)
-  let floor = $state<number | null>(null)
+  let floor = $state('')
   let warnDays = $state(7)
   let remindDays = $state(3)
   let loaded = false
@@ -21,7 +21,7 @@
     if (!s || loaded) return
     loaded = true
     enabled = s.enabled
-    floor = s.floor_kwh
+    floor = numText(s.floor_kwh)
     warnDays = s.warn_days
     remindDays = s.remind_days
   })
@@ -65,7 +65,7 @@
         <label class="check"><input type="checkbox" bind:checked={enabled} /> Track the prepaid meter</label>
       </div>
       <div class="grid">
-        <label>Floor (kWh) <input type="number" min="0" max="2000" step="any" bind:value={floor} {placeholder} /></label>
+        <label>Floor (kWh) <input type="text" inputmode="decimal" autocomplete="off" bind:value={floor} {placeholder} /></label>
         <label>Warning days <input type="number" min="0.1" max="30" step="any" bind:value={warnDays} /></label>
         <label>Reminder days <input type="number" min="0.1" max="30" step="any" bind:value={remindDays} /></label>
       </div>

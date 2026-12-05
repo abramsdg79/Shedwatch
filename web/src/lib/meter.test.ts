@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { daysText, entryKwhError, readingPrompt, factorNotice, fitWithin, maskedOrFull, numberField, timeAfterPhoto, photoTime, saveWarning, serviceText, tariffText, tileTone, validMeterSettings, defaultFloor } from './meter'
+import { daysText, entryKwhError, readingPrompt, factorNotice, fitWithin, maskedOrFull, numberField, numText, timeAfterPhoto, photoTime, saveWarning, serviceText, tariffText, tileTone, validMeterSettings, defaultFloor } from './meter'
 import type { MeterCheck, MeterForecast, MeterStage, MeterVoucherView, MeterView, VoucherCheck } from './types'
 
 const NOW = new Date(2026, 11, 5, 18, 0).getTime()
@@ -194,6 +194,15 @@ describe('factorNotice', () => {
   })
 })
 
+describe('numText', () => {
+  it('starts a field empty, or with the stored number', () => {
+    expect(numText(null)).toBe('')
+    expect(numText(undefined)).toBe('')
+    expect(numText(79.04)).toBe('79.04')
+    expect(numText(0)).toBe('0')
+  })
+})
+
 describe('numberField', () => {
   it('takes a bound number or a string, empty as null and bad values as undefined', () => {
     expect(numberField(170)).toBe(170)
@@ -204,6 +213,22 @@ describe('numberField', () => {
     expect(numberField(-1)).toBeUndefined()
     expect(numberField('abc')).toBeUndefined()
     expect(numberField(NaN)).toBeUndefined()
+  })
+  it('takes a comma or a point as the decimal mark', () => {
+    expect(numberField('79,04')).toBe(79.04)
+    expect(numberField('79.04')).toBe(79.04)
+    expect(numberField(' 79,04 ')).toBe(79.04)
+    expect(numberField('1 500,50')).toBe(1500.5)
+    expect(numberField(',5')).toBe(0.5)
+    expect(numberField('80')).toBe(80)
+  })
+  it('refuses a number it cannot read one way only', () => {
+    expect(numberField('1,234.5')).toBeUndefined()
+    expect(numberField('1.234,5')).toBeUndefined()
+    expect(numberField('1,2,3')).toBeUndefined()
+    expect(numberField('79,04kWh')).toBeUndefined()
+    expect(numberField('-5')).toBeUndefined()
+    expect(numberField('1e3')).toBeUndefined()
   })
 })
 

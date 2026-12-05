@@ -1,6 +1,6 @@
 <script lang="ts">
   import { untrack } from 'svelte'
-  import { entryKwhError, numberField, saveWarning, timeAfterPhoto } from '../../lib/meter'
+  import { entryKwhError, numberField, numText, saveWarning, timeAfterPhoto } from '../../lib/meter'
   import { meterStore } from '../../lib/meter.svelte'
   import { meterApi } from '../../lib/meterApi'
   import { parseLocalInput, toLocalInput } from '../../lib/range'
@@ -24,9 +24,9 @@
   let timeSource = $state<'photo' | 'check' | null>(null)
   /** The user changed the time by hand: a photo without a time must not replace it. */
   let timeSet = false
-  let balance = $state<number | null>(init.entry?.balance_kwh ?? null)
-  let loaded = $state<number | null>(init.entry?.loaded_kwh ?? init.voucher?.kwh ?? null)
-  let amount = $state<number | null>(init.entry?.amount_rand ?? null)
+  let balance = $state(numText(init.entry?.balance_kwh))
+  let loaded = $state(numText(init.entry?.loaded_kwh ?? init.voucher?.kwh))
+  let amount = $state(numText(init.entry?.amount_rand))
   let note = $state(init.entry?.note ?? '')
   let picked = $state<PickedPhoto | null>(null)
   let photoName = $state<string | null>(init.entry?.photo ?? null)
@@ -135,20 +135,20 @@
       {#if kind === 'reading'}
         <label>
           Balance on the meter (kWh)
-          <input type="number" inputmode="decimal" step="any" min="0" bind:value={balance} required />
+          <input type="text" inputmode="decimal" autocomplete="off" bind:value={balance} required />
         </label>
       {:else}
         <label>
           kWh loaded
-          <input type="number" inputmode="decimal" step="any" min="0" bind:value={loaded} required />
+          <input type="text" inputmode="decimal" autocomplete="off" bind:value={loaded} required />
         </label>
         <label>
           Balance after loading (kWh, optional)
-          <input type="number" inputmode="decimal" step="any" min="0" bind:value={balance} />
+          <input type="text" inputmode="decimal" autocomplete="off" bind:value={balance} />
         </label>
         <label>
           Amount paid (R, optional)
-          <input type="number" inputmode="decimal" step="any" min="0" bind:value={amount} />
+          <input type="text" inputmode="decimal" autocomplete="off" bind:value={amount} />
         </label>
       {/if}
       <label>
