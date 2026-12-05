@@ -32,7 +32,8 @@ pub struct Gap {
 pub struct Usage {
     /// Import, gap fills included.
     pub kwh: f64,
-    /// How much more the gaps could have used: Σ (`worst_kwh` − `filled_kwh`).
+    /// How much more the gaps could have used: Σ (`worst_kwh` − `filled_kwh`),
+    /// plus any fill taken back from a gap that straddles `from_s`.
     pub widen_kwh: f64,
     pub gaps: Vec<Gap>,
 }
@@ -112,7 +113,9 @@ fn filled(from: i64, to: i64, p: &Profile) -> Gap {
 /// counting). A gap across local dates loses the import from the last sample
 /// to the local midnight, which is filled from `p`; so is a stretch with no
 /// sample at all (before the first sample with no baseline, or after the last
-/// one until `to_s`). Fills never reach before `from_s`.
+/// one until `to_s`). Fills never reach before `from_s`. When a gap straddles
+/// `from_s`, what an earlier call ending at `from_s` filled for the same time
+/// is taken off the counter's rise and added to `widen_kwh` instead.
 pub fn used_between(samples: &[Sample], from_s: i64, to_s: i64, p: &Profile) -> Usage {
     let start = samples.partition_point(|s| s.ts <= from_s);
     let end = samples.partition_point(|s| s.ts <= to_s).max(start);
@@ -130,24 +133,37 @@ pub fn used_between(samples: &[Sample], from_s: i64, to_s: i64, p: &Profile) -> 
             Some(a) => {
                 let (before, now) = (a.day_grid_import_kwh as f64, b.day_grid_import_kwh as f64);
                 let rise = if now >= before { now - before } else { now };
-                let gap_from = a.ts.max(from_s);
                 if b.ts - a.ts <= GAP_S {
                     u.kwh += rise;
-                } else if local(a.ts).date_naive() == local(b.ts).date_naive() {
-                    u.kwh += rise;
-                    add(&mut u, Gap { from_s: gap_from, to_s: b.ts, filled_kwh: 0.0, worst_kwh: 0.0 });
-                } else {
-                    // The counter restarted at b's midnight: it holds only what came after.
-                    u.kwh += now;
-                    let lost_to = midnight(local(b.ts).date_naive()).max(gap_from);
-                    add(&mut u, Gap { to_s: b.ts, ..filled(gap_from, lost_to, p) });
+                    prev = Some(b);
+                    continue;
                 }
+                let gap_from = a.ts.max(from_s);
+                let b_midnight = midnight(local(b.ts).date_naive());
+                let same_date = local(a.ts).date_naive() == local(b.ts).date_naive();
+                // The counter restarted at b's midnight: it holds only what came after.
+                let counted = if same_date { rise } else { now };
+                // A call ending at `from_s` (the interval before) filled
+                // `[a.ts, from_s)` as an open gap. The part of that the
+                // counter also holds is taken back so the two intervals don't
+                // both count it; it stays on the low side, as the counter may
+                // hold all of it.
+                let overlap_from = a.ts.max(b_midnight);
+                let credit = if from_s - a.ts > GAP_S && from_s > overlap_from {
+                    filled(overlap_from, from_s, p).filled_kwh.min(counted)
+                } else {
+                    0.0
+                };
+                u.kwh += counted - credit;
+                u.widen_kwh += credit;
+                let lost_to = if same_date { gap_from } else { b_midnight.max(gap_from) };
+                add(&mut u, Gap { to_s: b.ts, ..filled(gap_from, lost_to, p) });
             }
         }
         prev = Some(b);
     }
     match prev {
-        Some(last) if to_s - last.ts > GAP_S => add(&mut u, filled(last.ts.max(from_s), to_s, p)),
+        Some(last) if to_s > from_s && to_s - last.ts > GAP_S => add(&mut u, filled(last.ts.max(from_s), to_s, p)),
         Some(_) => {}
         None if to_s > from_s => add(&mut u, filled(from_s, to_s, p)),
         None => {}
@@ -355,6 +371,57 @@ mod tests {
         v.extend(points(&[(at(16, 10, 0, 30), 7.0)]));
         let u = used_between(&v, at(16, 9, 0, 0), at(16, 10, 0, 0), &flat(1000.0, 2000.0));
         assert!((u.kwh - 1.0).abs() < EPS && u.gaps.is_empty(), "{u:?}");
+    }
+
+    #[test]
+    fn anchor_inside_gap_not_double_counted() {
+        // Samples stop at 10:00 (2.0) and resume at 14:00 (6.0); an anchor at 12:00.
+        let p = flat(1000.0, 2000.0);
+        let mut v = ramp(at(16, 9, 0, 0), at(16, 10, 0, 0), 1.0, 2.0);
+        v.extend(points(&[(at(16, 14, 0, 0), 6.0)]));
+        // Interval k: 1.0 counted + 2.0 filled for 10:00–12:00.
+        let k = used_between(&v, at(16, 9, 0, 0), at(16, 12, 0, 0), &p);
+        assert!((k.kwh - 3.0).abs() < EPS, "{k:?}");
+        // Interval k+1: the 4.0 rise less the 2.0 interval k filled.
+        let k1 = used_between(&v, at(16, 12, 0, 0), at(16, 14, 0, 0), &p);
+        assert!((k1.kwh - 2.0).abs() < EPS, "{k1:?}");
+        // 10:00–14:00 over both: the real 4.0 rise, nothing extra.
+        assert!(((k.kwh - 1.0) + k1.kwh - 4.0).abs() < EPS);
+        // The low side still allows for the whole rise after the anchor.
+        assert!((k1.widen_kwh - 2.0).abs() < EPS, "{k1:?}");
+        assert_eq!((k1.gaps[0].from_s, k1.gaps[0].to_s), (at(16, 12, 0, 0), at(16, 14, 0, 0)));
+    }
+
+    #[test]
+    fn anchor_inside_midnight_gap_not_double_counted() {
+        // Samples stop at 22:00 (9.0) and resume at 06:00 (3.0 since midnight).
+        let p = flat(1000.0, 2000.0);
+        let v = points(&[(at(16, 22, 0, 0), 9.0), (at(17, 6, 0, 0), 3.0)]);
+        // Whole stretch with no anchor: 2.0 filled to midnight + 3.0 counted.
+        let whole = used_between(&v, at(16, 22, 0, 0), at(17, 6, 0, 0), &p).kwh;
+        assert!((whole - 5.0).abs() < EPS, "{whole}");
+        // Anchor at 02:00, after b's midnight: k fills 22:00–02:00 (4.0);
+        // k+1 takes the 00:00–02:00 fill (2.0) off the counter's 3.0.
+        let k = used_between(&v, at(16, 22, 0, 0), at(17, 2, 0, 0), &p);
+        let k1 = used_between(&v, at(17, 2, 0, 0), at(17, 6, 0, 0), &p);
+        assert!((k.kwh - 4.0).abs() < EPS && (k1.kwh - 1.0).abs() < EPS, "{k:?} {k1:?}");
+        assert!((k1.widen_kwh - 2.0).abs() < EPS, "{k1:?}");
+        // Anchor at 23:00, before b's midnight: k fills 22:00–23:00 (1.0);
+        // k+1 fills 23:00–00:00 (1.0) and counts 3.0, taking nothing back.
+        let k = used_between(&v, at(16, 22, 0, 0), at(16, 23, 0, 0), &p);
+        let k1 = used_between(&v, at(16, 23, 0, 0), at(17, 6, 0, 0), &p);
+        assert!((k.kwh - 1.0).abs() < EPS && (k1.kwh - 4.0).abs() < EPS, "{k:?} {k1:?}");
+    }
+
+    #[test]
+    fn same_ts_anchors_have_no_gap() {
+        // The last sample is long before both anchors, which share a ts.
+        let v = points(&[(at(16, 8, 0, 0), 1.0)]);
+        let u = used_between(&v, at(16, 12, 0, 0), at(16, 12, 0, 0), &flat(1000.0, 2000.0));
+        assert!(u.gaps.is_empty() && u.kwh == 0.0, "{u:?}");
+        let t = at(16, 12, 0, 0);
+        let l = build(&[reading(1, t, 170.0), reading(2, t, 170.0)], &v, &flat(1000.0, 2000.0));
+        assert!(!only_check(&l).gap);
     }
 
     // ---- checks ----
