@@ -47,7 +47,25 @@ describe('summarise', () => {
     expect(s.importDark).toBe(8)
   })
   it('data quality counts full days', () => {
-    expect(dataQuality([day(), day({ coverage: 0.4 }), day({ coverage: 0 })])).toEqual({ withData: 2, full: 1, enough: false })
+    expect(dataQuality([day(), day({ coverage: 0.4 }), day({ coverage: 0 })], 86_400)).toEqual({ withData: 2, full: 1, enough: false })
+  })
+  it('leaves out the day still in progress', () => {
+    // 7d range: six finished full days, then today (so far) at 40%.
+    const days = [...Array.from({ length: 6 }, (_, i) => day({ start: i * 86_400, end: (i + 1) * 86_400 })),
+      day({ start: 6 * 86_400, end: 7 * 86_400, coverage: 0.4 })]
+    expect(dataQuality(days, 6.5 * 86_400)).toEqual({ withData: 6, full: 6, enough: true })
+  })
+  it('a finished range shorter than a week is enough when every day is full', () => {
+    const days = Array.from({ length: 3 }, (_, i) => day({ start: i * 86_400, end: (i + 1) * 86_400 }))
+    expect(dataQuality(days, 10 * 86_400).enough).toBe(true)
+    expect(dataQuality([...days.slice(0, 2), day({ start: 2 * 86_400, end: 3 * 86_400, coverage: 0.5 })], 10 * 86_400).enough).toBe(false)
+  })
+  it('a range of only today is not enough', () => {
+    expect(dataQuality([day({ coverage: 0.5 })], 43_200).enough).toBe(false)
+  })
+  it('a long range still needs a week of full days', () => {
+    const days = Array.from({ length: 30 }, (_, i) => day({ start: i * 86_400, end: (i + 1) * 86_400, coverage: i < 25 ? 0 : 1 }))
+    expect(dataQuality(days, 30 * 86_400)).toEqual({ withData: 5, full: 5, enough: false })
   })
 })
 

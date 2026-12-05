@@ -10,7 +10,9 @@
   // under the new range's label. A failed refresh of the same range keeps the
   // figures but still shows the banner.
   const data = $derived(energyData.data)
-  const quality = $derived(dataQuality(data?.days ?? []))
+  // Taken when the data arrives (each load or refresh), not ticking: the day
+  // in progress is left out of the count.
+  const quality = $derived(dataQuality(data?.days ?? [], Date.now() / 1000))
   const nights = $derived(usableNights(data?.nights ?? []).length)
 </script>
 

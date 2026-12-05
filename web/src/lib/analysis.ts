@@ -54,11 +54,18 @@ export function dayEdges(r: EnergyRange, now: number): number[] {
   )
 }
 
-/** Days with any data, and how many of them are full. */
-export function dataQuality(days: EnergyDay[]): { withData: number; full: number; enough: boolean } {
-  const withData = days.filter((d) => d.coverage > 0).length
-  const full = days.filter((d) => d.coverage >= FULL_DAY).length
-  return { withData, full, enough: full >= ENOUGH_DAYS }
+/**
+ * Finished days with any data, and how many of them are full. The day still
+ * in progress (`end` after `now`, unix seconds) is left out: it cannot be full
+ * yet, so counting it would keep the 7d range (six days plus today) short of
+ * ENOUGH_DAYS all day. Enough is ENOUGH_DAYS full days, or every finished day
+ * when the range holds fewer.
+ */
+export function dataQuality(days: EnergyDay[], now: number): { withData: number; full: number; enough: boolean } {
+  const ended = days.filter((d) => d.end <= now)
+  const withData = ended.filter((d) => d.coverage > 0).length
+  const full = ended.filter((d) => d.coverage >= FULL_DAY).length
+  return { withData, full, enough: ended.length > 0 && full >= Math.min(ENOUGH_DAYS, ended.length) }
 }
 
 export interface Summary {
