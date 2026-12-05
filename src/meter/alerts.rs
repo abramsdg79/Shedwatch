@@ -58,31 +58,37 @@ pub fn step(prev: &AlertState, i: &AlertInput) -> (AlertState, Option<Event>) {
         prev.stage.max(target)
     };
 
+    // An entry re-arms: what was sent counts only up to the new stage, so a
+    // fresh fall below the floor after a small top-up is sent at once.
+    let sent = if new_entry { prev.sent.min(stage) } else { prev.sent };
+
     let due = now.time() >= i.summary_at && prev.last_sent_day != Some(today);
-    let kind = if stage == Stage::BelowFloor && prev.sent < Stage::BelowFloor {
+    let kind = if stage == Stage::BelowFloor && sent < Stage::BelowFloor {
         Some(EventKind::MeterBelowFloor)
     } else {
         let daily = if due {
             match stage {
                 Stage::Reminding => Some(EventKind::MeterReminder),
                 Stage::BelowFloor => Some(EventKind::MeterBelowFloor),
-                Stage::Warned if prev.sent < Stage::Warned => Some(EventKind::MeterLow),
+                Stage::Warned if sent < Stage::Warned => Some(EventKind::MeterLow),
                 _ => None,
             }
         } else {
             None
         };
+        // The checks run in order and the first that gives an event wins: a due
+        // summary with nothing to say does not swallow the OK.
         daily.or_else(|| (clear && new_entry && prev.stage > Stage::Quiet).then_some(EventKind::MeterOk))
     };
 
     let mut next = AlertState {
         stage,
-        sent: prev.sent,
+        sent,
         last_sent_day: prev.last_sent_day,
         armed_entry: i.latest_entry,
     };
     if kind.is_some() {
-        next.sent = prev.sent.max(stage);
+        next.sent = sent.max(stage);
         next.last_sent_day = Some(today);
     }
     if stage == Stage::Quiet {
@@ -322,13 +328,39 @@ mod tests {
         assert_eq!(s1.sent, Stage::Quiet);
         assert_eq!(kind(&e1), Some(EventKind::MeterOk));
         assert_eq!(text(&e1), "Prepaid meter back above the warning level: about 400 kWh, 15 days to the floor.");
-        // After the summary time on a new day, the OK still goes out.
+        // After the summary time on a new day (the daily check is due but has
+        // nothing to send), the OK still goes out: the first event wins.
         let (s2, e2) = inp(400.0, 380.0, 15.0, 9.0, Some(2), "08:00").on_day(2, "08:00").run(&prev);
         assert_eq!(s2.stage, Stage::Quiet);
         assert_eq!(kind(&e2), Some(EventKind::MeterOk));
         // And only once.
         let (_, e3) = inp(400.0, 380.0, 15.0, 9.0, Some(2), "09:00").on_day(2, "09:00").run(&s2);
         assert_eq!(kind(&e3), None);
+    }
+
+    #[test]
+    fn below_floor_after_small_topup_is_immediate() {
+        let (s1, e1) = inp(110.0, 100.0, 1.0, -1.0, Some(1), "03:00").run(&AlertState::default());
+        assert_eq!(kind(&e1), Some(EventKind::MeterBelowFloor));
+        // A small top-up: not clear, stage Reminding, nothing sent.
+        let (s2, e2) = inp(150.0, 140.0, 5.0, 2.5, Some(2), "10:00").run(&s1);
+        assert_eq!(s2.stage, Stage::Reminding);
+        assert_eq!(s2.sent, Stage::Reminding);
+        assert_eq!(kind(&e2), None);
+        // Falls below the floor again the same day: sent at once.
+        let (s3, e3) = inp(110.0, 100.0, 1.0, -1.0, Some(2), "15:00").run(&s2);
+        assert_eq!(s3.stage, Stage::BelowFloor);
+        assert_eq!(kind(&e3), Some(EventKind::MeterBelowFloor));
+    }
+
+    #[test]
+    fn below_floor_never_clears_even_with_infinite_days() {
+        // low exactly on the floor with no worst-case use: both waits are +INF,
+        // which alone would count as clear.
+        let prev = state(Stage::Reminding, Stage::Reminding, 1, 1);
+        let (s, e) = inp(110.0, 105.0, f64::INFINITY, f64::INFINITY, Some(2), "12:00").run(&prev);
+        assert_eq!(s.stage, Stage::BelowFloor);
+        assert_eq!(kind(&e), Some(EventKind::MeterBelowFloor));
     }
 
     #[test]
