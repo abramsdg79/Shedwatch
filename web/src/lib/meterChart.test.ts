@@ -8,7 +8,9 @@ import {
   gapAt,
   gapText,
   markers,
-  midAt,
+  labelledSteps,
+  midAfter,
+  showRange,
   ratioDomain,
   resetSteps,
   usageRows,
@@ -92,14 +94,30 @@ describe('balanceColumns', () => {
 })
 
 describe('chartWindow', () => {
-  it('extends the range to the later forecast end', () => {
-    const v = view()
-    expect(chartWindow(T0 - 7 * 24 * H, T0 + 24 * H, v)).toEqual({ min: T0 - 7 * 24 * H, max: v.forecast!.typical_at_ms })
+  const D = 24 * H
+  const NOW = T0 + 10 * H
+  it('extends to the forecast end, but at most a range length (7 days at least) past now', () => {
+    const v = view() // typical_at = now + 5 d
+    expect(chartWindow(NOW - 6 * D, NOW + D, NOW, v)).toEqual({ min: NOW - 6 * D, max: v.forecast!.typical_at_ms })
+    const far = view({ forecast: forecast({ typical_at_ms: NOW + 45 * D, pess_at_ms: NOW + 40 * D }) })
+    expect(chartWindow(NOW - 6 * D, NOW + D, NOW, far)).toEqual({ min: NOW - 6 * D, max: NOW + 7 * D })
+    // a 30-day range may look 30 days ahead
+    expect(chartWindow(NOW - 29 * D, NOW + D, NOW, far)).toEqual({ min: NOW - 29 * D, max: NOW + 30 * D })
   })
   it('ignores null ends and never shrinks the range', () => {
     const v = view({ forecast: forecast({ typical_days: null, typical_at_ms: null, pess_at_ms: T0 }) })
-    expect(chartWindow(T0 - H, T0 + 24 * H, v)).toEqual({ min: T0 - H, max: T0 + 24 * H })
-    expect(chartWindow(T0 - H, T0 + H, view({ forecast: null }))).toEqual({ min: T0 - H, max: T0 + H })
+    expect(chartWindow(T0 - H, T0 + 24 * H, T0, v)).toEqual({ min: T0 - H, max: T0 + 24 * H })
+    expect(chartWindow(T0 - H, T0 + H, T0, view({ forecast: null }))).toEqual({ min: T0 - H, max: T0 + H })
+  })
+})
+
+describe('showRange', () => {
+  const e = (mid: number, low: number, high: number) => ({ ts_ms: 0, mid, low, high, stale_since_ms: null })
+  it('hides a range that rounds to the estimate itself', () => {
+    expect(showRange(e(631, 631, 631))).toBe(false)
+    expect(showRange(e(631, 630.6, 631.4))).toBe(false)
+    expect(showRange(e(631, 630.4, 631))).toBe(true)
+    expect(showRange(e(631, 631, 631.6))).toBe(true)
   })
 })
 
@@ -118,21 +136,18 @@ describe('forecastFan', () => {
   })
 })
 
-describe('midAt', () => {
+describe('midAfter', () => {
   const s: MeterView['series'] = [
     [T0, 200, 200],
-    [T0 + H, 190, 190],
-    [T0 + H, 180, 180],
-    [T0 + 2 * H, 170, 170],
+    [T0 + H, 300, 300],
   ]
-  it('interpolates, and takes the later point of a step', () => {
-    expect(midAt(s, T0 + H / 2)).toBe(195)
-    expect(midAt(s, T0 + H)).toBe(180)
-    expect(midAt(s, T0 + 1.5 * H)).toBe(175)
+  it('is the first point after the time: the balance after a load', () => {
+    expect(midAfter(s, T0 + H / 2)).toBe(300)
+    expect(midAfter(s, T0 - 1)).toBe(200)
   })
-  it('is null outside the series', () => {
-    expect(midAt(s, T0 - 1)).toBeNull()
-    expect(midAt([], T0)).toBeNull()
+  it('is null after the series', () => {
+    expect(midAfter(s, T0 + H)).toBeNull()
+    expect(midAfter([], T0)).toBeNull()
   })
 })
 
@@ -157,23 +172,36 @@ describe('markers and labels', () => {
     })
     expect(markers(v)).toEqual([
       { tMs: T0, kwh: 200, shape: 'dot', tone: 'match' },
-      { tMs: T0 + H, kwh: 190, shape: 'diamond', tone: 'match' },
+      { tMs: T0 + H, kwh: 180, shape: 'diamond', tone: 'match' },
       { tMs: T0 + 2 * H, kwh: 181, shape: 'dot', tone: 'unrecorded_topup' },
     ])
   })
 })
 
 describe('resetSteps', () => {
+  const v = view({
+    series: [
+      [T0, 170, 170],
+      [T0 + H, 160.2, 158],
+      [T0 + H, 155, 155],
+      [T0 + 2 * H, 150, 150],
+      [T0 + 2 * H, 150.5, 150.5],
+    ],
+    entries: [
+      entry(1, T0, { balance_kwh: 170 }),
+      entry(2, T0 + H, { balance_kwh: 155, check: check(-5.2, 'discrepancy') }),
+      entry(3, T0 + 2 * H, { balance_kwh: 150.5, check: check(0.5) }),
+    ],
+  })
   it('labels each duplicate-ts step with the check of the entry there', () => {
-    const v = view({
-      series: [
-        [T0, 170, 170],
-        [T0 + H, 160.2, 158],
-        [T0 + H, 155, 155],
-      ],
-      entries: [entry(1, T0, { balance_kwh: 170 }), entry(2, T0 + H, { balance_kwh: 155, check: check(-5.2, 'discrepancy') })],
-    })
-    expect(resetSteps(v)).toEqual([{ tMs: T0 + H, from: 160.2, to: 155, discrepancy: -5.2 }])
+    expect(resetSteps(v)).toEqual([
+      { tMs: T0 + H, from: 160.2, to: 155, discrepancy: -5.2, label: 'discrepancy' },
+      { tMs: T0 + 2 * H, from: 150, to: 150.5, discrepancy: 0.5, label: 'match' },
+    ])
+  })
+  it('labels only discrepancies and unrecorded top-ups, and nothing on a narrow chart', () => {
+    expect(labelledSteps(resetSteps(v), 800).map((s) => s.tMs)).toEqual([T0 + H])
+    expect(labelledSteps(resetSteps(v), 599)).toEqual([])
   })
 })
 

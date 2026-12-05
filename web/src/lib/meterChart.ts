@@ -1,4 +1,4 @@
-import type { MeterEntryView, MeterGap, MeterInterval, MeterLabel, MeterView } from './types'
+import type { MeterEntryView, MeterEstimate, MeterGap, MeterInterval, MeterLabel, MeterView } from './types'
 
 /** Columns for the balance chart (uPlot): x in seconds, one row per series point. */
 export interface BalanceColumns {
@@ -23,11 +23,21 @@ export function balanceColumns(series: MeterView['series'], gaps: MeterGap[]): B
   return { x, mid, dotted, band: series.map((p) => p[1]), low: series.map((p) => p[2]) }
 }
 
-/** The chart's x window (ms): the energy range, extended to the forecast's end. */
-export function chartWindow(fromMs: number, toMs: number, view: MeterView): { min: number; max: number } {
+const DAY_MS = 86_400_000
+
+/** The chart's x window (ms): the energy range, extended towards the forecast's end, but at most
+ *  a range length (7 days at least) past now, so the history keeps its share of the width. */
+export function chartWindow(fromMs: number, toMs: number, nowMs: number, view: MeterView): { min: number; max: number } {
   const f = view.forecast
-  const ends = [toMs, f?.typical_at_ms, f?.pess_at_ms].filter((v): v is number => typeof v === 'number' && Number.isFinite(v))
-  return { min: fromMs, max: Math.max(...ends) }
+  const ends = [f?.typical_at_ms, f?.pess_at_ms].filter((v): v is number => typeof v === 'number' && Number.isFinite(v))
+  if (!ends.length) return { min: fromMs, max: toMs }
+  const cap = nowMs + Math.max(toMs - fromMs, 7 * DAY_MS)
+  return { min: fromMs, max: Math.max(toMs, Math.min(Math.max(...ends), cap)) }
+}
+
+/** Whether the header shows "(low–high)": not when it rounds to the estimate itself. */
+export function showRange(e: MeterEstimate): boolean {
+  return Math.abs(e.mid - e.low) >= 0.5 || Math.abs(e.high - e.mid) >= 0.5
 }
 
 export interface FanEdge {
@@ -60,25 +70,16 @@ export interface Marker {
   tone: MeterLabel
 }
 
-/** mid at `tMs`, linear between series points (the later point at a duplicate ts). */
-export function midAt(series: MeterView['series'], tMs: number): number | null {
-  if (!series.length || tMs < series[0][0] || tMs > series[series.length - 1][0]) return null
-  for (let i = series.length - 1; i >= 0; i--) {
-    const [t, v] = series[i]
-    if (t === tMs) return v
-    if (t < tMs) {
-      const [t1, v1] = series[i + 1]
-      return v + ((v1 - v) * (tMs - t)) / (t1 - t)
-    }
-  }
-  return null
+/** mid at the first series point after `tMs`: for a top-up without a balance, the balance after the load. */
+export function midAfter(series: MeterView['series'], tMs: number): number | null {
+  return series.find((p) => p[0] > tMs)?.[1] ?? null
 }
 
-/** Readings as dots and top-ups as diamonds; a top-up without a balance sits on the line. */
+/** Readings as dots and top-ups as diamonds; a top-up without a balance sits at the top of its rise. */
 export function markers(view: MeterView): Marker[] {
   const out: Marker[] = []
   for (const e of view.entries) {
-    const kwh = e.balance_kwh ?? (e.kind === 'topup' ? midAt(view.series, e.ts_ms) : null)
+    const kwh = e.balance_kwh ?? (e.kind === 'topup' ? midAfter(view.series, e.ts_ms) : null)
     if (kwh === null || !Number.isFinite(kwh)) continue
     out.push({ tMs: e.ts_ms, kwh, shape: e.kind === 'topup' ? 'diamond' : 'dot', tone: entryLabel(e) ?? 'match' })
   }
@@ -91,6 +92,7 @@ export interface ResetStep {
   to: number
   /** The check's discrepancy, or null when the entry has no check (the first anchor). */
   discrepancy: number | null
+  label: MeterLabel | null
 }
 
 /** The vertical steps in `series` (two points at one ts), with the check of the entry there. */
@@ -100,9 +102,24 @@ export function resetSteps(view: MeterView): ResetStep[] {
   for (let i = 1; i < s.length; i++) {
     if (s[i][0] !== s[i - 1][0]) continue
     const e = view.entries.find((x) => x.ts_ms === s[i][0] && x.balance_kwh !== null && x.check)
-    out.push({ tMs: s[i][0], from: s[i - 1][1], to: s[i][1], discrepancy: e?.check?.discrepancy_kwh ?? null })
+    out.push({
+      tMs: s[i][0],
+      from: s[i - 1][1],
+      to: s[i][1],
+      discrepancy: e?.check?.discrepancy_kwh ?? null,
+      label: e ? entryLabel(e) : null,
+    })
   }
   return out
+}
+
+/** Below this chart width (px) the step labels crowd: the dots and the readout carry them. */
+const STEP_LABEL_MIN_WIDTH = 600
+
+/** The steps that get a text label: discrepancies and unrecorded top-ups, on a wide enough chart. */
+export function labelledSteps(steps: ResetStep[], widthPx: number): ResetStep[] {
+  if (widthPx < STEP_LABEL_MIN_WIDTH) return []
+  return steps.filter((s) => s.discrepancy !== null && (s.label === 'discrepancy' || s.label === 'unrecorded_topup'))
 }
 
 /** "+5.2 kWh" or "−5.2 kWh". */

@@ -4,7 +4,7 @@
   import { energyData } from '../../lib/energyData.svelte'
   import { daysText } from '../../lib/meter'
   import { meterStore } from '../../lib/meter.svelte'
-  import { chartWindow } from '../../lib/meterChart'
+  import { chartWindow, showRange } from '../../lib/meterChart'
   import { session } from '../../lib/session.svelte'
   import type { MeterEntryKind, MeterEntryView, MeterVoucherView } from '../../lib/types'
   import MeterBalanceChart from './MeterBalanceChart.svelte'
@@ -32,7 +32,7 @@
   const win = $derived.by(() => {
     if (!view) return null
     const edges = dayEdges(energyData.range, Date.now())
-    return chartWindow(edges[0] * 1000, edges[edges.length - 1] * 1000, view)
+    return chartWindow(edges[0] * 1000, edges[edges.length - 1] * 1000, Date.now(), view)
   })
   const days = $derived(fc ? daysText(fc) : null)
   /** "5–8 days to the floor", but "below floor" as it is. */
@@ -68,7 +68,9 @@
 
     {#if est}
       <div class="summary">
-        <div class="big mono">~{n0(est.mid)} kWh <span class="range">({n0(est.low)}–{n0(est.high)})</span></div>
+        <div class="big mono">
+          ~{n0(est.mid)} kWh{#if showRange(est)}&nbsp;<span class="range">({n0(est.low)}–{n0(est.high)})</span>{/if}
+        </div>
         {#if fc}
           <div class="fact">Floor <b class="mono">{n0(fc.floor_kwh)} kWh</b>{fc.floor_default ? ' (default)' : ''}</div>
         {/if}

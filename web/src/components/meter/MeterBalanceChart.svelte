@@ -2,7 +2,7 @@
   import { onMount } from 'svelte'
   import uPlot from 'uplot'
   import 'uplot/dist/uPlot.min.css'
-  import { balanceColumns, forecastFan, gapAt, gapText, markers, resetSteps, signedKwh } from '../../lib/meterChart'
+  import { balanceColumns, forecastFan, gapAt, gapText, labelledSteps, markers, resetSteps, signedKwh } from '../../lib/meterChart'
   import type { MeterView } from '../../lib/types'
 
   interface Props {
@@ -33,7 +33,9 @@
     const i = hoverIdx
     if (i === null || !view.series[i]) return null
     const [t, mid, low] = view.series[i]
-    return `${fmtTime(t)}: ~${mid.toFixed(0)} kWh (low ${low.toFixed(0)})`
+    const step = steps.find((s) => s.tMs === t && s.discrepancy !== null)
+    const check = step ? ` · logged ${signedKwh(step.discrepancy!)} vs the estimate` : ''
+    return `${fmtTime(t)}: ~${mid.toFixed(0)} kWh (low ${low.toFixed(0)})${check}`
   })
 
   function cssVar(name: string): string {
@@ -182,7 +184,7 @@
           ctx.strokeStyle = c.panel
           ctx.lineWidth = 3 * px
           ctx.lineJoin = 'round'
-          for (const s of steps) {
+          for (const s of labelledSteps(steps, u.width)) {
             if (s.discrepancy === null) continue
             const [x, y, t] = [X(u, s.tMs) + 7 * px, Y(u, (s.from + s.to) / 2), signedKwh(s.discrepancy)]
             ctx.strokeText(t, x, y) // a halo, so the label reads over the line
