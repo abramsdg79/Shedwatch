@@ -25,3 +25,4 @@ pub mod source;
 pub mod store;
 pub mod web;
 mod web_devices;
+mod web_meter;

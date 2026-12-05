@@ -98,7 +98,7 @@ fn not_cached(v: Value) -> Response {
 
 /// Runs a store call off the async threads. It finishes even if the client
 /// goes away meanwhile.
-async fn db<T: Send + 'static>(
+pub(crate) async fn db<T: Send + 'static>(
     s: &AppState,
     f: impl FnOnce(&Store) -> anyhow::Result<T> + Send + 'static,
 ) -> Result<T, Response> {
@@ -110,7 +110,7 @@ async fn db<T: Send + 'static>(
 }
 
 /// The body, up to the route's limit. Call only after the header checks.
-async fn read_body(req: Request, too_large: &str) -> Result<Bytes, Response> {
+pub(crate) async fn read_body(req: Request, too_large: &str) -> Result<Bytes, Response> {
     Bytes::from_request(req, &()).await.map_err(|e| match e.status() {
         StatusCode::PAYLOAD_TOO_LARGE => api_error(StatusCode::PAYLOAD_TOO_LARGE, too_large),
         _ => bad_request("the request body could not be read"),
@@ -118,7 +118,7 @@ async fn read_body(req: Request, too_large: &str) -> Result<Bytes, Response> {
 }
 
 /// A JSON write's header checks, then its body.
-async fn json_body<T: DeserializeOwned>(s: &AppState, req: Request) -> Result<T, Response> {
+pub(crate) async fn json_body<T: DeserializeOwned>(s: &AppState, req: Request) -> Result<T, Response> {
     guard_write(req.headers())?;
     require_admin(s, req.headers())?;
     parse_body(&read_body(req, "the request is too large").await?)

@@ -400,6 +400,9 @@ const SLOT_S: i64 = crate::energy::SLOT_S;
 /// Starts all tasks and the HTTP server; returns once the listener is bound.
 pub async fn start(cfg: Config) -> anyhow::Result<RunningApp> {
     let store = Store::open(&cfg.storage.path).context("opening database")?;
+    // Next to the database (as the firmware folder), never in its backups; 0700.
+    let meter_photos = cfg.storage.path.parent().unwrap_or(std::path::Path::new("")).join("meter-photos");
+    crate::meter::photos::ensure_dir(&meter_photos).context("creating the meter photo folder")?;
     // Sections saved in the app replace those of the file; the env webhook wins.
     let mut cfg = cfg;
     let rows = store.get_overrides().unwrap_or_else(|e| {
@@ -475,7 +478,6 @@ pub async fn start(cfg: Config) -> anyhow::Result<RunningApp> {
         cfg.tariff.clone(),
         cfg.system.clone(),
     ));
-    let meter_photos = cfg.storage.path.parent().unwrap_or(std::path::Path::new("")).join("meter-photos");
     // The scheduler sends the capacity estimate; the alert task uses it.
     let (capacity_est, capacity_est_rx) = watch::channel::<Option<f64>>(None);
     let scheduler = tokio::spawn(crate::scheduler::run(

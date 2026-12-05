@@ -29,7 +29,9 @@ use crate::auth::Role;
 use crate::poller::{SettingsSnapshot, Tick};
 use crate::store::Store;
 use crate::device::image::MAX_IMAGE_BYTES;
+use crate::meter::PHOTO_MAX_BYTES;
 use crate::web_devices as dev;
+use crate::web_meter as m;
 
 #[derive(RustEmbed)]
 #[folder = "web/dist"]
@@ -69,7 +71,8 @@ pub struct AppState {
 }
 
 /// Every `/api` route is in exactly one group: `read` (behind the viewing
-/// lock), `admin` (each handler calls `require_admin`) or `public`. The
+/// lock; its few writes, the meter entries, vouchers and photos, are open to
+/// anyone who may view), `admin` (each handler calls `require_admin`) or `public`. The
 /// `every_api_route_is_classified` test counts the methods on the `.route`
 /// calls here.
 pub fn router(state: AppState) -> Router {
@@ -85,9 +88,15 @@ pub fn router(state: AppState) -> Router {
         .route("/api/settings/history", get(settings_history))
         .route("/api/health", get(health))
         .route("/api/info", get(info))
+        .route("/api/meter", get(m::meter_view))
+        .route("/api/meter/entries", post(m::entry_add))
+        .route("/api/meter/vouchers", post(m::voucher_add))
+        .route("/api/meter/photos", post(m::photo_add.layer(DefaultBodyLimit::max(PHOTO_MAX_BYTES))))
+        .route("/api/meter/photos/{name}", get(m::photo_get))
         .route("/api/{*rest}", get(|| async { api_error(StatusCode::NOT_FOUND, "not found") }))
         .route_layer(axum::middleware::from_fn_with_state(state.clone(), require_viewer));
-    // Only the firmware upload has its own body limit: exactly one slot.
+    // Only the firmware upload (exactly one slot) and the meter photo upload
+    // (above) have their own body limits.
     let admin = Router::new()
         .route("/api/config", get(config_get))
         .route("/api/config/discord/test", post(discord_test))
@@ -98,7 +107,10 @@ pub fn router(state: AppState) -> Router {
         .route("/api/devices/{id}", put(dev::device_edit).delete(dev::device_remove))
         .route("/api/devices/{id}/update", post(dev::device_update))
         .route("/api/firmware", get(dev::firmware_list).post(dev::firmware_add.layer(DefaultBodyLimit::max(MAX_IMAGE_BYTES))))
-        .route("/api/firmware/{build_id}", delete(dev::firmware_remove));
+        .route("/api/firmware/{build_id}", delete(dev::firmware_remove))
+        .route("/api/meter/entries/{id}", put(m::entry_edit).delete(m::entry_remove))
+        .route("/api/meter/vouchers/{id}", put(m::voucher_edit).delete(m::voucher_remove))
+        .route("/api/meter/settings", put(m::settings_put));
     let public = Router::new()
         .route("/api/ping", get(|| async { Json(json!({ "ok": true })) }))
         .route("/api/auth", get(auth_status))
@@ -187,7 +199,7 @@ fn session_token(h: &HeaderMap) -> Option<String> {
 
 /// The role of the session the request presents, if it is valid. A store
 /// error is the 500 to return.
-fn session_role(s: &AppState, h: &HeaderMap) -> Result<Option<Role>, Response> {
+pub(crate) fn session_role(s: &AppState, h: &HeaderMap) -> Result<Option<Role>, Response> {
     let Some(t) = session_token(h) else { return Ok(None) };
     s.store.session_role(&crate::auth::token_hash(&t), now_ms()).map_err(internal)
 }
@@ -884,6 +896,7 @@ mod tests {
     use tower::ServiceExt;
 
     mod devices;
+    mod meter;
 
     struct Fx {
         app: Router,
@@ -1613,7 +1626,15 @@ mod tests {
         "/api/settings/history?from=0&to=1",
         "/api/health?from=0&to=1",
         "/api/info",
+        "/api/meter",
+        "/api/meter/photos/x",
         "/api/nope",
+    ];
+    /// (method, path) of the writes behind the viewing lock (anyone who may view).
+    const READ_WRITE_PATHS: &[(&str, &str)] = &[
+        ("POST", "/api/meter/entries"),
+        ("POST", "/api/meter/vouchers"),
+        ("POST", "/api/meter/photos"),
     ];
     /// (method, path) of every Admin-only route.
     const ADMIN_PATHS: &[(&str, &str)] = &[
@@ -1632,6 +1653,11 @@ mod tests {
         ("GET", "/api/firmware"),
         ("POST", "/api/firmware"),
         ("DELETE", "/api/firmware/1"),
+        ("PUT", "/api/meter/entries/1"),
+        ("DELETE", "/api/meter/entries/1"),
+        ("PUT", "/api/meter/vouchers/1"),
+        ("DELETE", "/api/meter/vouchers/1"),
+        ("PUT", "/api/meter/settings"),
     ];
     /// (method, path) of the routes anyone may reach.
     const PUBLIC_PATHS: &[(&str, &str)] = &[
@@ -1702,6 +1728,12 @@ mod tests {
             assert_ne!(status(&f, "GET", p, Some(&user), None).await, StatusCode::UNAUTHORIZED, "{p} as User");
             assert_ne!(status(&f, "GET", p, Some(&admin), None).await, StatusCode::UNAUTHORIZED, "{p} as Admin");
         }
+        for (m, p) in READ_WRITE_PATHS {
+            let body = || Some(json!({}));
+            assert_eq!(status(&f, m, p, None, body()).await, StatusCode::UNAUTHORIZED, "{m} {p} without a session");
+            assert_ne!(status(&f, m, p, Some(&user), body()).await, StatusCode::UNAUTHORIZED, "{m} {p} as User");
+            assert_ne!(status(&f, m, p, Some(&admin), body()).await, StatusCode::UNAUTHORIZED, "{m} {p} as Admin");
+        }
         let r = send(&f.app, "GET", "/api/latest", None, None, false).await;
         assert_eq!(error_of(&r), "log in first");
     }
@@ -1721,6 +1753,9 @@ mod tests {
         for p in READ_PATHS {
             assert_eq!(status(&f, "GET", p, None, None).await, StatusCode::UNAUTHORIZED, "read {p}");
         }
+        for (m, p) in READ_WRITE_PATHS {
+            assert_eq!(status(&f, m, p, None, Some(json!({}))).await, StatusCode::UNAUTHORIZED, "read-write {m} {p}");
+        }
         for (m, p) in ADMIN_PATHS {
             assert_eq!(status(&f, m, p, None, Some(json!({}))).await, StatusCode::UNAUTHORIZED, "admin {m} {p}");
         }
@@ -1735,6 +1770,7 @@ mod tests {
         let mut pairs: Vec<(&str, &str)> = READ_PATHS
             .iter()
             .map(|p| ("GET", *p))
+            .chain(READ_WRITE_PATHS.iter().copied())
             .chain(ADMIN_PATHS.iter().copied())
             .chain(PUBLIC_PATHS.iter().copied())
             .map(|(m, p)| (m, p.split('?').next().unwrap()))
