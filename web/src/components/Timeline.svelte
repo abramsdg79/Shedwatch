@@ -5,7 +5,7 @@
   import { api } from '../lib/api'
   import { energyTotals } from '../lib/energy'
   import { outagePeriods } from '../lib/flow'
-  import { axisPower, kwh, power } from '../lib/format'
+  import { axisPower, batteryPower, kwh, power } from '../lib/format'
   import { isLive, rangeBounds, rangeLabel, toLocalInput, validateCustom, type Range, type RangeKey } from '../lib/range'
   import { nextStep } from '../lib/reload'
   import { appendReading, fromSamples, stepFor, type Series } from '../lib/series'
@@ -29,15 +29,21 @@
   // Live 1 s points pile up on Today/24h; past this, refetch the downsampled history.
   const LIVE_CAP = 6000
 
+  // `chart`/`idx`: which chart the line is on and its uPlot series index there.
   const LINES = [
-    { key: 'pv', label: 'Solar', colour: 'var(--pv)' },
-    { key: 'load', label: 'Home', colour: 'var(--load)' },
-    { key: 'grid', label: 'Grid', colour: 'var(--grid)' },
-    { key: 'soc', label: 'Battery', colour: 'var(--batt)' },
+    { key: 'pv', label: 'Solar', colour: 'var(--pv)', chart: 'main', idx: 1 },
+    { key: 'load', label: 'Home', colour: 'var(--load)', chart: 'main', idx: 2 },
+    { key: 'grid', label: 'Grid', colour: 'var(--grid)', chart: 'main', idx: 3 },
+    { key: 'batt', label: 'Battery', colour: 'var(--batt)', chart: 'batt', idx: 1 },
+    { key: 'soc', label: 'Battery %', colour: 'var(--batt)', chart: 'batt', idx: 2 },
   ] as const
 
   let host: HTMLDivElement
+  let bhost: HTMLDivElement
+  /** main chart: solar, home, grid */
   let u: uPlot | null = null
+  /** battery chart: battery power and charge, below the main one */
+  let ub: uPlot | null = null
   // Plain (non-reactive) chart data; `version` tells the legend it changed.
   let series = $state.raw<Series | null>(null)
   let loadedFrom = 0
@@ -92,9 +98,10 @@
   }
 
   function render() {
-    if (!u || !series) return
-    u.setData([series.t, series.pv, series.load, series.grid, series.soc], false)
-    u.setScale('x', zoom ?? fullX())
+    if (!u || !ub || !series) return
+    u.setData([series.t, series.pv, series.load, series.grid], false)
+    ub.setData([series.t, series.batt, series.soc], false)
+    setX(zoom ?? fullX())
     dirty = false
     version++
   }
@@ -150,6 +157,7 @@
     untrack(() => {
       computePeriods()
       u?.redraw(false, false)
+      ub?.redraw(false, false)
     })
   })
 
@@ -183,15 +191,20 @@
     }
   }
 
+  function setX(x: { min: number; max: number }) {
+    u?.setScale('x', x)
+    ub?.setScale('x', x)
+  }
+
   function resetZoom() {
     zoom = null
-    u?.setScale('x', fullX())
+    setX(fullX())
   }
 
   function toggle(i: number) {
-    const key = LINES[i].key
-    hidden[key] = !hidden[key]
-    u?.setSeries(i + 1, { show: !hidden[key] })
+    const l = LINES[i]
+    hidden[l.key] = !hidden[l.key]
+    ;(l.chart === 'main' ? u : ub)?.setSeries(l.idx, { show: !hidden[l.key] })
   }
 
   function cssVar(name: string): string {
@@ -210,6 +223,9 @@
 
   function heightFor(width: number): number {
     return width < 560 ? 230 : 300
+  }
+  function battHeightFor(width: number): number {
+    return width < 560 ? 100 : 130
   }
 
   onMount(() => {
@@ -233,7 +249,8 @@
       ticks: { show: false },
     }
 
-    const bandsPlugin: uPlot.Plugin = {
+    // Outage bands; `label` adds the "Grid down" text (main chart only).
+    const bandsPlugin = (label: boolean): uPlot.Plugin => ({
       hooks: {
         drawClear: (u) => {
           if (!periods.length) return
@@ -254,7 +271,7 @@
             ctx.fillRect(x0, top, w, height)
             ctx.fillStyle = 'rgb(239 68 68 / 0.75)'
             ctx.fillRect(x0, top, w, 2 * px)
-            if (w > 74 * px) {
+            if (label && w > 74 * px) {
               ctx.fillStyle = '#fca5a5'
               ctx.fillText('Grid down', Math.max(x0, left) + 6 * px, top + 7 * px)
             }
@@ -262,7 +279,7 @@
           ctx.restore()
         },
       },
-    }
+    })
 
     const solarFill = (u: uPlot) => {
       const g = u.ctx.createLinearGradient(0, u.bbox.top, 0, u.bbox.top + u.bbox.height)
@@ -271,74 +288,115 @@
       return g
     }
 
+    // Both charts share the hover line (cursor sync), zoom and double-click reset.
+    const sync = uPlot.sync('timeline')
+    const cursor = (): uPlot.Cursor => ({
+      y: false,
+      sync: { key: sync.key },
+      points: { size: 7, width: 2, fill: c.panel },
+      drag: { x: true, y: false, setScale: false },
+      bind: {
+        dblclick: () => () => {
+          resetZoom()
+          return null
+        },
+      },
+    })
+    const hooks: uPlot.Hooks.Arrays = {
+      setCursor: [(u) => (hoverIdx = u.cursor.idx ?? null)],
+      setSelect: [
+        (u) => {
+          const { left, width } = u.select
+          if (width > 4) {
+            zoom = { min: u.posToVal(left, 'x'), max: u.posToVal(left + width, 'x') }
+            setX(zoom)
+          }
+          u.setSelect({ left: 0, top: 0, width: 0, height: 0 }, false)
+        },
+      ],
+    }
+    // Same left axis width on both, and the main chart keeps a right gutter the
+    // width of the battery chart's % axis, so the two plot areas line up.
+    const LEFT_AXIS = 60
+    const RIGHT_AXIS = 44
+
     const width = host.clientWidth
     u = new uPlot(
       {
         width,
         height: heightFor(width),
         legend: { show: false },
-        padding: [10, 4, 0, 0],
-        cursor: {
-          y: false,
-          points: { size: 7, width: 2, fill: c.panel },
-          drag: { x: true, y: false, setScale: false },
-          bind: {
-            dblclick: () => () => {
-              resetZoom()
-              return null
-            },
-          },
-        },
+        padding: [10, 4 + RIGHT_AXIS, 0, 0],
+        cursor: cursor(),
         scales: {
           x: { time: true },
           W: {
             range: (_u, min, max) => uPlot.rangeNum(Math.min(0, min ?? 0), Math.max(500, max ?? 0), 0.1, true),
           },
-          '%': { range: [0, 100] },
         },
         axes: [
-          { ...axis, values: xTicks, space: 64, size: 30 },
-          { ...axis, scale: 'W', values: (_u, s) => axisPower(s), size: 60 },
-          {
-            ...axis,
-            scale: '%',
-            side: 1,
-            grid: { show: false },
-            values: (_u, s) => s.map((v) => `${v}%`),
-            size: 44,
-            splits: () => [0, 25, 50, 75, 100],
-          },
+          // time labels go under the battery chart; keep the grid lines here
+          { ...axis, values: (_u, splits) => splits.map(() => ''), space: 64, size: 4 },
+          { ...axis, scale: 'W', values: (_u, s) => axisPower(s), size: LEFT_AXIS },
         ],
         series: [
           {},
           { label: 'Solar', scale: 'W', stroke: c.pv, width: 1.75, fill: solarFill, points: { show: false } },
           { label: 'Home', scale: 'W', stroke: c.load, width: 1.5, points: { show: false } },
           { label: 'Grid', scale: 'W', stroke: c.grid, width: 1.5, points: { show: false } },
-          { label: 'Battery', scale: '%', stroke: c.batt, width: 1.5, dash: [5, 4], points: { show: false } },
         ],
-        hooks: {
-          setCursor: [(u) => (hoverIdx = u.cursor.idx ?? null)],
-          setSelect: [
-            (u) => {
-              const { left, width } = u.select
-              if (width > 4) {
-                zoom = { min: u.posToVal(left, 'x'), max: u.posToVal(left + width, 'x') }
-                u.setScale('x', zoom)
-              }
-              u.setSelect({ left: 0, top: 0, width: 0, height: 0 }, false)
-            },
-          ],
-        },
-        plugins: [bandsPlugin],
+        hooks,
+        plugins: [bandsPlugin(true)],
       },
-      [[], [], [], [], []],
+      [[], [], [], []],
       host,
+    )
+    ub = new uPlot(
+      {
+        width,
+        height: battHeightFor(width),
+        legend: { show: false },
+        padding: [6, 4, 0, 0],
+        cursor: cursor(),
+        scales: {
+          x: { time: true },
+          B: {
+            range: (_u, min, max) => uPlot.rangeNum(Math.min(-500, min ?? 0), Math.max(500, max ?? 0), 0.1, true),
+          },
+          '%': { range: [0, 100] },
+        },
+        axes: [
+          { ...axis, values: xTicks, space: 64, size: 30 },
+          { ...axis, scale: 'B', values: (_u, s) => axisPower(s), size: LEFT_AXIS, space: 28 },
+          {
+            ...axis,
+            scale: '%',
+            side: 1,
+            grid: { show: false },
+            values: (_u, s) => s.map((v) => `${v}%`),
+            size: RIGHT_AXIS,
+            splits: () => [0, 50, 100],
+          },
+        ],
+        series: [
+          {},
+          // positive = discharging, drawn above zero
+          { label: 'Battery', scale: 'B', stroke: c.batt, width: 1.5, fill: c.batt + '33', fillTo: 0, points: { show: false } },
+          { label: 'Battery %', scale: '%', stroke: c.batt, width: 1.5, dash: [5, 4], points: { show: false } },
+        ],
+        hooks,
+        plugins: [bandsPlugin(false)],
+      },
+      [[], [], []],
+      bhost,
     )
     render()
 
     const ro = new ResizeObserver(() => {
       const w = host.clientWidth
-      if (u && w > 0 && w !== u.width) u.setSize({ width: w, height: heightFor(w) })
+      if (!u || !ub || w <= 0 || w === u.width) return
+      u.setSize({ width: w, height: heightFor(w) })
+      ub.setSize({ width: w, height: battHeightFor(w) })
     })
     ro.observe(host)
     const timer = setInterval(flush, 1000)
@@ -346,7 +404,9 @@
       clearInterval(timer)
       ro.disconnect()
       u?.destroy()
+      ub?.destroy()
       u = null
+      ub = null
     }
   })
 
@@ -377,12 +437,14 @@
     const load = v(s.load)
     const grid = v(s.grid)
     const soc = v(s.soc)
+    const batt = v(s.batt)
     return {
       time,
       values: [
         pv === null ? '—' : power(pv),
         load === null ? '—' : power(load),
         grid === null ? '—' : power(grid),
+        batt === null ? '—' : batteryPower(batt),
         soc === null ? '—' : `${Math.round(soc)}%`,
       ],
     }
@@ -458,7 +520,13 @@
       class="plot"
       bind:this={host}
       role="img"
-      aria-label="Chart of solar, home and grid power with battery charge, {rangeLabel(range, Date.now())}. {outageCount} grid outage{outageCount === 1 ? '' : 's'} shaded."
+      aria-label="Chart of solar, home and grid power, {rangeLabel(range, Date.now())}. {outageCount} grid outage{outageCount === 1 ? '' : 's'} shaded."
+    ></div>
+    <div
+      class="plot batt"
+      bind:this={bhost}
+      role="img"
+      aria-label="Chart of battery power (above zero discharging, below zero charging) and battery charge, {rangeLabel(range, Date.now())}."
     ></div>
     {#if loading && !series}
       <div class="overlay">Loading…</div>
@@ -657,6 +725,13 @@
   }
   @media (min-width: 560px) {
     .plot { min-height: 300px; }
+  }
+  .plot.batt {
+    min-height: 100px;
+    margin-top: 6px;
+  }
+  @media (min-width: 560px) {
+    .plot.batt { min-height: 130px; }
   }
   .overlay {
     position: absolute;
