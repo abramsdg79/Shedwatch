@@ -3,6 +3,12 @@ export function power(w: number): string {
   return a < 1000 ? `${Math.round(a)} W` : `${(a / 1000).toFixed(2)} kW`
 }
 
+/** Battery power for the legend; positive W is discharging. */
+export function batteryPower(w: number): string {
+  if (Math.abs(w) < 20) return 'idle'
+  return `${power(w)} ${w > 0 ? 'discharging' : 'charging'}`
+}
+
 export function kwh(x: number): string {
   return `${x.toFixed(1)} kWh`
 }
