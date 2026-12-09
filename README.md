@@ -6,7 +6,7 @@ A Rust service with a Svelte dashboard that polls the inverter over Modbus RTU (
 
 Created by [abramsdg79](https://github.com/abramsdg79) · [MIT licence](LICENSE) · [disclaimer](#disclaimer)
 
-![Live tab: power flow between solar, grid, battery and home, today's totals, backup runtime, timeline and events](docs/screenshots/live.png)
+![Live tab: power flow between solar, grid, battery and home, today's totals, prepaid meter, backup runtime, timeline with a battery chart, and events](docs/screenshots/live.png)
 
 <table>
   <tr>
@@ -18,14 +18,16 @@ Created by [abramsdg79](https://github.com/abramsdg79) · [MIT licence](LICENSE)
     <td align="center"><b>Inverter</b>: your system, health, system mode</td>
   </tr>
   <tr>
-    <td width="50%"><img src="docs/screenshots/energy.png" alt="Energy tab: daily balance, is the system big enough, cost, solar strings and when the home uses power"></td>
-    <td width="50%"><img src="docs/screenshots/settings.png" alt="Settings tab: system details, Discord, alerts and tariff"></td>
+    <td width="50%"><img src="docs/screenshots/energy.png" alt="Energy tab: daily balance, is the system big enough, cost, prepaid meter, solar strings and when the home uses power"></td>
+    <td width="50%"><img src="docs/screenshots/settings.png" alt="Settings tab: access, system details, Discord, alerts, tariff, prepaid meter and devices"></td>
   </tr>
   <tr>
-    <td align="center"><b>Energy</b>: daily balance, sizing, cost, solar strings</td>
-    <td align="center"><b>Settings</b>: system, Discord, alerts, tariff</td>
+    <td align="center"><b>Energy</b>: daily balance, sizing, cost, prepaid meter, solar strings</td>
+    <td align="center"><b>Settings</b>: system, Discord, alerts, tariff, prepaid meter</td>
   </tr>
 </table>
+
+<sub>Screenshots are indicative: they show real history from a home system, with the live readings and today's totals from the built-in simulator, and the name and location changed.</sub>
 
 The dashboard also installs as an app on Android and iPhone (see [Install on a phone](#install-on-a-phone)).
 
@@ -37,7 +39,7 @@ That is why so many South African homes now have an inverter, a battery and sola
 It works the same anywhere the grid goes down. The South African touches are the example tariff (City Power, Johannesburg), costs shown in rand, and the grid voltage limits for sags and swells (230 V ± 10%, from the NRS 048 standard).
 
 ## Features
-- **Live**: power flow, today's totals, backup runtime at the current draw and at a typical night, timeline and event log.
+- **Live**: power flow, today's totals, backup runtime at the current draw and at a typical night, a timeline of solar, home and grid power with a battery chart below it (charging, discharging and SoC), and the event log.
 - **Energy**: daily energy balance, "is the system big enough?" for inverter, battery and solar, prepaid cost and savings, solar string comparison, when the home uses power.
 - **Battery**: runtime by load, a night battery planner (what SoC lasts to sunrise), and a grid outage report.
 - **Inverter**: your system (inverters, batteries, solar strings, install dates and warranties), temperatures, grid voltage and frequency (sags and swells), the System Mode time slots, and a history of settings changes. Read-only.
