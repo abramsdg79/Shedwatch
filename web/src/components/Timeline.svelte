@@ -719,19 +719,15 @@
   .plot-wrap.busy {
     opacity: 0.55;
   }
+  /* The smaller chart heights; the charts size themselves from the panel's
+     width (heightFor), which a viewport media query can't match. */
   .plot {
     width: 100%;
     min-height: 230px;
   }
-  @media (min-width: 560px) {
-    .plot { min-height: 300px; }
-  }
   .plot.batt {
     min-height: 100px;
     margin-top: 6px;
-  }
-  @media (min-width: 560px) {
-    .plot.batt { min-height: 130px; }
   }
   .overlay {
     position: absolute;
